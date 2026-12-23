@@ -101,6 +101,17 @@ The user approved this verdict.
 `ISOLATION_PLAN.md`: milestone 3 moves metadata commands into a worker for the
 system database. The limit moves with `Node::run_meta_local`.
 
+## Review decisions
+
+- Accepted: a user's own flood delays that user's sign-in. In a test, the user
+  waited 4 s. The fix exempts one command that another limit already covers.
+- Rejected: the limit can interrupt a database deletion after the node marks the
+  data as deleted. This needs about 900 deletions at once from one user, and a
+  later request finishes the deletion.
+- Rejected: password changes, password resets, and session revocations wait
+  behind the user's own flood. No test reproduced this. A refused request is not
+  applied, and the user can retry. A fix needs a second limit.
+
 ## Results
 
 We tested a flood of 10,000 commands from one account with 30 ms store latency.

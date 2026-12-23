@@ -842,9 +842,9 @@ impl Node {
         Err(last_err)
     }
 
-    /// Executes `cmd` locally on this node, within the caller's limit on concurrent commands.
+    /// Executes `cmd` locally on this node, within the user's limit on concurrent commands.
     pub async fn run_meta_local(&self, cmd: &MetaCmd) -> Result<Json> {
-        let _permit = match cmd.caller_id() {
+        let _permit = match cmd.limited_user_id() {
             Some(user_id) => Some(self.meta_cmd_limiter.acquire(user_id).await?),
             None => None,
         };

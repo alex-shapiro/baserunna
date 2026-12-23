@@ -109,6 +109,29 @@ fn metadata_flood_does_not_delay_other_users() {
 }
 
 #[test]
+fn user_can_sign_in_during_own_metadata_flood() {
+    run_paused(async {
+        let world = Arc::new(World::new(1, STORE_LATENCY_MS).await);
+        let token = world.signup(0, "user@x.io").await;
+        let mut flood = tokio::task::JoinSet::new();
+        for _ in 0..FLOOD_CMDS {
+            let (world, token) = (world.clone(), token.clone());
+            flood.spawn(async move {
+                world.call(0, "POST", "/v1/api-keys", &token, Bytes::from(r#"{"name":"flood"}"#)).await
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let credentials = json!({"email": "user@x.io", "password": "password-123"});
+        let session = world.json(0, "POST", "/v1/auth/login", "", credentials).await;
+        assert!(session["token"].is_string(), "{session}");
+        let sign_in_ms = started.elapsed().as_millis();
+        assert!(sign_in_ms <= VICTIM_MAX_MS, "the user waited {sign_in_ms} ms");
+        world.shutdown();
+    });
+}
+
+#[test]
 fn disconnected_clients_do_not_bypass_metadata_command_limit() {
     run_paused(async {
         let world = Arc::new(World::new(1, STORE_LATENCY_MS).await);

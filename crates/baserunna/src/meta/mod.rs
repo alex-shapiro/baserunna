@@ -525,14 +525,17 @@ meta_cmd_names! {
 }
 
 impl MetaCmd {
-    /// Returns the ID of the user whose request runs this command, or `None` if the command comes
-    /// from a node or from a client that is not signed in.
-    pub fn caller_id(&self) -> Option<&str> {
+    /// Returns the ID of the user whose limit on concurrent commands covers this command.
+    ///
+    /// Returns `None` for commands from nodes, sign-ups, and sign-ins. The client address limit
+    /// covers sign-ups and sign-ins, so a user who reaches the limit can still sign in.
+    pub fn limited_user_id(&self) -> Option<&str> {
         match self {
             MetaCmd::Migrate
             | MetaCmd::EnsureConfig { .. }
             | MetaCmd::Signup { .. }
             | MetaCmd::GoogleLogin { .. }
+            | MetaCmd::CreateSession { .. }
             | MetaCmd::PurgePass { .. }
             | MetaCmd::ExpireSessions { .. }
             | MetaCmd::Heartbeat { .. }
@@ -540,7 +543,6 @@ impl MetaCmd {
             MetaCmd::CreateApiKey { key } => Some(&key.user_id),
             MetaCmd::SetPassword { user_id, .. }
             | MetaCmd::VerifyEmail { user_id, .. }
-            | MetaCmd::CreateSession { user_id, .. }
             | MetaCmd::DeleteSession { user_id, .. }
             | MetaCmd::RevokeSession { user_id, .. }
             | MetaCmd::RevokeSessions { user_id, .. }

@@ -1259,9 +1259,9 @@ recreate a purged database.
   behind commands from the same user. A command that waits more than 5 s
   fails with `429 rate_limited`. The command that waited is not applied. The
   limit covers commands that a client sends through any node, because the
-  lease holder enforces it. Commands from nodes, sign-ups, and Google
-  sign-ins do not count towards the limit. The client address limit covers
-  sign-ups and Google sign-ins.
+  lease holder enforces it. Commands from nodes, sign-ups, and sign-ins
+  do not count towards the limit. The client address limit covers sign-ups and
+  sign-ins, so a user who reaches the limit can still sign in.
 - **Failed sign-ins** back off per account and per client address: after 5
   failures to an account (20 from an address), each further attempt waits
   1 s, doubling to 15 min, until a success (for the account) or an hour

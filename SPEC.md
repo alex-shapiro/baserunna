@@ -1253,6 +1253,15 @@ recreate a purged database.
   take from their client address's bucket (1/s, burst 20), and sign-ups
   also from a second one (20 an hour, burst 5). A refused request gets
   `429 rate_limited` with `Retry-After` and was not applied.
+- **Metadata commands** (§8) share a single commit queue in the system
+  database, so a node runs at most 16 at once for each user
+  (`META_CMDS_PER_USER`). Later commands wait in arrival order, and only
+  behind commands from the same user. A command that waits more than 5 s
+  fails with `429 rate_limited`. The command that waited is not applied. The
+  limit covers commands that a client sends through any node, because the
+  lease holder enforces it. Commands from nodes, sign-ups, and Google
+  sign-ins do not count towards the limit. The client address limit covers
+  sign-ups and Google sign-ins.
 - **Failed sign-ins** back off per account and per client address: after 5
   failures to an account (20 from an address), each further attempt waits
   1 s, doubling to 15 min, until a success (for the account) or an hour
@@ -1758,6 +1767,7 @@ Tools:
 - TTL expiry is as precise as node store-clock measurements (§4.5), and expired data takes space until a manifest write or compaction reclaims it.
 - Change feeds report each key's latest state, not every intermediate value, and a cursor more than a transaction lifetime behind may have to start over from the current state (§6.4).
 - Rate limits and sign-in backoff are kept per node (§9): a cluster of N nodes admits up to N times each rate, and a restart forgets them.
+- The limit on concurrent metadata commands (§9) is for each user. If many accounts flood the system database together, commands from other users wait longer: about 0.3 s with 100 such accounts and 30 ms store latency.
 - Size quotas are one setting for every database; there are no per-user or per-database overrides.
 - Roles are per organization: a user cannot be granted one database of an organization only.
 - Mail is sent only through an HTTP webhook (§12).

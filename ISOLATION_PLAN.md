@@ -113,10 +113,10 @@ Each PR adds a test to check that a request of size `N` uses at most
 ### 2. Limit metadata command cost
 
 The lease holder for the system database runs all metadata commands. It limits
-the cost of each command and schedules tenants fairly. Tenant workers cannot
-isolate metadata commands because many commands read data from several owners.
-For example, `create_db` for an organization reads the caller's role in that
-organization.
+the cost of each command and the number of commands that each user runs at the
+same time. Tenant workers cannot isolate metadata commands because many
+commands read data from several owners. For example, `create_db` for an
+organization reads the caller's role in that organization.
 
 The cluster still has a limit on metadata write throughput. That limit affects
 scale, not isolation.
@@ -126,9 +126,9 @@ scale, not isolation.
 - [x] Test that each metadata command reads and writes at most a fixed number
       of entries and bytes for any amount of tenant data. Delete user and
       organization data in batches of `PAGE_MAX` rows.
-- [ ] Add a fair queue to the lease holder for the system database before it
-      runs each command. Queue authenticated requests by account and
-      unauthenticated requests by client IP address.
+- [x] Limit the metadata commands that the lease holder for the system database
+      runs at the same time for each user. Existing rate limits for each client
+      IP address cover unauthenticated requests.
 
 ### 3. Run tenant work in workers
 

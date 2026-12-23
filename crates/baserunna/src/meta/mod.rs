@@ -383,6 +383,7 @@ pub enum MetaCmd {
         method: SignInMethod,
     },
     DeleteSession {
+        user_id: String,
         token_hash: String,
     },
     /// Revokes a session by its public ID and returns its token hash.
@@ -415,6 +416,7 @@ pub enum MetaCmd {
     /// deletion and marked its storage deleted.
     DeleteDb {
         id: String,
+        actor: String,
     },
     /// Deletes up to `PAGE_MAX` rows owned by `user_id` and returns [`UserDeletion`].
     ///
@@ -520,6 +522,40 @@ meta_cmd_names! {
     AddMember => "add_member",
     SetRole => "set_role",
     RemoveMember => "remove_member",
+}
+
+impl MetaCmd {
+    /// Returns the ID of the user whose request runs this command, or `None` if the command comes
+    /// from a node or from a client that is not signed in.
+    pub fn caller_id(&self) -> Option<&str> {
+        match self {
+            MetaCmd::Migrate
+            | MetaCmd::EnsureConfig { .. }
+            | MetaCmd::Signup { .. }
+            | MetaCmd::GoogleLogin { .. }
+            | MetaCmd::PurgePass { .. }
+            | MetaCmd::ExpireSessions { .. }
+            | MetaCmd::Heartbeat { .. }
+            | MetaCmd::Leave { .. } => None,
+            MetaCmd::CreateApiKey { key } => Some(&key.user_id),
+            MetaCmd::SetPassword { user_id, .. }
+            | MetaCmd::VerifyEmail { user_id, .. }
+            | MetaCmd::CreateSession { user_id, .. }
+            | MetaCmd::DeleteSession { user_id, .. }
+            | MetaCmd::RevokeSession { user_id, .. }
+            | MetaCmd::RevokeSessions { user_id, .. }
+            | MetaCmd::DeleteApiKey { user_id, .. }
+            | MetaCmd::DeleteUser { user_id } => Some(user_id),
+            MetaCmd::SetDisabled { actor, .. }
+            | MetaCmd::CreateDb { actor, .. }
+            | MetaCmd::DeleteDb { actor, .. }
+            | MetaCmd::CreateOrg { actor, .. }
+            | MetaCmd::DeleteOrg { actor, .. }
+            | MetaCmd::AddMember { actor, .. }
+            | MetaCmd::SetRole { actor, .. }
+            | MetaCmd::RemoveMember { actor, .. } => Some(actor),
+        }
+    }
 }
 
 fn from_row<T: DeserializeOwned>(v: Json) -> Result<T> {
@@ -1150,7 +1186,9 @@ pub async fn apply(txn: &mut Txn, blobs: &BlobResolver<'_>, cmd: &MetaCmd, now_m
             };
             answer(table::insert(w.txn, w.blobs, "sessions", &to_row(&s), InsertMode::Insert).await?)
         }
-        MetaCmd::DeleteSession { token_hash } => answer(table::delete(w.txn, "sessions", &json!(token_hash)).await?),
+        MetaCmd::DeleteSession { token_hash, .. } => {
+            answer(table::delete(w.txn, "sessions", &json!(token_hash)).await?)
+        }
         MetaCmd::RevokeSession { user_id, id } => answer(revoke_session(w.txn, user_id, id).await?),
         MetaCmd::RevokeSessions { user_id, except, limit } => {
             answer(revoke_sessions(w.txn, user_id, except, *limit).await?)
@@ -1166,7 +1204,7 @@ pub async fn apply(txn: &mut Txn, blobs: &BlobResolver<'_>, cmd: &MetaCmd, now_m
         MetaCmd::CreateDb { id, owner_id, actor, name, max_dbs } => {
             answer(create_db(w, id, owner_id, actor, name, *max_dbs).await?)
         }
-        MetaCmd::DeleteDb { id } => {
+        MetaCmd::DeleteDb { id, .. } => {
             let d = get_db(w.txn, id).await?.ok_or_else(|| Error::not_found("database not found"))?;
             answer(delete_db(w, d).await?)
         }

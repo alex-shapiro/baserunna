@@ -2,7 +2,7 @@
 
 use crate::auth::{self, OidcProvider};
 use crate::cluster::{self, CLUSTER_KEY_HEADER, DEADLINE_HEADER, NoTransport, Transport};
-use crate::limits::{LimitConfig, Limiter, Rate};
+use crate::limits::{LimitConfig, Limiter, MetaCmdLimiter, Rate};
 use crate::mail::{Mail, Mailer};
 use crate::meta::{
     self, ApiKey, Batch, DbRecord, DbRef, MetaCmd, NodeRecord, Org, SYS_DB, SignInMethod, SignedUp, SignupPolicy, User,
@@ -305,6 +305,7 @@ pub struct Node {
     /// HTTP router for this node. [`Node::stop`] clears this field to break the reference cycle.
     router: Mutex<Option<axum::Router>>,
     pub limiter: Limiter,
+    meta_cmd_limiter: MetaCmdLimiter,
     pub metrics: baserunna_storage::metrics::ServerMetrics,
     hash_slots: tokio::sync::Semaphore,
     pub queries: Arc<baserunna_storage::queries::Queries>,
@@ -359,6 +360,7 @@ impl Node {
             forwards: cluster::ForwardDedup::new(Duration::from_secs(60)),
             router: Mutex::new(None),
             limiter: Limiter::default(),
+            meta_cmd_limiter: MetaCmdLimiter::default(),
             metrics: Default::default(),
             hash_slots: tokio::sync::Semaphore::new(cfg.limits.hash_concurrency.max(1)),
             queries,
@@ -840,8 +842,12 @@ impl Node {
         Err(last_err)
     }
 
-    /// Executes `cmd` locally on this node.
+    /// Executes `cmd` locally on this node, within the caller's limit on concurrent commands.
     pub async fn run_meta_local(&self, cmd: &MetaCmd) -> Result<Json> {
+        let _permit = match cmd.caller_id() {
+            Some(user_id) => Some(self.meta_cmd_limiter.acquire(user_id).await?),
+            None => None,
+        };
         let sys = self.engine.db(SYS_DB);
         let mut t = sys.begin(Isolation::Serializable, Consistency::Strong).await?;
         let r = meta::apply(&mut t, &BlobResolver { db: &sys }, cmd, self.now_ms() as i64).await?;
@@ -1569,6 +1575,7 @@ impl Node {
         self.role_cache.prune();
         self.forwards.expire();
         self.limiter.prune(&self.cfg.limits);
+        self.meta_cmd_limiter.prune();
     }
 
     /// Purges deleted databases past their grace period and deletes expired sessions

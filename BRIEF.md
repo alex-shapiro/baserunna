@@ -81,8 +81,9 @@ lets the delay grow with the number of attacking accounts.
 
 ## Cost
 
-- **New failure mode:** An account that sends too many commands at once gets a
-  retryable `503` after its deadline.
+- **New failure mode:** An account that sends too many commands at once gets
+  `429` after 5 s. We chose `429` because the node retries a `503` internally
+  until the deadline passes. The client then cannot tell if the command ran.
 - **Lower burst speed:** In the test, 16 commands at a time gave one account
   about 180 commands per second.
 - **New options:** None. The limit is a constant.
@@ -92,3 +93,22 @@ lets the delay grow with the number of attacking accounts.
 ## Verdict
 
 Build something different: approach 2, without the IP address key.
+
+The user approved this verdict.
+
+## Related plans
+
+`ISOLATION_PLAN.md`: milestone 3 moves metadata commands into a worker for the
+system database. The limit moves with `Node::run_meta_local`.
+
+## Results
+
+We tested a flood of 10,000 commands from one account with 30 ms store latency.
+Without the limit, the victim waited up to 730 ms. With the limit, the victim
+waited at most 200 ms.
+
+We built and then deleted code that held an account's slot until its commit
+finished, even if the client disconnected. We could not make a test fail
+without that code. Each command starts with a strong read, which waits for the
+store write in progress. Clients that disconnect therefore cannot fill the
+commit queue.

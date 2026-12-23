@@ -89,7 +89,7 @@ async fn logout(State(node): State<Arc<Node>>, headers: HeaderMap) -> Result<Res
     let Credential::Session { token_hash } = &p.cred else {
         return Err(Error::invalid("API keys cannot log out; revoke the key instead"));
     };
-    node.run_meta(MetaCmd::DeleteSession { token_hash: token_hash.clone() }).await?;
+    node.run_meta(MetaCmd::DeleteSession { user_id: p.user.id.clone(), token_hash: token_hash.clone() }).await?;
     node.forget_credential(&token);
     Ok(with_cookie(axum::Json(json!({})).into_response(), session_cookie(&node, "", 0)))
 }

@@ -1,12 +1,15 @@
 //! Request admission rate limiting and authentication failure backoff.
 //!
 //! Enforces token-bucket rate limits per user, API key, and client address,
-//! with exponential backoff on consecutive authentication failures.
+//! with exponential backoff on consecutive authentication failures. Limits the
+//! metadata commands that each user runs at the same time.
 
 use baserunna_util::DetHashMap;
 use baserunna_util::error::Error;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// A sustained rate with a burst allowance.
@@ -224,6 +227,43 @@ impl Limiter {
 
     pub fn tracked(&self) -> usize {
         self.buckets.lock().len() + self.failures.lock().len()
+    }
+}
+
+/// Maximum number of metadata commands that a node runs at the same time for each user.
+pub const META_CMDS_PER_USER: usize = 16;
+
+/// Maximum time that a metadata command waits for the user's earlier commands.
+const META_CMD_WAIT: Duration = Duration::from_secs(5);
+
+/// Limits each user to [`META_CMDS_PER_USER`] concurrent metadata commands.
+#[derive(Default)]
+pub struct MetaCmdLimiter {
+    permits_by_user: Mutex<DetHashMap<String, Arc<Semaphore>>>,
+}
+
+impl MetaCmdLimiter {
+    /// Waits in arrival order until `user_id` can run another command. Returns
+    /// [`Error::RateLimited`] after [`META_CMD_WAIT`].
+    pub async fn acquire(&self, user_id: &str) -> Result<OwnedSemaphorePermit, Error> {
+        let permits = self
+            .permits_by_user
+            .lock()
+            .entry(user_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(META_CMDS_PER_USER)))
+            .clone();
+        match tokio::time::timeout(META_CMD_WAIT, permits.acquire_owned()).await {
+            Ok(permit) => Ok(permit.expect("the semaphore is never closed")),
+            Err(_) => Err(Error::RateLimited {
+                message: "too many account changes in progress; retry".into(),
+                retry_after_ms: 1_000,
+            }),
+        }
+    }
+
+    /// Drops state for users without running or waiting commands.
+    pub fn prune(&self) {
+        self.permits_by_user.lock().retain(|_, permits| Arc::strong_count(permits) > 1);
     }
 }
 

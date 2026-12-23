@@ -525,10 +525,10 @@ meta_cmd_names! {
 }
 
 impl MetaCmd {
-    /// Returns the ID of the user whose limit on concurrent commands covers this command.
+    /// Returns the ID of the user whose metadata command limit covers this command.
     ///
-    /// Returns `None` for commands from nodes, sign-ups, and sign-ins. The client address limit
-    /// covers sign-ups and sign-ins, so a user who reaches the limit can still sign in.
+    /// Returns `None` for node commands, sign-ups, and sign-ins. The client address limit covers
+    /// sign-ups and sign-ins. A user at the metadata command limit can still sign in.
     pub fn limited_user_id(&self) -> Option<&str> {
         match self {
             MetaCmd::Migrate

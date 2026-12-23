@@ -58,7 +58,7 @@ fn metadata_api_rejects_bodies_over_body_limit() {
     });
 }
 
-/// Creates 1 API key every 50 ms for a victim user and returns the longest response time in milliseconds.
+/// Creates 20 API keys and returns the longest response time in milliseconds.
 async fn max_key_creation_ms(world: &World, token: &str) -> u128 {
     let mut max_ms = 0;
     for _ in 0..20 {
@@ -71,10 +71,10 @@ async fn max_key_creation_ms(world: &World, token: &str) -> u128 {
     max_ms
 }
 
-/// Longest acceptable victim response: 2 commits at [`STORE_LATENCY_MS`], plus the strong reads before them.
-const VICTIM_MAX_MS: u128 = 200;
+/// Maximum response time during a flood. This time permits a few store requests at [`STORE_LATENCY_MS`].
+const RESPONSE_MAX_MS: u128 = 200;
 const STORE_LATENCY_MS: u64 = 30;
-/// Enough commands to delay other users by over 1 s if they all enter the commit queue.
+/// Number of commands in a flood. Without the limit, a flood delays other users by more than 500 ms.
 const FLOOD_CMDS: usize = 10_000;
 
 #[test]
@@ -91,17 +91,17 @@ fn metadata_flood_does_not_delay_other_users() {
             });
         }
         let victim_ms = max_key_creation_ms(&world, &victim).await;
-        assert!(victim_ms <= VICTIM_MAX_MS, "the victim waited {victim_ms} ms");
-        let (mut created, mut refused) = (0, 0);
+        assert!(victim_ms <= RESPONSE_MAX_MS, "the victim waited {victim_ms} ms");
+        let (mut created, mut rate_limited) = (0, 0);
         while let Some(response) = flood.join_next().await {
             let response = response.unwrap();
             match response.status {
                 201 => created += 1,
-                429 => refused += 1,
+                429 => rate_limited += 1,
                 status => panic!("{status}: {:?}", response.json()),
             }
         }
-        assert!(created > 0 && refused > 0, "created {created}, refused {refused}");
+        assert!(created > 0 && rate_limited > 0, "created {created}, rate limited {rate_limited}");
         let keys = world.json(0, "GET", "/v1/api-keys?limit=1", &attacker, json!({})).await;
         assert_eq!(keys["api_keys"].as_array().map(Vec::len), Some(1), "{keys}");
         world.shutdown();
@@ -126,7 +126,7 @@ fn user_can_sign_in_during_own_metadata_flood() {
         let session = world.json(0, "POST", "/v1/auth/login", "", credentials).await;
         assert!(session["token"].is_string(), "{session}");
         let sign_in_ms = started.elapsed().as_millis();
-        assert!(sign_in_ms <= VICTIM_MAX_MS, "the user waited {sign_in_ms} ms");
+        assert!(sign_in_ms <= RESPONSE_MAX_MS, "the user waited {sign_in_ms} ms");
         world.shutdown();
     });
 }
@@ -137,16 +137,16 @@ fn disconnected_clients_do_not_bypass_metadata_command_limit() {
         let world = Arc::new(World::new(1, STORE_LATENCY_MS).await);
         let attacker = world.signup(0, "attacker@x.io").await;
         let victim = world.signup(0, "victim@x.io").await;
-        const CONNECTIONS: usize = 2_000;
-        for _ in 0..FLOOD_CMDS / CONNECTIONS {
+        const CONNECTIONS_PER_ROUND: usize = 2_000;
+        for _ in 0..FLOOD_CMDS / CONNECTIONS_PER_ROUND {
             let mut connections = tokio::task::JoinSet::new();
-            for _ in 0..CONNECTIONS {
+            for _ in 0..CONNECTIONS_PER_ROUND {
                 let (world, attacker) = (world.clone(), attacker.clone());
                 connections.spawn(async move {
                     world.call(0, "POST", "/v1/api-keys", &attacker, Bytes::from(r#"{"name":"flood"}"#)).await
                 });
             }
-            // Wait for the strong read, so that the commits are in the queue when the clients disconnect.
+            // Wait until the commits enter the queue. Each command first completes a strong read.
             tokio::time::sleep(Duration::from_millis(STORE_LATENCY_MS + 10)).await;
             connections.shutdown().await;
         }
@@ -154,7 +154,7 @@ fn disconnected_clients_do_not_bypass_metadata_command_limit() {
         let response = world.call(0, "POST", "/v1/api-keys", &victim, Bytes::from(r#"{"name":"victim"}"#)).await;
         assert_eq!(response.status, 201, "{:?}", response.json());
         let victim_ms = started.elapsed().as_millis();
-        assert!(victim_ms <= VICTIM_MAX_MS, "the victim waited {victim_ms} ms");
+        assert!(victim_ms <= RESPONSE_MAX_MS, "the victim waited {victim_ms} ms");
         world.shutdown();
     });
 }

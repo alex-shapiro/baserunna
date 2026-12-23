@@ -126,9 +126,9 @@ scale, not isolation.
 - [x] Test that each metadata command reads and writes at most a fixed number
       of entries and bytes for any amount of tenant data. Delete user and
       organization data in batches of `PAGE_MAX` rows.
-- [x] Limit the metadata commands that the lease holder for the system database
-      runs at the same time for each user. Existing rate limits for each client
-      IP address cover unauthenticated requests.
+- [x] Limit the number of metadata commands that the lease holder for the system
+      database runs at the same time for each user. The existing rate limit for
+      each client IP address covers unauthenticated requests.
 
 ### 3. Run tenant work in workers
 

@@ -38,15 +38,13 @@ only.
       `long_string_queries_respect_memory_limit` in
       `tests/event_query_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Stream JSON request bodies and
-      charge bulk insert memory to `MemoryGate`.** Parse row fields lazily and
-      reserve memory from `Content-Length`. `JsonBody` parses the full body into
-      memory before the handler checks `INSERT_MAX_ROWS`. Peak heap was 32 to 54
-      times the body size for valid small events (1.0 GiB to 1.7 GiB for a 32
-      MiB body) and 87 times for rows with an unknown column. The bulk insert
-      route avoids building a JSON tree, but its row buffer and flush hold 7 to
-      44 times the body size without a memory charge: 4 concurrent inserts held
-      2 GiB against a 768 MiB node budget. Tests:
-      `txn_event_insert_parse_stays_near_body_size` and
+      charge bulk insert memory to `MemoryGate`.** Reserve memory from
+      `Content-Length`. The row buffer and flush of a bulk insert hold 7 to 44
+      times the body size without a memory charge: 4 concurrent inserts held
+      2 GiB against a 768 MiB node budget. `JsonBody` also parses all
+      operations of a `/txn` body before the handler checks their count. The
+      commit of an `insert_events` operation uses about 1.7 KiB for each event
+      (113 MiB for 66,575 events) without a memory charge. Test:
       `concurrent_bulk_inserts_respect_node_memory_budget` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request

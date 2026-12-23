@@ -197,34 +197,6 @@ fn each_event(content_type: &str, data: &[u8], f: &mut dyn FnMut(Json) -> Result
     }
 }
 
-struct Events<'a> {
-    f: &'a mut dyn FnMut(Json) -> Result<()>,
-    failed: &'a mut Option<Error>,
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for Events<'_> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for Events<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("an array of events")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        while let Some(v) = seq.next_element::<Json>()? {
-            if let Err(e) = (self.f)(v) {
-                *self.failed = Some(e);
-                return Err(serde::de::Error::custom("rejected"));
-            }
-        }
-        Ok(())
-    }
-}
-
 struct Body<'a> {
     f: &'a mut dyn FnMut(Json) -> Result<()>,
     failed: &'a mut Option<Error>,
@@ -250,7 +222,7 @@ impl<'de> serde::de::Visitor<'de> for Body<'_> {
         f.write_str(BODY_SHAPE)
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<Option<String>, A::Error> {
-        serde::de::Visitor::visit_seq(Events { f: self.f, failed: self.failed }, seq).map(|()| None)
+        serde::de::Visitor::visit_seq(events::EventArray { f: self.f, failed: self.failed }, seq).map(|()| None)
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
         let (mut key, mut rows, mut keyed) = (None, false, false);
@@ -260,7 +232,7 @@ impl<'de> serde::de::Visitor<'de> for Body<'_> {
             }
             match k.as_str() {
                 "rows" => {
-                    map.next_value_seed(Events { f: &mut *self.f, failed: &mut *self.failed })?;
+                    map.next_value_seed(events::EventArray { f: &mut *self.f, failed: &mut *self.failed })?;
                     rows = true;
                 }
                 "idempotency_key" => {

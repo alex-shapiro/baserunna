@@ -169,7 +169,7 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        rows: Vec<Json>,
+        rows: api::EventRows,
     },
     QueryEvents(EventsQuery),
     DeleteEvents {

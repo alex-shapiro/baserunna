@@ -5,9 +5,12 @@
 //! plain field and writes base64 to the corresponding `_b64` field.
 
 use crate::{BlobMeta, Empty, is_false, json_body, present};
-use serde::{Deserialize, Deserializer, Serialize};
+use bytes::Bytes;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Maximum number of items in a page of a `scan`, `query_rows`, or `read_stream` result.
@@ -15,7 +18,7 @@ pub const PAGE_MAX: usize = 1000;
 
 /// Transaction operation. Key and value fields use the transaction's [`Encoding`](crate::Encoding).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(remote = "Self", tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Get {
         key: String,
@@ -179,7 +182,7 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        rows: Vec<Json>,
+        rows: EventRows,
     },
     QueryEvents(QueryEvents),
     DeleteEvents {
@@ -191,6 +194,89 @@ pub enum Op {
         #[serde(rename = "where")]
         filter: Json,
     },
+}
+
+impl Serialize for Op {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Op::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Op {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Op, D::Error> {
+        let text: Box<str> = Box::<RawValue>::deserialize(deserializer)?.into();
+        parse_op(text).map_err(|err| {
+            // The outer deserializer adds the position in the request body.
+            let message = err.to_string();
+            let position = format!(" at line {} column {}", err.line(), err.column());
+            serde::de::Error::custom(message.strip_suffix(&position).unwrap_or(&message))
+        })
+    }
+}
+
+/// Parses an operation. The rows of an `insert_events` operation stay as JSON text.
+fn parse_op(text: Box<str>) -> serde_json::Result<Op> {
+    #[derive(Deserialize)]
+    struct OpTag<'a> {
+        #[serde(borrow)]
+        op: Cow<'a, str>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct InsertEvents<'a> {
+        #[serde(rename = "op")]
+        _op: IgnoredAny,
+        table: String,
+        #[serde(borrow)]
+        rows: &'a RawValue,
+    }
+
+    if !serde_json::from_str::<OpTag>(&text).is_ok_and(|tag| tag.op == "insert_events") {
+        return Op::deserialize(&mut serde_json::Deserializer::from_str(&text));
+    }
+    let text = Bytes::from(String::from(text).into_bytes());
+    let insert: InsertEvents = serde_json::from_slice(&text)?;
+    let rows = EventRows::from_json(text.slice_ref(insert.rows.get().as_bytes()))?;
+    Ok(Op::InsertEvents { table: insert.table, rows })
+}
+
+/// JSON array of events.
+///
+/// The array stays as text because parsed rows can use many times more memory than the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventRows(Bytes);
+
+impl EventRows {
+    pub fn new<T: Serialize>(rows: &[T]) -> serde_json::Result<EventRows> {
+        serde_json::to_vec(rows).map(|json| EventRows(json.into()))
+    }
+
+    /// Requires `json` to be valid JSON without leading whitespace.
+    fn from_json(json: Bytes) -> serde_json::Result<EventRows> {
+        match json.first() {
+            Some(b'[') => Ok(EventRows(json)),
+            _ => Err(serde::de::Error::custom("rows must be an array of events")),
+        }
+    }
+
+    /// Returns the JSON text of the array.
+    pub fn as_json(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for EventRows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde_json::from_slice::<&RawValue>(&self.0).map_err(serde::ser::Error::custom)?.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventRows {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<EventRows, D::Error> {
+        let json: Box<str> = Box::<RawValue>::deserialize(deserializer)?.into();
+        EventRows::from_json(String::from(json).into()).map_err(serde::de::Error::custom)
+    }
 }
 
 fn default_increment() -> i64 {

@@ -185,9 +185,11 @@ fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (
     (format!("{head}{rows}}}]}}"), n)
 }
 
+/// Maximum heap bytes that a commit uses for each inserted event, in addition to the body.
+const COMMIT_BYTES_PER_EVENT: usize = 2 << 10;
+
 #[test]
-#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate"]
-fn txn_event_insert_parse_stays_near_body_size() {
+fn txn_event_insert_memory_stays_near_body_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, production_limits).await;
@@ -196,9 +198,11 @@ fn txn_event_insert_parse_stays_near_body_size() {
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
         let limit = w.node(0).cfg.max_json_body;
         let mut measured = Vec::new();
-        // The body is parsed before row validation, so unknown columns cost as much as valid rows.
         let unknown_column: (&str, fn(usize) -> String) = ("{\"a\":1}", |_| r#"{"a":1}"#.to_string());
-        for &(shape, row) in ROW_SHAPES.iter().chain([&unknown_column]) {
+        let long_user: (&str, fn(usize) -> String) =
+            ("200-byte event", |i| format!(r#"{{"user": "{i:0180}", "event": "e"}}"#));
+        let shapes = ROW_SHAPES.iter().chain([&unknown_column, &long_user]);
+        for &(shape, row) in shapes {
             for size_mib in [4, 8, 16, 32] {
                 let (body, rows) = txn_insert_body("ev", (size_mib * MIB).min(limit), row);
                 let body_bytes = body.len();
@@ -216,12 +220,14 @@ fn txn_event_insert_parse_stays_near_body_size() {
                     (w.node(0).engine.shared.memory.used() as f64 - gate_before as f64) / MIB as f64,
                     excerpt(&r)
                 );
-                measured.push((shape, body_bytes, peak));
+                let committed_rows = if r.status == 200 { rows } else { 0 };
+                measured.push((shape, body_bytes, committed_rows, peak));
             }
         }
-        for (shape, body_bytes, peak) in measured {
+        assert!(measured.iter().any(|&(_, _, committed_rows, _)| committed_rows > 0));
+        for (shape, body_bytes, committed_rows, peak) in measured {
             assert!(
-                peak <= 3 * body_bytes,
+                peak <= 3 * body_bytes + committed_rows * COMMIT_BYTES_PER_EVENT,
                 "a /txn body of {:.0} MiB with rows {shape} grew the heap by {:.0} MiB, {:.1}x the body",
                 mib(body_bytes),
                 mib(peak),

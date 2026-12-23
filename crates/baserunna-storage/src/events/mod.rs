@@ -31,10 +31,12 @@ use crate::engine::events::{self as ev, EventOp, PartRef, TableState};
 use crate::engine::{ReadValue, Txn, Value};
 use crate::table::SPACE_CATALOG;
 use crate::table::schema::{Datum, encode_row};
+use baserunna_api::EventRows;
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use schema::{EvColumn, EvType, EventSchema, Granularity, SkipIndex};
 use serde::Deserialize;
+use serde::de::DeserializeSeed;
 use serde_json::Value as Json;
 
 /// Key prefix for event table schemas, indexed by table name.
@@ -258,6 +260,36 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
     Ok(s)
 }
 
+/// Deserializes an array of events and passes each event to `f` before it parses the next event.
+pub struct EventArray<'a> {
+    pub f: &'a mut dyn FnMut(Json) -> Result<()>,
+    /// Set to the error from `f` if `f` fails.
+    pub failed: &'a mut Option<Error>,
+}
+
+impl<'de> DeserializeSeed<'de> for EventArray<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for EventArray<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an array of events")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while let Some(v) = seq.next_element::<Json>()? {
+            if let Err(e) = (self.f)(v) {
+                *self.failed = Some(e);
+                return Err(serde::de::Error::custom("rejected"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Validated and encoded rows stored in a single buffer.
 #[derive(Clone, Debug, Default)]
 pub struct ValidRows {
@@ -346,15 +378,22 @@ pub fn validate_rows(s: &EventSchema, rows: &[Json], now_ms: i64) -> Result<Vali
 
 /// Buffers `rows` for insertion into table `name` at commit and returns the
 /// number of inserted rows.
-pub async fn insert(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
-    if rows.len() > ev::INSERT_MAX_ROWS {
-        return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
-    }
+pub async fn insert(txn: &mut Txn, name: &str, rows: &EventRows, now_ms: i64) -> Result<usize> {
     let s = get_schema(txn, name).await?;
     let mut valid = ValidRows::up_to(txn.write_budget());
-    for v in rows {
-        valid.push(&s, v, now_ms)?;
+    let mut push = |event: Json| {
+        if valid.len() == ev::INSERT_MAX_ROWS {
+            return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
+        }
+        valid.push(&s, &event, now_ms)
+    };
+    let mut failed = None;
+    let mut json = serde_json::Deserializer::from_slice(rows.as_json());
+    let parsed = EventArray { f: &mut push, failed: &mut failed }.deserialize(&mut json);
+    if let Some(e) = failed {
+        return Err(e);
     }
+    parsed.map_err(|e| Error::invalid(format!("invalid JSON in rows: {e}")))?;
     let rows = valid;
     txn.insert_events(s.id, rows.iter().map(|(_, r)| Bytes::copy_from_slice(r)).collect())?;
     Ok(rows.len())

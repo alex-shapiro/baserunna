@@ -1253,6 +1253,19 @@ recreate a purged database.
   take from their client address's bucket (1/s, burst 20), and sign-ups
   also from a second one (20 an hour, burst 5). A refused request gets
   `429 rate_limited` with `Retry-After` and was not applied.
+- **Metadata command limit**: a node runs at most 16 metadata commands (§8) at
+  the same time for each user (`META_CMDS_PER_USER`). The limit prevents a user
+  from filling the commit queue that all users share.
+
+  - More commands from the same user wait in arrival order. They do not delay
+    other users.
+  - If a command waits more than 5 s, the node returns `429 rate_limited` and
+    does not apply the command.
+  - The lease holder for the system database enforces the limit. The limit
+    therefore covers commands from a user through any node.
+  - Node commands, sign-ups, and sign-ins do not count toward the limit. The
+    client address limit covers sign-ups and sign-ins. A user at the limit can
+    still sign in.
 - **Failed sign-ins** back off per account and per client address: after 5
   failures to an account (20 from an address), each further attempt waits
   1 s, doubling to 15 min, until a success (for the account) or an hour
@@ -1758,6 +1771,7 @@ Tools:
 - TTL expiry is as precise as node store-clock measurements (§4.5), and expired data takes space until a manifest write or compaction reclaims it.
 - Change feeds report each key's latest state, not every intermediate value, and a cursor more than a transaction lifetime behind may have to start over from the current state (§6.4).
 - Rate limits and sign-in backoff are kept per node (§9): a cluster of N nodes admits up to N times each rate, and a restart forgets them.
+- Many accounts together can delay metadata commands from other users, because the metadata command limit applies to each user (§9). In a test with 100 accounts and 30 ms store latency, the median wait was about 0.3 s.
 - Size quotas are one setting for every database; there are no per-user or per-database overrides.
 - Roles are per organization: a user cannot be granted one database of an organization only.
 - Mail is sent only through an HTTP webhook (§12).

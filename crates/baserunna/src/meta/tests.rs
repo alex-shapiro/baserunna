@@ -95,10 +95,10 @@ fn migrate_signup_and_dbs() {
             max_dbs: 9,
         };
         assert!(matches!(run(&db, &foreign).await, Err(Error::PermissionDenied(_))), "only for yourself");
-        run(&db, &MetaCmd::DeleteDb { id: "d1".into() }).await.unwrap();
+        run(&db, &MetaCmd::DeleteDb { id: "d1".into(), actor: "u1".into() }).await.unwrap();
         run(&db, &c("d3", "one")).await.unwrap();
-        run(&db, &MetaCmd::DeleteDb { id: "d2".into() }).await.unwrap();
-        run(&db, &MetaCmd::DeleteDb { id: "d3".into() }).await.unwrap();
+        run(&db, &MetaCmd::DeleteDb { id: "d2".into(), actor: "u1".into() }).await.unwrap();
+        run(&db, &MetaCmd::DeleteDb { id: "d3".into(), actor: "u1".into() }).await.unwrap();
         let mut t = read(&db).await;
         check_integrity(&mut t).await.unwrap();
         assert!(table::get(&mut t, "counts", &json!(["dbs", "u2"])).await.unwrap().is_none(), "no row at zero");
@@ -495,7 +495,7 @@ impl Model {
             Step::DeleteDb { pick } => {
                 let id = self.dbs.keys().nth(pick).cloned().unwrap_or_else(|| "d-missing".into());
                 let r = self.dbs.remove(&id).map(|_| ()).ok_or(Outcome::Missing);
-                (MetaCmd::DeleteDb { id }, r)
+                (MetaCmd::DeleteDb { id, actor: "u1".into() }, r)
             }
             Step::DeleteUser { user } => {
                 let cmd = MetaCmd::DeleteUser { user_id: self.uid(user) };

@@ -6,6 +6,9 @@ use crate::sim::cost::World;
 use baserunna_util::run_paused;
 use bytes::Bytes;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[test]
 fn metadata_api_rejects_ids_longer_than_id_limit() {
@@ -52,5 +55,106 @@ fn metadata_api_rejects_bodies_over_body_limit() {
             let response = world.call(0, "POST", path, &token, Bytes::from(too_large)).await;
             assert_eq!(response.status, 413, "POST {path} with a body over the limit: {:?}", response.json());
         }
+    });
+}
+
+/// Creates 20 API keys and returns the longest response time in milliseconds.
+async fn max_key_creation_ms(world: &World, token: &str) -> u128 {
+    let mut max_ms = 0;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let response = world.call(1, "POST", "/v1/api-keys", token, Bytes::from(r#"{"name":"victim"}"#)).await;
+        assert_eq!(response.status, 201, "{:?}", response.json());
+        max_ms = max_ms.max(started.elapsed().as_millis());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    max_ms
+}
+
+/// Maximum response time during a flood. This time permits a few store requests at [`STORE_LATENCY_MS`].
+const RESPONSE_MAX_MS: u128 = 200;
+const STORE_LATENCY_MS: u64 = 30;
+/// Number of commands in a flood. Without the limit, a flood delays other users by more than 500 ms.
+const FLOOD_CMDS: usize = 10_000;
+
+#[test]
+fn metadata_flood_does_not_delay_other_users() {
+    run_paused(async {
+        let world = Arc::new(World::new(3, STORE_LATENCY_MS).await);
+        let attacker = world.signup(0, "attacker@x.io").await;
+        let victim = world.signup(0, "victim@x.io").await;
+        let mut flood = tokio::task::JoinSet::new();
+        for i in 0..FLOOD_CMDS {
+            let (world, attacker) = (world.clone(), attacker.clone());
+            flood.spawn(async move {
+                world.call(i % 3, "POST", "/v1/api-keys", &attacker, Bytes::from(r#"{"name":"flood"}"#)).await
+            });
+        }
+        let victim_ms = max_key_creation_ms(&world, &victim).await;
+        assert!(victim_ms <= RESPONSE_MAX_MS, "the victim waited {victim_ms} ms");
+        let (mut created, mut rate_limited) = (0, 0);
+        while let Some(response) = flood.join_next().await {
+            let response = response.unwrap();
+            match response.status {
+                201 => created += 1,
+                429 => rate_limited += 1,
+                status => panic!("{status}: {:?}", response.json()),
+            }
+        }
+        assert!(created > 0 && rate_limited > 0, "created {created}, rate limited {rate_limited}");
+        let keys = world.json(0, "GET", "/v1/api-keys?limit=1", &attacker, json!({})).await;
+        assert_eq!(keys["api_keys"].as_array().map(Vec::len), Some(1), "{keys}");
+        world.shutdown();
+    });
+}
+
+#[test]
+fn user_can_sign_in_during_own_metadata_flood() {
+    run_paused(async {
+        let world = Arc::new(World::new(1, STORE_LATENCY_MS).await);
+        let token = world.signup(0, "user@x.io").await;
+        let mut flood = tokio::task::JoinSet::new();
+        for _ in 0..FLOOD_CMDS {
+            let (world, token) = (world.clone(), token.clone());
+            flood.spawn(async move {
+                world.call(0, "POST", "/v1/api-keys", &token, Bytes::from(r#"{"name":"flood"}"#)).await
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let credentials = json!({"email": "user@x.io", "password": "password-123"});
+        let session = world.json(0, "POST", "/v1/auth/login", "", credentials).await;
+        assert!(session["token"].is_string(), "{session}");
+        let sign_in_ms = started.elapsed().as_millis();
+        assert!(sign_in_ms <= RESPONSE_MAX_MS, "the user waited {sign_in_ms} ms");
+        world.shutdown();
+    });
+}
+
+#[test]
+fn disconnected_clients_do_not_bypass_metadata_command_limit() {
+    run_paused(async {
+        let world = Arc::new(World::new(1, STORE_LATENCY_MS).await);
+        let attacker = world.signup(0, "attacker@x.io").await;
+        let victim = world.signup(0, "victim@x.io").await;
+        const CONNECTIONS_PER_ROUND: usize = 2_000;
+        for _ in 0..FLOOD_CMDS / CONNECTIONS_PER_ROUND {
+            let mut connections = tokio::task::JoinSet::new();
+            for _ in 0..CONNECTIONS_PER_ROUND {
+                let (world, attacker) = (world.clone(), attacker.clone());
+                connections.spawn(async move {
+                    world.call(0, "POST", "/v1/api-keys", &attacker, Bytes::from(r#"{"name":"flood"}"#)).await
+                });
+            }
+            // Wait until the commits enter the queue. Each command first completes a strong read.
+            tokio::time::sleep(Duration::from_millis(STORE_LATENCY_MS + 10)).await;
+            connections.shutdown().await;
+        }
+        let started = Instant::now();
+        let response = world.call(0, "POST", "/v1/api-keys", &victim, Bytes::from(r#"{"name":"victim"}"#)).await;
+        assert_eq!(response.status, 201, "{:?}", response.json());
+        let victim_ms = started.elapsed().as_millis();
+        assert!(victim_ms <= RESPONSE_MAX_MS, "the victim waited {victim_ms} ms");
+        world.shutdown();
     });
 }

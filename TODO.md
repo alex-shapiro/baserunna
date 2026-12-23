@@ -665,3 +665,11 @@ only.
       10 s request deadline. Deleting an account with many keys or sessions can
       time out with `outcome_unknown: true`. The user must then retry deletion.
       We have not measured this timeout with a probe test.
+- [ ] [untriaged · Verification] **Fix the intermittent failure of
+      `fs_store_conforms` on Linux.** Check how `StoreClock` rounds its error
+      bounds. The failure can stop the full test suite on unchanged code. The
+      test in `tests/store_conformance.rs` failed in 3 of 5 separate runs. Its
+      `store_clock` check reported a file timestamp 1 ms to 2 ms before the
+      measured window. The cause is unknown. In a probe test, new file
+      timestamps were at most 0.3 ms behind the system clock. That delay does
+      not explain the failure.

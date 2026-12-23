@@ -153,7 +153,7 @@ pub async fn create_db(
             if !deleted {
                 return Err(Error::AlreadyExists(m));
             }
-            node.run_meta(MetaCmd::DeleteDb { id: existing.id.clone() }).await?;
+            node.run_meta(MetaCmd::DeleteDb { id: existing.id.clone(), actor: p.user.id.clone() }).await?;
             node.forget_db_name(&existing.owner_id, &c.name);
             node.run_meta_as(create).await?
         }
@@ -189,7 +189,7 @@ async fn delete_db(
     ctx.db.mark_deleted().await?;
     node.env.crash_point().await;
     // Ignore `NotFound` if a concurrent repair already removed the metadata record after the manifest was marked deleted.
-    match node.run_meta(MetaCmd::DeleteDb { id: ctx.rec.id.clone() }).await {
+    match node.run_meta(MetaCmd::DeleteDb { id: ctx.rec.id.clone(), actor: ctx.principal.user.id.clone() }).await {
         Ok(_) | Err(Error::NotFound(_)) => {}
         Err(e) => {
             return Err(Error::Unavailable { message: e.message(), retry_after_ms: None, outcome_unknown: true });

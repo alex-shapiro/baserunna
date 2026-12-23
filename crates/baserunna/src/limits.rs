@@ -1,12 +1,15 @@
-//! Request admission rate limiting and authentication failure backoff.
+//! Request limits and authentication failure backoff.
 //!
-//! Enforces token-bucket rate limits per user, API key, and client address,
-//! with exponential backoff on consecutive authentication failures.
+//! - Token buckets limit the request rate for each user, API key, and client address.
+//! - Exponential backoff limits consecutive authentication failures.
+//! - [`MetaCmdLimiter`] limits concurrent metadata commands for each user.
 
 use baserunna_util::DetHashMap;
 use baserunna_util::error::Error;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// A sustained rate with a burst allowance.
@@ -224,6 +227,44 @@ impl Limiter {
 
     pub fn tracked(&self) -> usize {
         self.buckets.lock().len() + self.failures.lock().len()
+    }
+}
+
+/// Maximum number of concurrent metadata commands for each user on a node.
+pub const META_CMDS_PER_USER: usize = 16;
+
+/// Maximum time that a metadata command waits for earlier commands from the same user.
+const META_CMD_WAIT_MAX: Duration = Duration::from_secs(5);
+
+/// Limits each user to [`META_CMDS_PER_USER`] concurrent metadata commands.
+#[derive(Default)]
+pub struct MetaCmdLimiter {
+    semaphores_by_user: Mutex<DetHashMap<String, Arc<Semaphore>>>,
+}
+
+impl MetaCmdLimiter {
+    /// Waits in arrival order for permission to run a command for `user_id`.
+    ///
+    /// Returns [`Error::RateLimited`] if the wait is longer than [`META_CMD_WAIT_MAX`].
+    pub async fn acquire(&self, user_id: &str) -> Result<OwnedSemaphorePermit, Error> {
+        let semaphore = self
+            .semaphores_by_user
+            .lock()
+            .entry(user_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(META_CMDS_PER_USER)))
+            .clone();
+        match tokio::time::timeout(META_CMD_WAIT_MAX, semaphore.acquire_owned()).await {
+            Ok(permit) => Ok(permit.expect("the semaphore is never closed")),
+            Err(_) => Err(Error::RateLimited {
+                message: "too many account changes in progress; retry".into(),
+                retry_after_ms: 1_000,
+            }),
+        }
+    }
+
+    /// Removes users that do not have running or waiting commands.
+    pub fn prune(&self) {
+        self.semaphores_by_user.lock().retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
     }
 }
 

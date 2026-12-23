@@ -533,7 +533,9 @@ async fn db_routing(State(node): State<Arc<Node>>, mut req: Request, next: Next)
                 if fresh.id == rec.id {
                     // Finish any interrupted deletion where the manifest was marked deleted before metadata removal.
                     probe::hit(Probe::DeletionRepaired);
-                    match node.run_meta(crate::meta::MetaCmd::DeleteDb { id: rec.id.clone() }).await {
+                    let delete =
+                        crate::meta::MetaCmd::DeleteDb { id: rec.id.clone(), actor: principal.user.id.clone() };
+                    match node.run_meta(delete).await {
                         Ok(_) | Err(Error::NotFound(_)) => node.forget_db_name(&rec.owner_id, &rec.name),
                         Err(e) => return Err(e),
                     }

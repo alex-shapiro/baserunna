@@ -155,7 +155,7 @@ async fn fill_limits(db: &Arc<Db>, env: &baserunna_util::env::Env, cfg: &NodeCon
         max_dbs: cfg.max_dbs_per_owner,
     };
     cmds.push(create_db(cfg.max_dbs_per_owner));
-    cmds.push(MetaCmd::DeleteDb { id: format!("db-dbowner-{}", cfg.max_dbs_per_owner) });
+    cmds.push(MetaCmd::DeleteDb { id: format!("db-dbowner-{}", cfg.max_dbs_per_owner), actor: "u1".into() });
     cmds.extend((0..cfg.max_dbs_per_owner).map(create_db));
     cmds.extend(
         ["node-a", "node-b", "node-c"].map(|id| MetaCmd::Heartbeat { node: node_record(id), dead_after_ms: 3_600_000 }),
@@ -193,7 +193,7 @@ fn worst_case_commands(
         MetaCmd::VerifyEmail { user_id: "victim".into(), email: max_length_email("victim") },
         MetaCmd::SetDisabled { actor: "admin".into(), user_id: "victim".into(), disabled: true },
         create_session_cmds("victim", PAGE_MAX + 1, LIVE_SESSION_EXPIRES_MS).pop().unwrap(),
-        MetaCmd::DeleteSession { token_hash: victim_session.clone() },
+        MetaCmd::DeleteSession { user_id: "victim".into(), token_hash: victim_session.clone() },
         MetaCmd::RevokeSession { user_id: "victim".into(), id: format!("id-{victim_session}") },
         MetaCmd::RevokeSessions { user_id: "m0".into(), except: Some(token_hash("m0", 0)), limit: META_BATCH },
         MetaCmd::CreateApiKey { key: api_key("victim", PAGE_MAX) },
@@ -205,7 +205,7 @@ fn worst_case_commands(
             name: padded_name("shared", 0, 63),
             max_dbs: cfg.max_dbs_per_owner,
         },
-        MetaCmd::DeleteDb { id: "db-dbowner-0".into() },
+        MetaCmd::DeleteDb { id: "db-dbowner-0".into(), actor: "u1".into() },
         MetaCmd::DeleteUser { user_id: "victim".into() },
         MetaCmd::DeleteUser { user_id: "m0".into() },
         MetaCmd::DeleteUser { user_id: "dbowner".into() },
@@ -261,7 +261,7 @@ async fn add_unlimited_data(db: &Arc<Db>, env: &baserunna_util::env::Env, cfg: &
                 max_dbs: cfg.max_dbs_per_owner,
             });
         }
-        cmds.push(MetaCmd::DeleteDb { id: format!("db-{id}-gone") });
+        cmds.push(MetaCmd::DeleteDb { id: format!("db-{id}-gone"), actor: "u1".into() });
         cmds.push(MetaCmd::CreateOrg {
             id: format!("org-{id}"),
             name: padded_name("o", i, ORG_NAME_MAX),

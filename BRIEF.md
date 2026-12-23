@@ -109,8 +109,14 @@ system database. The limit moves with `Node::run_meta_local`.
   data as deleted. This needs about 900 deletions at once from one user, and a
   later request finishes the deletion.
 - Rejected: password changes, password resets, and session revocations wait
-  behind the user's own flood. No test reproduced this. A refused request is not
-  applied, and the user can retry. A fix needs a second limit.
+  behind the user's own flood. No test reproduced this. The user can retry a
+  refused request. A fix needs a second limit.
+- Rejected: account deletion, organization deletion, and session revocation can
+  return `429` after some batches are applied. This needs more than one batch of
+  rows and a flood from the same user. A retry finishes the work.
+- Rejected: during a rolling upgrade, a new lease holder refuses sign-outs and
+  database deletions from old nodes. The effect ends with the upgrade, and no
+  data is lost. We do not support mixed versions yet.
 
 ## Results
 

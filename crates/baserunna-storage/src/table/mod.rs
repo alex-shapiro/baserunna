@@ -774,8 +774,8 @@ async fn select(
     while let Some(page) = pages.next(txn).await? {
         for it in &page {
             let (pk, row) = path.row(txn, s, it).await?;
-            let Some(row) = row else { continue };
-            if path.filter.as_ref().is_some_and(|f| !row_matches(f, &row.0)) {
+            let Some(mut row) = row else { continue };
+            if path.filter.as_ref().is_some_and(|f| !row_matches(f, &mut row.0)) {
                 continue;
             }
             let cost = row_key(s.id, &pk).len() + 8;
@@ -950,8 +950,15 @@ fn filter_arg(ty: ColType, v: &Json, name: &str) -> Result<Datum> {
     datum_from_json(ty, v, name)
 }
 
-fn row_matches(f: &RowFilter, row: &Row) -> bool {
-    f.eval(&mut |id| row.get(id).filter(|d| !d.is_null()))
+/// Evaluates `f`, then frees the JSON values that it parsed, because a caller can hold many rows.
+fn row_matches(f: &RowFilter, row: &mut Row) -> bool {
+    let is_match = f.eval(&mut |id| row.get(id).filter(|d| !d.is_null()));
+    for datum in row.values_mut() {
+        if let Datum::Json(doc) = datum {
+            doc.free_value();
+        }
+    }
+    is_match
 }
 
 fn plain(d: &Datum) -> Option<filter::Plain<'_>> {
@@ -1144,8 +1151,8 @@ pub async fn query(txn: &mut Txn, table: &str, q: &Query) -> Result<QueryResult>
         let full = page.len() == page_size;
         for (pos, it) in page.iter().enumerate() {
             examined += 1;
-            if let (_, Some((row, _))) = path.row(txn, &s, it).await?
-                && path.filter.as_ref().is_none_or(|f| row_matches(f, &row))
+            if let (_, Some((mut row, _))) = path.row(txn, &s, it).await?
+                && path.filter.as_ref().is_none_or(|f| row_matches(f, &mut row))
             {
                 rows.push(row_to_json(&s, &row));
             }

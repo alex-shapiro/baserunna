@@ -141,6 +141,11 @@ impl JsonDoc {
     pub fn value(&self) -> &Json {
         self.value.get_or_init(|| serde_json::from_str(&self.text).expect("rows contain only valid JSON"))
     }
+
+    /// Frees the parsed value and keeps the text.
+    pub fn free_value(&mut self) {
+        self.value.take();
+    }
 }
 
 impl TryFrom<Json> for JsonDoc {

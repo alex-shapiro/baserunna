@@ -56,7 +56,7 @@ only.
       without a tree.** A filter that compares a JSON column with an object or
       an array, or that uses `contains`, parses the document of each row into a
       tree of values. A document with 4.5 MiB of small objects uses about
-      390 MiB.
+      415 MiB, and three such columns in one row use about 1,190 MiB.
 - [ ] [blocker · Tenant resource exhaustion] **Return stored JSON as text.** The
       server builds a tree of JSON values for each response. A read of one row
       with 15 MiB of small JSON objects used 2,498 MiB. A read of 14 MiB of

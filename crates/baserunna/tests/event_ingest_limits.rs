@@ -437,6 +437,31 @@ fn filter_parses_a_json_column_once() {
 }
 
 #[test]
+fn filtered_write_keeps_no_parsed_documents() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (value, _) = json_rows(3 * MIB / 2, |_| r#"{"a":1}"#.to_string());
+        for id in 0..5 {
+            let row = format!(r#"{{"row":{{"id":{id},"v":{value}}}}}"#);
+            let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", row).await;
+            assert_eq!(r.status, 201, "{}", excerpt(&r));
+        }
+        let delete = r#"{"where":{"filter":{"col":"v","op":"contains","value":{"a":1}}}}"#;
+        let (r, peak) = post_measured(&w, &t, "tables/t/rows/delete", delete.to_string()).await;
+        assert_eq!((r.status, &r.json()["count"]), (200, &json!(5)), "{}", excerpt(&r));
+        assert!(peak <= 200 * MIB, "{:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
 #[ignore = "TODO blocker: return stored JSON as text"]
 fn stored_json_read_memory_stays_near_response_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();

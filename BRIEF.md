@@ -81,3 +81,9 @@ Round 1:
 - **Accepted:** a single large event still used 49 to 98 times the body size. We reproduced it with client requests. It breaks goal 4 in SPEC §1. The fix is a length check before the parse.
 - **Accepted:** the brief and `TODO.md` did not state the remaining problem in other operations. The fix changes text and adds an ignored test.
 - **Rejected for this branch:** parse `insert_row` and `append` one operation at a time. The problem is real, but the fix is a separate task in milestone 1. `TODO.md` records it.
+
+Round 2 (verdict: merge, no bugs found):
+
+- **Rejected:** delete the SPEC sentence about parsing events one at a time. Users do not notice it.
+- **Rejected:** the 2 MiB text limit can reject a large event with many escape sequences. An example is 700 KB of escaped Cyrillic text. The case is rare, the error is clear, and a higher limit uses more memory for each event.
+- **Rejected for this branch:** concurrent events can add up without a memory charge. `TODO.md` already records this blocker.

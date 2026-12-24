@@ -4,7 +4,7 @@ Planned work: milestone 1 of `ISOLATION_PLAN.md`.
 
 ## Problem
 
-A user can crash a node with a single `/txn` request. A 32 MiB body with an `insert_events` operation uses up to 87 times its size in memory. The crash affects all tenants on the node. The user can cause it by accident with a large batch of small events.
+A user can crash a node with a single `insert_events` operation. A 32 MiB `/txn` body uses up to 87 times its size in memory. The crash affects all tenants on the node. The user can cause it by accident with a large batch of small events.
 
 The memory is not necessary. We measured the extra memory of the parser on 32 MiB bodies:
 
@@ -37,11 +37,12 @@ ClickHouse parses inserted rows directly into columns and does not build a docum
 
 - Users learn no new concepts or options.
 - The server finds an invalid row when it runs the operation, not when it reads the body. The response is still `400`.
+- An event can have at most 2 MiB of JSON text. The limit of 1 MiB for an encoded event already applies. The new limit affects only events with many escape sequences or much whitespace.
 - If a transaction conflicts and runs again, the server parses the rows again.
 
 ## Size
 
-About 120 lines of code, without tests.
+About 120 lines of code, without tests. The result is about 150 lines.
 
 ## Design
 
@@ -62,10 +63,21 @@ We measured `/txn` bodies through the whole server.
 | --- | --- | --- |
 | 32 MiB of rows with an unknown column, rejected | 2,788 MiB | 32 MiB |
 | 32 MiB of `{"event":"x"}`, rejected | 1,714 MiB | 32 MiB |
+| 32 MiB in a single event, rejected | 3,150 MiB | 32 MiB |
 | 4 MiB of small events, committed | 155 MiB | 113 MiB |
 
 The commit uses most of the remaining memory: about 1.7 KiB for each event. The limits of 100,000 events and 16 MiB for each transaction cap this memory. `TODO.md` records it. This branch does not change the commit.
 
+This branch does not fix the other `/txn` operations. A 32 MiB body still uses 1,746 MiB for `insert_row` and 1,705 MiB for `append`. The next task in milestone 1 fixes them.
+
 ## Verdict
 
 Build it.
+
+## Review decisions
+
+Round 1:
+
+- **Accepted:** a single large event still used 49 to 98 times the body size. We reproduced it with client requests. It breaks goal 4 in SPEC §1. The fix is a length check before the parse.
+- **Accepted:** the brief and `TODO.md` did not state the remaining problem in other operations. The fix changes text and adds an ignored test.
+- **Rejected for this branch:** parse `insert_row` and `append` one operation at a time. The problem is real, but the fix is a separate task in milestone 1. `TODO.md` records it.

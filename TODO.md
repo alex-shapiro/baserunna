@@ -42,9 +42,11 @@ only.
       `Content-Length`. The row buffer and flush of a bulk insert hold 7 to 44
       times the body size without a memory charge: 4 concurrent inserts held
       2 GiB against a 768 MiB node budget. `JsonBody` also parses all
-      operations of a `/txn` body before the handler checks their count. The
-      commit of an `insert_events` operation uses about 1.7 KiB for each event
-      (113 MiB for 66,575 events) without a memory charge. Test:
+      other operations of a `/txn` body into JSON trees before a handler checks
+      a limit. A 32 MiB body used 1,746 MiB for `insert_row` and 1,705 MiB for
+      `append`. The commit of an `insert_events` operation uses about 1.7 KiB for each event
+      (113 MiB for 66,575 events) without a memory charge. Tests:
+      `txn_row_and_stream_parse_stays_near_body_size` and
       `concurrent_bulk_inserts_respect_node_memory_budget` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request

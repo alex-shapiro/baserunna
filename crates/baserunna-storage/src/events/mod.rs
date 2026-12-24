@@ -261,19 +261,15 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
 
 /// Returns the text between the brackets of a JSON array of events.
 pub fn array_items(array: &RawValue) -> Result<&str> {
-    let items = array.get().strip_prefix('[').and_then(|items| items.strip_suffix(']'));
-    items.ok_or_else(|| Error::invalid("rows must be an array of events"))
+    baserunna_util::json::array_items(array).ok_or_else(|| Error::invalid("rows must be an array of events"))
 }
 
 /// Parses `events` one at a time and passes each event to `on_event`.
 ///
 /// Commas or whitespace separate the events.
 pub fn for_each_event(events: &str, mut on_event: impl FnMut(Json) -> Result<()>) -> Result<()> {
-    let mut rest = events;
-    for index in 0.. {
+    for (index, event) in baserunna_util::json::split_values(events).enumerate() {
         let invalid = |e: serde_json::Error| Error::invalid(format!("event {index}: invalid JSON: {e}"));
-        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
-        let Some(event) = values.next() else { break };
         let text = event.map_err(invalid)?.get();
         if text.len() > schema::EVENT_JSON_MAX_BYTES {
             return Err(Error::TooLarge(format!(
@@ -282,8 +278,6 @@ pub fn for_each_event(events: &str, mut on_event: impl FnMut(Json) -> Result<()>
             )));
         }
         on_event(serde_json::from_str(text).map_err(invalid)?)?;
-        rest = rest[values.byte_offset()..].trim_start();
-        rest = rest.strip_prefix(',').unwrap_or(rest);
     }
     Ok(())
 }

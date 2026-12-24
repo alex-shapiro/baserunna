@@ -1,6 +1,7 @@
 //! Event table schemas, row validation, time parsing, and partitioning.
 
-use crate::table::schema::{Datum, Row, valid_ident};
+use crate::table::schema::{Datum, Row, decode_row, valid_ident};
+use baserunna_util::codec::{DResult, DecodeError};
 use baserunna_util::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
@@ -433,6 +434,17 @@ pub fn datum(c: &EvColumn, v: &Json) -> Result<Datum> {
             _ => return Err(Error::invalid(format!("column {:?} expects a JSON object, got {v}", c.name))),
         },
     })
+}
+
+/// Decodes a stored event and parses its JSON columns, which the event engine flattens to paths.
+pub fn decode_event(data: &[u8]) -> DResult<Row> {
+    let mut row = decode_row(data)?;
+    for datum in row.values_mut() {
+        if let Datum::JsonText(text) = datum {
+            *datum = Datum::Json(serde_json::from_str(text).map_err(|_| DecodeError("bad json"))?);
+        }
+    }
+    Ok(row)
 }
 
 pub fn row_json(s: &EventSchema, row: &Row) -> Map<String, Json> {

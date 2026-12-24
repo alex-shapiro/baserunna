@@ -1,62 +1,53 @@
-# Limit the memory of parsed JSON bodies
+# Keep rows and records as JSON text
 
 - **Problem:** One tenant can stop a node that other tenants use. A 32 MiB body of
-  small JSON objects uses about 1.7 GiB after the server parses it. The node memory
-  budget is 768 MiB.
-- **Necessity:** The problem stays if we do nothing. A few requests are sufficient.
-  `TODO.md` lists it as a blocker.
-- **Request:** The plan is to parse the body in small steps. The real need is a
-  limit on memory for each request.
-- **Precedent:** Elasticsearch limits request memory with circuit breakers. They
-  reject a request before it uses too much memory.
-- **Cost:** One new limit and one new reason for a 413 response. Some requests with
-  very many small JSON values stop working.
-- **Size:** About 30 lines of production code, plus tests.
-- **Verdict:** Build something different. Reject a body before parsing if its
-  estimated memory is more than 128 MiB.
+  small JSON objects used about 1.7 GiB. The node memory budget is 768 MiB.
+- **Necessity:** A few requests are sufficient. `TODO.md` lists it as a blocker.
+- **Request:** The server parsed rows and records into trees of maps, and then
+  wrote the trees back as text or typed columns. The trees were not necessary.
+- **Precedent:** PostgreSQL validates a `json` value and stores its text.
+- **Cost:** One small dependency (`serde-transcode`) and one new `Datum` variant.
+- **Size:** About 250 lines of production code.
+- **Verdict:** Build it. The user approved this design in place of a limit alone.
 
 ## Design
 
-The server already scans each JSON body before it parses the body. A similar scan
-counts objects, arrays, and commas, and estimates the memory of the parsed body.
-The limit applies to `/txn`, row inserts, stream appends, and other JSON routes.
-It does not count the rows of `insert_events`, which the server keeps as text.
+- `json::compact` validates JSON text and removes whitespace in one pass. It
+  accepts the same text as the tree parser. In a test, it was 7 times faster.
+- The server handles one row or record at a time. It reads each row value into the
+  type of its column. A JSON column stays as text (`Datum::JsonText`).
+- A stored JSON column also stays as text until a filter or a response needs it.
+  Event tables parse it immediately because they flatten it into columns.
+- Keys, filters, queries, and the `set` field of updates need a parsed value. The
+  server estimates the memory for these fields and rejects a body above 128 MiB.
 
-Measured on 4 MiB bodies, as multiples of the body size:
+## Results
 
-| Body                          | Actual | Estimate |
-| ----------------------------- | ------ | -------- |
-| One row of `{"a":1}` objects  | 100.1  | 93.5     |
-| One row of integers           | 81.0   | 51.0     |
-| Rows with 7 typical columns   | 5.0    | 7.6      |
-| Records `{"json":{"a":1}}`    | 51.2   | 82.2     |
+| Request                              | Before    | After   |
+| ------------------------------------ | --------- | ------- |
+| 15 MiB row of `{"a":1}` in `/txn`    | see below | 45 MiB  |
+| Upsert over a stored 15 MiB row      | 1,281 MiB | 60 MiB  |
+| 14 MiB of JSON records               | see below | 45 MiB  |
+| Largest key or filter that is parsed | no limit  | 264 MiB |
 
-## Result
+Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` used
+1,705 MiB.
 
-- The user approved the limit and the loss of some very large batches.
-- The largest measured heap growth for an accepted body was 264 MiB for the
-  parser and 399 MiB for a full row insert. Without the limit, the parser used
-  about 1.7 GiB. Rejected bodies used no extra memory.
-- These batches still work: 10,000 rows of 50 integer columns, 100,000 records of
-  `{"json":{"a":1}}`, and 100,000 transactional events of 10 columns.
-- The production change is about 80 lines, not 30. The extra lines leave out the
-  `insert_events` rows from the estimate and return `413` instead of `400`. The
-  design is still smaller than the alternative.
-- An append of 100,000 records of `{"json":{"a":1,"b":2}}` is over the limit. The
-  client can split it or send NDJSON.
-- This change does not limit the total for concurrent requests. `TODO.md` keeps
-  that work. The plan is in `ISOLATION_PLAN.md`.
+## Behavior changes
 
-## Rejected: parse one operation at a time
+- Stored JSON keeps the key order of the client. Before, the server sorted keys.
+- The server stores duplicate keys. A read returns the last value, as before.
+- NDJSON appends now reject text that the server cannot read back, such as `1e400`.
+- NDJSON and text appends stop at 100,000 records before they store more lines.
 
-This design keeps rows and records as text until the server executes each one. It
-uses the least memory and rejects no valid request. It needs new handling for each
-operation, a new limit for each row, and changes to the public `Op` type. The
-estimated size is 150 to 250 lines. It does not protect the other JSON routes.
+## Not in this branch
 
-## Review decisions
+- Reads still build trees. A read of one 15 MiB row used 2,498 MiB. See `TODO.md`.
+- No limit applies to the total for concurrent requests. See `TODO.md` and
+  `ISOLATION_PLAN.md`.
 
-- Accepted: NDJSON and text appends stored all lines before the record limit.
-  A 16 MiB body used 1,032 MiB. `parse_lines` now stops at the limit.
-- Accepted: JSON appends of small records can reach the memory limit before the
-  record limit. `SPEC.md` now states this.
+## Rejected: only limit the estimated memory
+
+The first version of this branch rejected bodies above an estimate of 128 MiB. It
+rejected valid batches, such as a 2.2 MiB append of 100,000 records, and still used
+up to 399 MiB for an accepted row insert.

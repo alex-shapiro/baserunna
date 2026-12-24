@@ -19,8 +19,10 @@ use baserunna_storage::ops::{self, EncodingExt, Op, OpCtx, exec_ops, user_key};
 use baserunna_storage::table::{self, BlobResolver, InsertMode, Query, Selection};
 use baserunna_storage::txns::OpenTxn;
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json::{array_items, split_values};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -841,13 +843,15 @@ async fn drop_index(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbC
     Ok(axum::Json(out))
 }
 
+/// Maximum rows in an insert request.
+const INSERT_MAX_ROWS: usize = 10_000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InsertBody {
-    #[serde(default)]
-    row: Option<Json>,
-    #[serde(default)]
-    rows: Option<Vec<Json>>,
+struct InsertBody<'a> {
+    #[serde(borrow)]
+    row: Option<&'a RawValue>,
+    rows: Option<&'a RawValue>,
     #[serde(default)]
     upsert: bool,
     #[serde(default)]
@@ -858,16 +862,22 @@ async fn insert_rows(
     State(node): State<Arc<Node>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
-    JsonBody(b): JsonBody<InsertBody>,
+    req: Request,
 ) -> Result<Response> {
+    let text = super::read_json_text(req, &node).await?;
+    let b: InsertBody = super::deserialize_json(&text)?;
     let name = param(&p, "t")?.to_string();
-    let rows: Vec<Json> = match (b.row, b.rows) {
-        (Some(r), None) => vec![r],
-        (None, Some(rs)) => rs,
+    let rows: Vec<&RawValue> = match (b.row, b.rows) {
+        (Some(row), None) => vec![row],
+        (None, Some(rows)) => {
+            let items = array_items(rows).ok_or_else(|| Error::invalid("rows must be an array"))?;
+            let rows = split_values(items).take(INSERT_MAX_ROWS + 1).collect::<serde_json::Result<_>>();
+            rows.map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?
+        }
         _ => return Err(Error::invalid("provide exactly one of row or rows")),
     };
-    if rows.is_empty() || rows.len() > 10_000 {
-        return Err(Error::invalid("insert 1..=10000 rows per request"));
+    if rows.is_empty() || rows.len() > INSERT_MAX_ROWS {
+        return Err(Error::invalid(format!("insert 1..={INSERT_MAX_ROWS} rows per request")));
     }
     let mode = if b.upsert { InsertMode::Upsert } else { InsertMode::Insert };
     let db = ctx.db.clone();

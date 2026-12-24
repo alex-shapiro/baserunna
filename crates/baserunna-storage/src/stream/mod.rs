@@ -12,10 +12,12 @@ use crate::ops::EncodingExt;
 use baserunna_api::{self as api, b64};
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json;
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 pub use filter::Filter;
@@ -115,8 +117,10 @@ impl Body {
         Body { json: false, headers: Vec::new(), data: data.into() }
     }
 
-    pub fn json(v: &Json) -> Body {
-        Body { json: true, headers: Vec::new(), data: Bytes::from(v.to_string()) }
+    /// Validates JSON `text` and stores it without whitespace.
+    pub fn json(text: &str) -> Result<Body> {
+        let data = json::compact(text).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+        Ok(Body { json: true, headers: Vec::new(), data: Bytes::from(data) })
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -160,11 +164,49 @@ impl Body {
     }
 }
 
-/// Validates and encodes [`api::NewRecord`] into a stored [`Body`].
-pub fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
+/// Parses a JSON array of [`api::NewRecord`] one record at a time.
+pub fn parse_records(records: &RawValue, enc: api::Encoding) -> Result<Vec<Body>> {
+    let items = json::array_items(records).ok_or_else(|| Error::invalid("records must be an array"))?;
+    let mut out = Vec::new();
+    for (i, record) in json::split_values(items).enumerate() {
+        check_record_count(i + 1)?;
+        let body = record.map_err(|e| Error::invalid(e.to_string())).and_then(|text| record_body(text.get(), enc));
+        out.push(body.map_err(|e| match e {
+            Error::InvalidArgument(m) => Error::invalid(format!("record {i}: {m}")),
+            e => e,
+        })?);
+    }
+    Ok(out)
+}
+
+fn check_record_count(count: usize) -> Result<()> {
+    if count > es::APPEND_MAX_RECORDS {
+        return Err(Error::TooLarge(format!("a transaction appends at most {} records", es::APPEND_MAX_RECORDS)));
+    }
+    Ok(())
+}
+
+/// Validates and encodes the JSON text of an [`api::NewRecord`] into a stored [`Body`].
+fn record_body(text: &str, enc: api::Encoding) -> Result<Body> {
+    /// Reads JSON `null` as a value instead of an absent field.
+    fn present<'a, D: Deserializer<'a>>(field: D) -> std::result::Result<Option<&'a RawValue>, D::Error> {
+        <&RawValue>::deserialize(field).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecordFields<'a> {
+        value: Option<String>,
+        #[serde(borrow, default, deserialize_with = "present")]
+        json: Option<&'a RawValue>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    }
+
+    let r: RecordFields = serde_json::from_str(text).map_err(|e| Error::invalid(e.to_string()))?;
     let mut b = match (r.value, r.json) {
         (Some(v), None) => Body::text(enc.decode(&v, "value")?),
-        (None, Some(j)) => Body::json(&j),
+        (None, Some(j)) => Body::json(j.get())?,
         _ => return Err(Error::invalid("a record has exactly one of value and json")),
     };
     if r.headers.len() > HEADERS_MAX {
@@ -181,9 +223,9 @@ pub fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
     Ok(b)
 }
 
-/// Splits a body of lines into records: each line JSON with `json`, text
+/// Splits a body of lines into records: each line JSON with `is_json`, text
 /// otherwise. Empty lines and a leading byte order mark are skipped.
-pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
+pub fn parse_lines(data: &Bytes, is_json: bool) -> Result<Vec<Body>> {
     let data = &data.slice(if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }..);
     let mut out = Vec::new();
     let mut start = 0;
@@ -194,17 +236,13 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        if out.len() == es::APPEND_MAX_RECORDS {
-            return Err(Error::TooLarge(format!("a transaction appends at most {} records", es::APPEND_MAX_RECORDS)));
-        }
+        check_record_count(out.len() + 1)?;
         let slice = data.slice(at..at + line.len());
-        if json {
-            if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
-                return Err(Error::invalid(format!("line {} is not JSON", i + 1)));
-            }
-            baserunna_util::json::reject_inexact_integers(line)
-                .map_err(|e| Error::invalid(format!("line {}: {e}", i + 1)))?;
-            out.push(Body { json: true, headers: Vec::new(), data: slice });
+        if is_json {
+            let invalid = |e: String| Error::invalid(format!("line {}: {e}", i + 1));
+            json::reject_inexact_integers(line).map_err(invalid)?;
+            let text = std::str::from_utf8(line).map_err(|e| invalid(e.to_string()))?;
+            out.push(Body::json(text).map_err(|e| invalid(e.message()))?);
         } else {
             out.push(Body::text(slice));
         }

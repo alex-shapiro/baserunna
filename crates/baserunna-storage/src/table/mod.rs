@@ -10,10 +10,13 @@ use crate::filter::{self, Target, Test};
 use baserunna_api::{self as api, b64};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
-use schema::{ColType, Column, Datum, IndexDef, IndexState, Row, TableSchema, datum_from_json, key_from_json};
+use schema::{
+    ColType, Column, Datum, IndexDef, IndexState, Row, TableSchema, datum_from_json, datum_from_text, key_from_json,
+};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use tuple::Key;
@@ -451,18 +454,19 @@ impl BlobResolver<'_> {
     }
 }
 
-async fn row_from_json(s: &TableSchema, obj: &Json, blobs: &BlobResolver<'_>, base: Option<&Row>) -> Result<Row> {
-    let obj = obj.as_object().ok_or_else(|| Error::invalid("row must be a JSON object"))?;
-    for k in obj.keys() {
+async fn row_from_json(s: &TableSchema, row: &RawValue, blobs: &BlobResolver<'_>, base: Option<&Row>) -> Result<Row> {
+    let values: BTreeMap<String, &RawValue> =
+        serde_json::from_str(row.get()).map_err(|e| Error::invalid(format!("row must be a JSON object: {e}")))?;
+    for k in values.keys() {
         if s.column(k).is_none() {
             return Err(Error::invalid(format!("unknown column {k:?}")));
         }
     }
     let mut row = Row::new();
     for c in &s.columns {
-        let d = match obj.get(&c.name) {
+        let d = match values.get(&c.name) {
             Some(v) => {
-                let d = datum_from_json(c.ty, v, &c.name)?;
+                let d = datum_from_text(c.ty, v.get(), &c.name)?;
                 match (c.ty, d) {
                     (ColType::Blob, Datum::Str(id)) => Datum::Blob(blobs.resolve(&id).await?),
                     (_, d) => d,
@@ -616,20 +620,24 @@ impl Expiry {
     }
 }
 
+fn raw_json(value: &Json) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).expect("JSON values serialize")
+}
+
 pub async fn insert(txn: &mut Txn, blobs: &BlobResolver<'_>, table: &str, obj: &Json, mode: InsertMode) -> Result<()> {
-    insert_expiring(txn, blobs, table, obj, mode, None).await
+    insert_expiring(txn, blobs, table, &raw_json(obj), mode, None).await
 }
 
 pub async fn insert_expiring(
     txn: &mut Txn,
     blobs: &BlobResolver<'_>,
     table: &str,
-    obj: &Json,
+    row: &RawValue,
     mode: InsertMode,
     ttl: Option<Ttl>,
 ) -> Result<()> {
     let s = get_schema(txn, table).await?;
-    let row = row_from_json(&s, obj, blobs, None).await?;
+    let row = row_from_json(&s, row, blobs, None).await?;
     let pk = pk_keys_of_row(&s, &row)?;
     let old = load_row(txn, &s, &pk).await?;
     if old.is_some() && mode == InsertMode::Insert {
@@ -676,7 +684,7 @@ async fn update_stored(
     set: &Json,
     expiry: Expiry,
 ) -> Result<()> {
-    let row = row_from_json(s, set, blobs, Some(&old.0)).await?;
+    let row = row_from_json(s, &raw_json(set), blobs, Some(&old.0)).await?;
     let ttl = expiry.of(old.1);
     update_indexes(txn, s, pk, Some((&old.0, old.1)), Some((&row, ttl))).await?;
     write_row(txn, s, pk, &row, ttl, Some(&old))
@@ -954,7 +962,7 @@ fn plain(d: &Datum) -> Option<filter::Plain<'_>> {
         Datum::Str(s) => Plain::Str(s),
         Datum::Bytes(b) => Plain::Bytes(b),
         Datum::Json(j) => Plain::Json(j),
-        Datum::Blob(_) => return None,
+        Datum::JsonText(_) | Datum::Blob(_) => return None,
     })
 }
 
@@ -967,18 +975,21 @@ impl filter::Arg for Datum {
 impl Target<Datum> for &Datum {
     fn equals(&self, arg: &Datum) -> bool {
         match (self, arg) {
-            (Datum::Json(x), Datum::Json(y)) => Target::equals(&x, y),
+            (x, Datum::Json(y)) => x.as_json().is_some_and(|x| Target::equals(&&*x, y)),
             _ => Target::order(self, arg) == Some(std::cmp::Ordering::Equal),
         }
     }
 
     fn eq_hash(&self) -> Option<u64> {
-        plain(self).map(filter::Plain::eq_hash)
+        match self.as_json() {
+            Some(value) => Some(filter::Plain::Json(&value).eq_hash()),
+            None => plain(self).map(filter::Plain::eq_hash),
+        }
     }
 
     fn order(&self, arg: &Datum) -> Option<std::cmp::Ordering> {
-        if let (Datum::Json(x), Datum::Json(y)) = (self, arg) {
-            return Target::order(&x, y);
+        if let Datum::Json(y) = arg {
+            return Target::order(&&*self.as_json()?, y);
         }
         let (a, b) = (self.to_key()?, arg.to_key()?);
         (std::mem::discriminant(&a) == std::mem::discriminant(&b)).then(|| a.cmp_key(&b))
@@ -988,7 +999,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.starts_with(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => x.starts_with(p),
-            (Datum::Json(x), Datum::Json(p)) => Target::starts_with(&x, p),
+            (x, Datum::Json(p)) => x.as_json().is_some_and(|x| Target::starts_with(&&*x, p)),
             _ => false,
         }
     }
@@ -997,7 +1008,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.contains(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => filter::contains_bytes(x, p),
-            (Datum::Json(x), Datum::Json(p)) => Target::contains(&x, p),
+            (x, Datum::Json(p)) => x.as_json().is_some_and(|x| Target::contains(&&*x, p)),
             _ => false,
         }
     }

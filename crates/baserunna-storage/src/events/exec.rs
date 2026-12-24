@@ -10,13 +10,13 @@ use super::agg::{State, Val};
 use super::json;
 use super::part::{self, Caching, ColRef, GranStat, PartMeta, ReadStats, Reading, Stat};
 use super::query::{AggFn, Expr, Filter, Interval, Mode, Named, Query, Stage};
-use super::schema::{EvColumn, EvType, EventSchema, NOW, parse_rfc3339};
+use super::schema::{EvColumn, EvType, EventSchema, NOW, decode_event, parse_rfc3339};
 use super::vector::{Phys, Vector};
 use crate::engine::events::{self as ev, PartRef, Pos, Runs};
 use crate::engine::{Shared, Txn, Value};
 use crate::filter::{self, Plain, Target, Test};
 use crate::queries::{QueryBytes, QueryGrant, QueryMemory};
-use crate::table::schema::{Datum, Row, decode_row};
+use crate::table::schema::{Datum, Row};
 use baserunna_api::b64;
 use baserunna_util::DetHashMap;
 use baserunna_util::codec::{Reader, Writer};
@@ -318,6 +318,7 @@ pub(crate) fn datum_val(d: &Datum) -> Val {
         Datum::Float(f) => Val::Float(*f),
         Datum::Str(s) => Val::Str(s.clone()),
         Datum::Json(j) => Val::from_json(j),
+        Datum::JsonText(_) => Val::from_json(&d.to_json()),
         Datum::Bytes(b) => Val::Str(b64::encode(b)),
         Datum::Blob(_) => Val::Null,
     }
@@ -1832,7 +1833,7 @@ pub async fn input(txn: &mut Txn, s: &EventSchema, from: i64, to: i64) -> Result
     for it in txn.scan(&ev::rows(s.id), false, usize::MAX >> 1).await? {
         let (_, pos) = ev::parse_row_key(&it.key).ok_or_else(|| Error::internal("bad unsealed row key"))?;
         let Value::Inline(b) = &it.value else { return Err(Error::internal("unsealed row stored out of line")) };
-        unsealed.push((pos, decode_row(b).map_err(|_| Error::internal("corrupt unsealed row"))?));
+        unsealed.push((pos, decode_event(b).map_err(|_| Error::internal("corrupt unsealed row"))?));
     }
     Ok(Input { refs, unsealed })
 }

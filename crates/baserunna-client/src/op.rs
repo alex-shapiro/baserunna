@@ -7,6 +7,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -347,8 +348,8 @@ impl Op {
             }
             Op::Increment { key, by } => api::Op::Increment { key: k(&key), by, ttl_ms: None },
             Op::GetRow { table, pk } => api::Op::GetRow { table, pk },
-            Op::InsertRow { table, row, ttl_ms } => api::Op::InsertRow { table, row, ttl_ms },
-            Op::UpsertRow { table, row } => api::Op::UpsertRow { table, row, ttl_ms: None },
+            Op::InsertRow { table, row, ttl_ms } => api::Op::InsertRow { table, row: raw_json(&row), ttl_ms },
+            Op::UpsertRow { table, row } => api::Op::UpsertRow { table, row: raw_json(&row), ttl_ms: None },
             Op::UpdateRow { table, pk, set } => api::Op::UpdateRow { table, pk, set, ttl_ms: None },
             Op::DeleteRow { table, pk } => api::Op::DeleteRow { table, pk },
             Op::UpdateRows { table, selection, set } => {
@@ -360,8 +361,8 @@ impl Op {
                 api::Op::QueryRows { table, index, eq, range, filter, limit: Some(limit), reverse, cursor }
             }
             Op::Append { stream, records, create } => {
-                let records = records.into_iter().map(new_record).collect();
-                api::Op::Append { stream, records, expect_seq: None, create }
+                let records: Vec<_> = records.into_iter().map(new_record).collect();
+                api::Op::Append { stream, records: raw_json(&records), expect_seq: None, create }
             }
             Op::ReadStream(r) => api::Op::ReadStream(r),
             Op::SetConsumer { stream, consumer, seq } => api::Op::SetConsumer { stream, consumer, seq },
@@ -370,6 +371,10 @@ impl Op {
             }
         }
     }
+}
+
+fn raw_json(value: &impl Serialize) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).expect("operation values serialize to JSON")
 }
 
 fn new_record(NewRecord { body, headers }: NewRecord) -> api::NewRecord {

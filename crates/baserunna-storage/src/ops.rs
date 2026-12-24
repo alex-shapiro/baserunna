@@ -104,12 +104,12 @@ pub enum Op {
     },
     InsertRow {
         table: String,
-        row: Json,
+        row: Box<RawValue>,
         ttl_ms: Option<u64>,
     },
     UpsertRow {
         table: String,
-        row: Json,
+        row: Box<RawValue>,
         ttl_ms: Option<u64>,
     },
     UpdateRow {
@@ -146,7 +146,7 @@ pub enum Op {
     },
     Append {
         stream: String,
-        records: Vec<api::NewRecord>,
+        records: Box<RawValue>,
         expect_seq: Option<u64>,
         create: bool,
     },
@@ -650,7 +650,7 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             Ok(OpResult::QueryRows(api::RowsResult { rows: r.rows, next_cursor: r.next_cursor }))
         }
         Op::Append { stream: name, records, expect_seq, create } => {
-            let bodies = records.iter().cloned().map(|r| stream::record_body(r, enc)).collect::<Result<Vec<_>>>()?;
+            let bodies = stream::parse_records(records, enc)?;
             let shared = ctx.db.shared();
             let to = AppendTo {
                 name,

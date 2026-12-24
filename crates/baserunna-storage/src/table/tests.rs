@@ -1283,12 +1283,26 @@ fn rows_expire_with_their_index_entries() {
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         let up = InsertMode::Upsert;
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 1, "email": "a@x", "age": 2}), up, ttl(10_000))
-            .await
-            .unwrap();
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 2, "email": "b@x", "age": 3}), up, ttl(10_000))
-            .await
-            .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 1, "email": "a@x", "age": 2})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 2, "email": "b@x", "age": 3})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
         assert!(update(&mut t, &blobs, "people", &json!(2), &json!({"age": 4})).await.unwrap());
         let c = db.commit_detailed(t.into_request()).await.unwrap();
         let expires = c.time_ms + 10_000;

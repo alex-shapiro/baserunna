@@ -119,7 +119,7 @@ impl<'a, I: Iterator<Item = (Pos, &'a [u8])>> Iterator for Decoding<'_, I> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (pos, r) = self.rows.next()?;
-        Some(match crate::table::schema::decode_row(r) {
+        Some(match super::schema::decode_event(r) {
             Ok(row) => (PartSize::of(&row, r.len(), self.defaults), Ok(PosRow { pos, row })),
             Err(_) => (PartSize::default(), Err(baserunna_util::error::Error::internal("corrupt event row"))),
         })

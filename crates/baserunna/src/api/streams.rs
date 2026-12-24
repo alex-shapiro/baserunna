@@ -20,6 +20,7 @@ use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -169,7 +170,19 @@ async fn append(
         .map_err(|_| Error::TooLarge(format!("appends are limited to {limit} bytes")))?;
     let bodies: Vec<Body> = match ct.as_str() {
         "" | "application/json" => {
-            let b: api::AppendRequest = super::parse_json(&data)?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AppendBody<'a> {
+                #[serde(borrow)]
+                records: &'a RawValue,
+                expect_seq: Option<u64>,
+                #[serde(default)]
+                create: bool,
+                idempotency_key: Option<String>,
+                encoding: Option<api::Encoding>,
+            }
+
+            let b: AppendBody = super::deserialize_json(&data)?;
             expect = expect.or(b.expect_seq);
             create |= b.create;
             key = one_idempotency_key(key, b.idempotency_key)?;
@@ -177,7 +190,7 @@ async fn append(
                 Some(e) => e,
                 None => encoding_param(&q)?,
             };
-            b.records.into_iter().map(|r| stream::record_body(r, enc)).collect::<Result<_>>()?
+            stream::parse_records(b.records, enc)?
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => stream::parse_lines(&data, true)?,
         "text/plain" => stream::parse_lines(&data, false)?,

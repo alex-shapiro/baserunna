@@ -152,9 +152,10 @@ where
         let text = read_json_text(req, state).await?;
         let mut parsed_size = parsed_size_estimate(&text);
         if parsed_size > PARSED_JSON_MAX_BYTES {
-            parsed_size -= insert_events_rows_size(&text);
+            parsed_size -= unparsed_ops_size(&text);
         }
-        parse_json_of_size(&text, parsed_size).map(Req)
+        check_parsed_size(parsed_size)?;
+        deserialize_json(&text).map(Req)
     }
 }
 
@@ -228,33 +229,31 @@ async fn read_json_text<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes
     Ok(if text.iter().all(|c| c.is_ascii_whitespace()) { Bytes::from_static(b"{}") } else { text })
 }
 
-/// Returns the part of [`parsed_size_estimate`] for the rows of `insert_events` operations in
-/// `text`. These rows stay as text when the server parses a transaction.
-fn insert_events_rows_size(text: &[u8]) -> usize {
+/// Returns the part of [`parsed_size_estimate`] for rows, records, and events in the operations of
+/// a transaction. These fields stay as text when the server parses the transaction.
+fn unparsed_ops_size(text: &[u8]) -> usize {
     #[derive(Deserialize)]
     struct OpsBody<'a> {
         #[serde(borrow)]
-        ops: Vec<OpRows<'a>>,
+        ops: Vec<OpData<'a>>,
     }
 
     #[derive(Deserialize)]
-    struct OpRows<'a> {
+    struct OpData<'a> {
         op: &'a str,
+        #[serde(alias = "row", alias = "records")]
         rows: Option<&'a RawValue>,
     }
 
     let ops = serde_json::from_slice::<OpsBody>(text).map(|body| body.ops).unwrap_or_default();
-    let event_rows = ops.iter().filter(|op| op.op == "insert_events").filter_map(|op| op.rows);
-    event_rows.map(|rows| parsed_size_estimate(rows.get().as_bytes())).sum()
+    let data = ops
+        .iter()
+        .filter(|op| matches!(op.op, "insert_row" | "upsert_row" | "append" | "insert_events"))
+        .filter_map(|op| op.rows);
+    data.map(|rows| parsed_size_estimate(rows.get().as_bytes())).sum()
 }
 
-/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that uses too much
-/// memory after parsing.
-pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> Result<T> {
-    parse_json_of_size(text, parsed_size_estimate(text))
-}
-
-fn parse_json_of_size<T: DeserializeOwned>(text: &[u8], parsed_size: usize) -> Result<T> {
+fn check_parsed_size(parsed_size: usize) -> Result<()> {
     if parsed_size > PARSED_JSON_MAX_BYTES {
         return Err(Error::TooLarge(format!(
             "the JSON body needs about {} MiB of memory after parsing, more than the limit of {} MiB; \
@@ -263,6 +262,20 @@ fn parse_json_of_size<T: DeserializeOwned>(text: &[u8], parsed_size: usize) -> R
             PARSED_JSON_MAX_BYTES >> 20
         )));
     }
+    Ok(())
+}
+
+/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that uses too much
+/// memory after parsing.
+pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> Result<T> {
+    check_parsed_size(parsed_size_estimate(text))?;
+    deserialize_json(text)
+}
+
+/// Deserializes `text` as JSON and rejects out-of-range integer literals.
+///
+/// Use [`parse_json`] if `T` contains JSON values, because this function does not limit memory.
+fn deserialize_json<'a, T: Deserialize<'a>>(text: &'a [u8]) -> Result<T> {
     reject_inexact_integers(text)
         .and_then(|()| serde_json::from_slice(text).map_err(|e| e.to_string()))
         .map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))

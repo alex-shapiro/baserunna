@@ -94,13 +94,15 @@ pub enum Op {
     },
     InsertRow {
         table: String,
-        row: Json,
+        /// JSON text of an object.
+        row: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
     UpsertRow {
         table: String,
-        row: Json,
+        /// JSON text of an object.
+        row: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
@@ -151,7 +153,8 @@ pub enum Op {
     },
     Append {
         stream: String,
-        records: Vec<NewRecord>,
+        /// JSON text of an array of [`NewRecord`].
+        records: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -194,15 +197,43 @@ pub enum Op {
     },
 }
 
-/// Deserializes operations and keeps the rows of `insert_events` as text.
+/// Deserializes operations and keeps rows, records, and events as text.
 ///
 /// The derived deserializer of [`Op`] cannot keep a field as text because `Op` has a tag.
 pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Op>, D::Error> {
     use serde::de::Error;
 
+    let texts = Vec::<&RawValue>::deserialize(deserializer)?.into_iter().enumerate();
+    let ops = texts.map(|(i, text)| parse_op(text.get()).map_err(|e| D::Error::custom(format!("op {i}: {e}"))));
+    ops.collect()
+}
+
+fn parse_op(text: &str) -> serde_json::Result<Op> {
     #[derive(Deserialize)]
     struct OpName {
         op: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct InsertRow {
+        #[serde(rename = "op")]
+        _op: String,
+        table: String,
+        row: Box<RawValue>,
+        ttl_ms: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Append {
+        #[serde(rename = "op")]
+        _op: String,
+        stream: String,
+        records: Box<RawValue>,
+        expect_seq: Option<u64>,
+        #[serde(default)]
+        create: bool,
     }
 
     #[derive(Deserialize)]
@@ -214,15 +245,25 @@ pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Res
         rows: Box<RawValue>,
     }
 
-    let parse_op = |text| match serde_json::from_str::<OpName>(text)?.op.as_str() {
-        "insert_events" => {
-            serde_json::from_str(text).map(|InsertEvents { table, rows, .. }| Op::InsertEvents { table, rows })
+    Ok(match serde_json::from_str::<OpName>(text)?.op.as_str() {
+        "insert_row" => {
+            let InsertRow { table, row, ttl_ms, .. } = serde_json::from_str(text)?;
+            Op::InsertRow { table, row, ttl_ms }
         }
-        _ => serde_json::from_str(text),
-    };
-    let texts = Vec::<&RawValue>::deserialize(deserializer)?.into_iter().enumerate();
-    let ops = texts.map(|(i, text)| parse_op(text.get()).map_err(|e| D::Error::custom(format!("op {i}: {e}"))));
-    ops.collect()
+        "upsert_row" => {
+            let InsertRow { table, row, ttl_ms, .. } = serde_json::from_str(text)?;
+            Op::UpsertRow { table, row, ttl_ms }
+        }
+        "append" => {
+            let Append { stream, records, expect_seq, create, .. } = serde_json::from_str(text)?;
+            Op::Append { stream, records, expect_seq, create }
+        }
+        "insert_events" => {
+            let InsertEvents { table, rows, .. } = serde_json::from_str(text)?;
+            Op::InsertEvents { table, rows }
+        }
+        _ => serde_json::from_str(text)?,
+    })
 }
 
 fn default_increment() -> i64 {

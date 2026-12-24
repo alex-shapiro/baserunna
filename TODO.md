@@ -37,22 +37,22 @@ only.
       110 MiB to 152 MiB, so 32 parts need about 5 GiB (extrapolated). Test:
       `long_string_queries_respect_memory_limit` in
       `tests/event_query_limits.rs`.
-- [ ] [blocker · Tenant resource exhaustion] **Stream JSON request bodies and
-      charge bulk insert memory to `MemoryGate`.** Reserve memory from
-      `Content-Length` before the server parses a body. These steps use many
-      times the body size without a memory charge:
+- [ ] [blocker · Tenant resource exhaustion] **Charge request parsing and bulk
+      insert memory to `MemoryGate`.** Reserve memory before the server parses a
+      body. These steps use many times the body size without a memory charge:
 
-      - **Transaction parsing:** `JsonBody` parses all operations except
-        `insert_events` into JSON trees before a handler checks a limit. A
-        32 MiB body used 1,746 MiB for `insert_row` and 1,705 MiB for `append`.
+      - **JSON bodies:** The parser can use up to 240 MiB for one request. The
+        server limits each request but not the total for concurrent requests.
+      - **NDJSON and text appends:** `parse_lines` stores all records before the
+        server checks `APPEND_MAX_RECORDS`. A 16 MiB body of 2-byte lines used
+        1,032 MiB.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
         body size. Four concurrent inserts used 2 GiB. The node budget was
         768 MiB.
       - **Transactional event commits:** The commit of `insert_events` uses
         about 1.7 KiB for each event. A commit of 66,575 events used 113 MiB.
 
-      Tests: `txn_row_and_stream_parse_stays_near_body_size` and
-      `concurrent_bulk_inserts_respect_node_memory_budget` in
+      Test: `concurrent_bulk_inserts_respect_node_memory_budget` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request
       bodies.** Enforce a read timeout while receiving request bodies. The

@@ -35,6 +35,31 @@ pub fn reject_inexact_integers(text: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Estimates the peak memory, in bytes, to parse `text` into JSON values.
+///
+/// The peak for a large body is at most about twice the estimate. The weights come from heap
+/// measurements of `serde_json` values.
+pub fn parsed_size_estimate(text: &[u8]) -> usize {
+    let mut size = text.len();
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => {
+                i += 1;
+                while i < text.len() && text[i] != b'"' {
+                    i += if text[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' => size += 600,
+            b'[' => size += 160,
+            b',' => size += 100,
+            _ => {}
+        }
+        i += 1;
+    }
+    size
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

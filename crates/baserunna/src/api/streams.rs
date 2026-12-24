@@ -169,8 +169,7 @@ async fn append(
         .map_err(|_| Error::TooLarge(format!("appends are limited to {limit} bytes")))?;
     let bodies: Vec<Body> = match ct.as_str() {
         "" | "application/json" => {
-            let b: api::AppendRequest =
-                super::parse_json(&data).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?;
+            let b: api::AppendRequest = super::parse_json(&data)?;
             expect = expect.or(b.expect_seq);
             create |= b.create;
             key = one_idempotency_key(key, b.idempotency_key)?;

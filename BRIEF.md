@@ -31,8 +31,18 @@ Measured on 4 MiB bodies, as multiples of the body size:
 | Rows with 7 typical columns   | 5.0    | 7.6      |
 | Records `{"json":{"a":1}}`    | 51.2   | 82.2     |
 
-The estimate was as low as 0.6 times the actual memory. Thus, a request can use
-about 200 MiB before the server rejects it.
+## Result
+
+- The user approved the limit and the loss of some very large batches.
+- The largest measured heap growth for an accepted body was 240 MiB. Without the
+  limit, it was about 1.7 GiB. Rejected bodies used no extra memory.
+- These batches still work: 10,000 rows of 50 integer columns, 100,000 records of
+  `{"json":{"a":1}}`, and 100,000 transactional events of 10 columns.
+- The production change is about 80 lines, not 30. The extra lines leave out the
+  `insert_events` rows from the estimate and return `413` instead of `400`. The
+  design is still smaller than the alternative.
+- This change does not limit the total for concurrent requests. `TODO.md` keeps
+  that work. The plan is in `ISOLATION_PLAN.md`.
 
 ## Rejected: parse one operation at a time
 

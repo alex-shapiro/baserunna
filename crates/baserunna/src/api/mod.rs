@@ -27,12 +27,14 @@ use baserunna_storage::engine::{Committed, Consistency, Db, Txn};
 use baserunna_storage::timing;
 use baserunna_util::access::Access;
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json::{parsed_size_estimate, reject_inexact_integers};
 use baserunna_util::log::{self, REQUEST_ID_HEADER};
 use baserunna_util::probe::{self, Probe};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +51,9 @@ const BIND_BODY_MAX: usize = 1 << 30;
 
 /// Maximum request body size in bytes for routes that run metadata commands.
 pub(crate) const META_BODY_MAX: usize = 64 * 1024;
+
+/// Maximum estimated memory of a parsed JSON request body.
+const PARSED_JSON_MAX_BYTES: usize = 128 << 20;
 
 /// Reconstructs an [`Error`] from a JSON error response, falling back to `status`
 /// if the `error` object is missing.
@@ -144,7 +149,12 @@ where
         if <E::Body as api::Body>::CONTENT_TYPE.is_none() {
             return E::Body::decode(Bytes::new()).map(Req).map_err(Error::invalid);
         }
-        JsonBody::<E::Body>::from_request(req, state).await.map(|b| Req(b.0))
+        let text = read_json_text(req, state).await?;
+        let mut parsed_size = parsed_size_estimate(&text);
+        if parsed_size > PARSED_JSON_MAX_BYTES {
+            parsed_size -= insert_events_rows_size(&text);
+        }
+        parse_json_of_size(&text, parsed_size).map(Req)
     }
 }
 
@@ -205,19 +215,57 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     type Rejection = Error;
 
     async fn from_request(req: Request, state: &S) -> Result<Self> {
-        let b = Bytes::from_request(req, state).await.map_err(|e| match e.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("request body too large".into()),
-            _ => Error::invalid(format!("could not read body: {e}")),
-        })?;
-        let b: &[u8] = if b.iter().all(|c| c.is_ascii_whitespace()) { b"{}" } else { &b };
-        parse_json(b).map(JsonBody).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))
+        parse_json(&read_json_text(req, state).await?).map(JsonBody)
     }
 }
 
-/// Deserializes `text` as JSON after rejecting out-of-range integer literals.
-pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> std::result::Result<T, String> {
-    baserunna_util::json::reject_inexact_integers(text)?;
-    serde_json::from_slice(text).map_err(|e| e.to_string())
+/// Reads a request body and returns `{}` if the body is empty.
+async fn read_json_text<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes> {
+    let text = Bytes::from_request(req, state).await.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("request body too large".into()),
+        _ => Error::invalid(format!("could not read body: {e}")),
+    })?;
+    Ok(if text.iter().all(|c| c.is_ascii_whitespace()) { Bytes::from_static(b"{}") } else { text })
+}
+
+/// Returns the part of [`parsed_size_estimate`] for the rows of `insert_events` operations in
+/// `text`. These rows stay as text when the server parses a transaction.
+fn insert_events_rows_size(text: &[u8]) -> usize {
+    #[derive(Deserialize)]
+    struct OpsBody<'a> {
+        #[serde(borrow)]
+        ops: Vec<OpRows<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct OpRows<'a> {
+        op: &'a str,
+        rows: Option<&'a RawValue>,
+    }
+
+    let ops = serde_json::from_slice::<OpsBody>(text).map(|body| body.ops).unwrap_or_default();
+    let event_rows = ops.iter().filter(|op| op.op == "insert_events").filter_map(|op| op.rows);
+    event_rows.map(|rows| parsed_size_estimate(rows.get().as_bytes())).sum()
+}
+
+/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that uses too much
+/// memory after parsing.
+pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> Result<T> {
+    parse_json_of_size(text, parsed_size_estimate(text))
+}
+
+fn parse_json_of_size<T: DeserializeOwned>(text: &[u8], parsed_size: usize) -> Result<T> {
+    if parsed_size > PARSED_JSON_MAX_BYTES {
+        return Err(Error::TooLarge(format!(
+            "the JSON body needs about {} MiB of memory after parsing, more than the limit of {} MiB; \
+             split it into smaller requests",
+            parsed_size.div_ceil(1 << 20),
+            PARSED_JSON_MAX_BYTES >> 20
+        )));
+    }
+    reject_inexact_integers(text)
+        .and_then(|()| serde_json::from_slice(text).map_err(|e| e.to_string()))
+        .map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))
 }
 
 /// Extracts a bearer token or session cookie from `headers`.

@@ -1330,6 +1330,8 @@ Responses include the `x-request-id` header (§7).
 
 If a request JSON body contains an integer outside of the signed and unsigned 64-bit ranges, the request is rejected with `400`.
 
+The node estimates the memory of a parsed JSON body from its size and its count of objects, arrays, and commas. It rejects a body with an estimate above 128 MiB with `413`. The estimate does not include `insert_events` rows in `/txn`.
+
 Errors are returned as
 `{"error": {"code", "message", "retryable", "details"?}}`:
 

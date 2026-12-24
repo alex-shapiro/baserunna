@@ -87,7 +87,7 @@ Each PR adds a test to check that a request of size `N` uses at most
 - [ ] Stream-parse JSON request bodies for KV and transaction operations. This
       PR covers part of the `TODO.md` item "Stream JSON request bodies and
       charge bulk insert memory to `MemoryGate`".
-- [ ] Stream-parse JSON request bodies for event rows. This PR covers another
+- [x] Stream-parse JSON request bodies for event rows. This PR covers another
       part of that `TODO.md` item.
 - [ ] Limit the rows that a bulk insert buffers before a flush. This PR
       completes that `TODO.md` item.

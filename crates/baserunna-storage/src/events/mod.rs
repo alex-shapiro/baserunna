@@ -36,6 +36,7 @@ use bytes::Bytes;
 use schema::{EvColumn, EvType, EventSchema, Granularity, SkipIndex};
 use serde::Deserialize;
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 /// Key prefix for event table schemas, indexed by table name.
 pub const SCHEMAS: &[u8] = &[SPACE_CATALOG, b'e', b'/'];
@@ -258,6 +259,35 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
     Ok(s)
 }
 
+/// Returns the text between the brackets of a JSON array of events.
+pub fn array_items(array: &RawValue) -> Result<&str> {
+    let items = array.get().strip_prefix('[').and_then(|items| items.strip_suffix(']'));
+    items.ok_or_else(|| Error::invalid("rows must be an array of events"))
+}
+
+/// Parses `events` one at a time and passes each event to `on_event`.
+///
+/// Commas or whitespace separate the events.
+pub fn for_each_event(events: &str, mut on_event: impl FnMut(Json) -> Result<()>) -> Result<()> {
+    let mut rest = events;
+    for index in 0.. {
+        let invalid = |e: serde_json::Error| Error::invalid(format!("event {index}: invalid JSON: {e}"));
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
+        let Some(event) = values.next() else { break };
+        let text = event.map_err(invalid)?.get();
+        if text.len() > schema::EVENT_JSON_MAX_BYTES {
+            return Err(Error::TooLarge(format!(
+                "event {index} exceeds {} bytes of JSON text",
+                schema::EVENT_JSON_MAX_BYTES
+            )));
+        }
+        on_event(serde_json::from_str(text).map_err(invalid)?)?;
+        rest = rest[values.byte_offset()..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest);
+    }
+    Ok(())
+}
+
 /// Validated and encoded rows stored in a single buffer.
 #[derive(Clone, Debug, Default)]
 pub struct ValidRows {
@@ -344,17 +374,22 @@ pub fn validate_rows(s: &EventSchema, rows: &[Json], now_ms: i64) -> Result<Vali
     Ok(out)
 }
 
-/// Buffers `rows` for insertion into table `name` at commit and returns the
+#[cfg(test)]
+async fn insert(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
+    insert_json(txn, name, &serde_json::value::to_raw_value(rows).unwrap(), now_ms).await
+}
+
+/// Buffers the JSON array `rows` for insertion into table `name` at commit and returns the
 /// number of inserted rows.
-pub async fn insert(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
-    if rows.len() > ev::INSERT_MAX_ROWS {
-        return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
-    }
+pub async fn insert_json(txn: &mut Txn, name: &str, rows: &RawValue, now_ms: i64) -> Result<usize> {
     let s = get_schema(txn, name).await?;
     let mut valid = ValidRows::up_to(txn.write_budget());
-    for v in rows {
-        valid.push(&s, v, now_ms)?;
-    }
+    for_each_event(array_items(rows)?, |event| {
+        if valid.len() == ev::INSERT_MAX_ROWS {
+            return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
+        }
+        valid.push(&s, &event, now_ms)
+    })?;
     let rows = valid;
     txn.insert_events(s.id, rows.iter().map(|(_, r)| Bytes::copy_from_slice(r)).collect())?;
     Ok(rows.len())

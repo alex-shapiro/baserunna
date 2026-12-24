@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 pub const PAGE_MAX: usize = 1000;
 
 /// Transaction operation. Key and value fields use the transaction's [`Encoding`](crate::Encoding).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Get {
@@ -179,7 +179,8 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        rows: Vec<Json>,
+        /// JSON text of an array. Parsed events can use about 100 times the memory of their text.
+        rows: Box<RawValue>,
     },
     QueryEvents(QueryEvents),
     DeleteEvents {
@@ -191,6 +192,37 @@ pub enum Op {
         #[serde(rename = "where")]
         filter: Json,
     },
+}
+
+/// Deserializes operations and keeps the rows of `insert_events` as text.
+///
+/// The derived deserializer of [`Op`] cannot keep a field as text because `Op` has a tag.
+pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Op>, D::Error> {
+    use serde::de::Error;
+
+    #[derive(Deserialize)]
+    struct OpName {
+        op: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct InsertEvents {
+        #[serde(rename = "op")]
+        _op: String,
+        table: String,
+        rows: Box<RawValue>,
+    }
+
+    let parse_op = |text| match serde_json::from_str::<OpName>(text)?.op.as_str() {
+        "insert_events" => {
+            serde_json::from_str(text).map(|InsertEvents { table, rows, .. }| Op::InsertEvents { table, rows })
+        }
+        _ => serde_json::from_str(text),
+    };
+    let texts = Vec::<&RawValue>::deserialize(deserializer)?.into_iter().enumerate();
+    let ops = texts.map(|(i, text)| parse_op(text.get()).map_err(|e| D::Error::custom(format!("op {i}: {e}"))));
+    ops.collect()
 }
 
 fn default_increment() -> i64 {

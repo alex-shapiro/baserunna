@@ -185,8 +185,10 @@ fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (
     (format!("{head}{rows}}}]}}"), n)
 }
 
+/// Maximum heap bytes that the commit uses for each event.
+const COMMIT_BYTES_PER_EVENT: usize = 2 << 10;
+
 #[test]
-#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate"]
 fn txn_event_insert_parse_stays_near_body_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
@@ -196,7 +198,6 @@ fn txn_event_insert_parse_stays_near_body_size() {
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
         let limit = w.node(0).cfg.max_json_body;
         let mut measured = Vec::new();
-        // The body is parsed before row validation, so unknown columns cost as much as valid rows.
         let unknown_column: (&str, fn(usize) -> String) = ("{\"a\":1}", |_| r#"{"a":1}"#.to_string());
         for &(shape, row) in ROW_SHAPES.iter().chain([&unknown_column]) {
             for size_mib in [4, 8, 16, 32] {
@@ -216,18 +217,70 @@ fn txn_event_insert_parse_stays_near_body_size() {
                     (w.node(0).engine.shared.memory.used() as f64 - gate_before as f64) / MIB as f64,
                     excerpt(&r)
                 );
-                measured.push((shape, body_bytes, peak));
+                let committed_rows = if r.status == 200 { rows } else { 0 };
+                measured.push((shape, body_bytes, committed_rows, peak));
             }
         }
-        for (shape, body_bytes, peak) in measured {
+        for (shape, body_bytes, committed_rows, peak) in measured {
             assert!(
-                peak <= 3 * body_bytes,
+                peak <= 3 * body_bytes + committed_rows * COMMIT_BYTES_PER_EVENT,
                 "a /txn body of {:.0} MiB with rows {shape} grew the heap by {:.0} MiB, {:.1}x the body",
                 mib(body_bytes),
                 mib(peak),
                 peak as f64 / body_bytes as f64
             );
         }
+        w.shutdown();
+    });
+}
+
+/// Checks that the peak heap growth of a request is at most 3 times its body size.
+async fn assert_memory_stays_near_body_size(w: &World, token: &str, path: &str, body: String) {
+    let body_bytes = body.len();
+    let before = reset_peak_bytes();
+    let r = post(w, token, path, body).await;
+    let peak = peak_growth_bytes(before);
+    assert!(
+        peak <= 3 * body_bytes,
+        "{path}: {:.0} MiB for a {:.0} MiB body: {}",
+        mib(peak),
+        mib(body_bytes),
+        excerpt(&r)
+    );
+}
+
+#[test]
+fn oversized_event_memory_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
+        let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
+        let rows = format!(r#"[{{"event":{items}}}]"#);
+        let txn = format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", txn).await;
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/events/ev/rows", rows).await;
+        w.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate"]
+fn txn_row_and_stream_parse_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let max_bytes = w.node(0).cfg.max_json_body - 200;
+        let (items, _) = json_rows(max_bytes, ROW_SHAPES[1].1);
+        let (records, _) = json_rows(max_bytes, |_| r#"{"json":{"a":1}}"#.to_string());
+        let insert_row = format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"items":{items}}}}}]}}"#);
+        let append = format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#);
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", insert_row).await;
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", append).await;
         w.shutdown();
     });
 }

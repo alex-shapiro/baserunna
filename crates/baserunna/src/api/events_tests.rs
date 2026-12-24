@@ -91,6 +91,29 @@ fn integers_beyond_64_bits_are_rejected() {
 }
 
 #[test]
+fn invalid_event_aborts_whole_transaction() {
+    run_paused(async {
+        let (w, t) = setup(1).await;
+        let too_many = format!("[{}]", vec![r#"{"event":"a"}"#; 100_001].join(","));
+        for (rows, status) in
+            [(r#"{"event": "a"}"#, 400), (r#"[{"event": "a"}, {"event": "\ud800"}]"#, 400), (&too_many, 413)]
+        {
+            let txn = format!(
+                r#"{{"ops": [{{"op": "put", "key": "k", "value": "v"}},
+                    {{"op": "insert_events", "table": "ev", "rows": {rows}}}]}}"#
+            );
+            let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn).await;
+            assert_eq!(s, status, "{rows:.60}: {r}");
+            let read = r#"{"ops": [{"op": "get", "key": "k"}]}"#;
+            let (_, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], read).await;
+            assert_eq!(r["results"][0]["found"], false, "{r}");
+            assert_eq!(count(&w, 0, &t).await, json!(0));
+        }
+        w.shutdown();
+    });
+}
+
+#[test]
 fn bulk_insert_rejects_idempotency_key_used_by_transaction() {
     run_paused(async {
         let (w, t) = setup(1).await;

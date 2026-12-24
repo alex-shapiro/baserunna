@@ -1,5 +1,6 @@
 //! One-shot and interactive transaction endpoints and types.
 
+use crate::op::deserialize_ops;
 use crate::{Empty, Endpoint, NoBody, Op, OpResult, fill_route, is_default, is_false, json_body};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -174,9 +175,10 @@ pub enum Consistency {
     Snapshot,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TxnRequest {
+    #[serde(deserialize_with = "deserialize_ops")]
     pub ops: Vec<Op>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub encoding: Encoding,
@@ -217,7 +219,7 @@ pub struct TxnResponse {
     pub appends: Option<Vec<u64>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BeginRequest {
     #[serde(default, skip_serializing_if = "is_default")]
@@ -225,7 +227,7 @@ pub struct BeginRequest {
     /// Encoding of keys and values for the lifetime of the transaction.
     #[serde(default, skip_serializing_if = "is_default")]
     pub encoding: Encoding,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_ops")]
     pub ops: Vec<Op>,
 }
 
@@ -241,14 +243,15 @@ pub struct Begun {
     pub results: Vec<OpResult>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpsRequest {
+    #[serde(deserialize_with = "deserialize_ops")]
     pub ops: Vec<Op>,
 }
 
 /// Operations to execute before committing. Omit the body to commit without additional operations.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "Option<CommitBody>")]
 pub struct CommitRequest {
     pub ops: Vec<Op>,
@@ -257,7 +260,7 @@ pub struct CommitRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommitBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ops")]
     ops: Vec<Op>,
 }
 

@@ -198,7 +198,7 @@ fn ops_round_trip_through_json() {
             ..TxnRequest::default()
         };
         let back = TxnRequest::decode(req.encode()).unwrap();
-        assert_eq!(back, req);
+        assert_eq!(back.encode(), req.encode());
     }
 }
 
@@ -208,14 +208,14 @@ fn transaction_bodies_round_trip_through_json() {
     for _ in 0..2_000 {
         let ops: Vec<Op> = (0..r.below(4)).map(|_| random_op(&mut r)).collect();
         let begin = BeginRequest { encoding: Encoding::Base64, ops: ops.clone(), ..BeginRequest::default() };
-        assert_eq!(BeginRequest::decode(begin.encode()).unwrap(), begin);
+        assert_eq!(BeginRequest::decode(begin.encode()).unwrap().encode(), begin.encode());
         let more = OpsRequest { ops: ops.clone() };
-        assert_eq!(OpsRequest::decode(more.encode()).unwrap(), more);
+        assert_eq!(OpsRequest::decode(more.encode()).unwrap().encode(), more.encode());
         let commit = CommitRequest { ops };
-        assert_eq!(CommitRequest::decode(commit.encode()).unwrap(), commit);
+        assert_eq!(CommitRequest::decode(commit.encode()).unwrap().encode(), commit.encode());
     }
     for empty in ["{}", "null"] {
-        assert_eq!(CommitRequest::decode(empty.into()).unwrap(), CommitRequest::default(), "commit ops are optional");
+        assert!(CommitRequest::decode(empty.into()).unwrap().ops.is_empty(), "commit ops are optional");
     }
     assert!(OpsRequest::decode("{}".into()).is_err(), "ops field is required");
     assert!(CommitRequest::decode(r#"{"ops":[],"nope":1}"#.into()).is_err());
@@ -437,4 +437,24 @@ fn new_columns_reject_unknown_fields_while_columns_ignore_them() {
     let col = json!({"name": "id", "type": "int", "nullable": false, "comment": "new"});
     assert!(serde_json::from_value::<NewColumn>(col.clone()).unwrap_err().to_string().contains("comment"));
     assert_eq!(serde_json::from_value::<Column>(col).unwrap().name, "id");
+}
+
+#[test]
+fn insert_events_keeps_rows_as_json_text() {
+    let body = r#"{"ops":[{"op":"insert_events","table":"ev","rows":[{"n": 1.50}, {}]}]}"#;
+    let req = OpsRequest::decode(body.into()).unwrap();
+    assert!(matches!(&req.ops[0], Op::InsertEvents { rows, .. } if rows.get() == r#"[{"n": 1.50}, {}]"#));
+    assert_eq!(req.encode(), body);
+}
+
+#[test]
+fn malformed_op_errors_identify_the_op() {
+    for (op, message) in [
+        (r#"{"op":"insert_events","table":"t"}"#, "op 1: missing field `rows`"),
+        (r#"{"op":"insert_events","table":"t","rows":[],"x":1}"#, "op 1: unknown field `x`"),
+        (r#"{"op":"get","x":1}"#, "op 1: unknown field `x`"),
+    ] {
+        let err = OpsRequest::decode(format!(r#"{{"ops":[{{"op":"get","key":"k"}},{op}]}}"#).into()).unwrap_err();
+        assert!(err.starts_with(message), "{op}: {err}");
+    }
 }

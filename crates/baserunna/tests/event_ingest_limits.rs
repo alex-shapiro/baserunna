@@ -185,7 +185,7 @@ fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (
     (format!("{head}{rows}}}]}}"), n)
 }
 
-/// Maximum heap bytes that a commit uses for each inserted event, in addition to the body.
+/// Maximum heap bytes that the commit uses for each event.
 const COMMIT_BYTES_PER_EVENT: usize = 2 << 10;
 
 #[test]
@@ -199,9 +199,9 @@ fn txn_event_insert_memory_stays_near_body_size() {
         let limit = w.node(0).cfg.max_json_body;
         let mut measured = Vec::new();
         let unknown_column: (&str, fn(usize) -> String) = ("{\"a\":1}", |_| r#"{"a":1}"#.to_string());
-        let long_user: (&str, fn(usize) -> String) =
+        let event_200_bytes: (&str, fn(usize) -> String) =
             ("200-byte event", |i| format!(r#"{{"user": "{i:0180}", "event": "e"}}"#));
-        let shapes = ROW_SHAPES.iter().chain([&unknown_column, &long_user]);
+        let shapes = ROW_SHAPES.iter().chain([&unknown_column, &event_200_bytes]);
         for &(shape, row) in shapes {
             for size_mib in [4, 8, 16, 32] {
                 let (body, rows) = txn_insert_body("ev", (size_mib * MIB).min(limit), row);
@@ -238,9 +238,10 @@ fn txn_event_insert_memory_stays_near_body_size() {
     });
 }
 
-/// Posts each `(name, path, body)` and requires the peak heap growth to stay within 3 times the body.
-async fn assert_rejected_near_body_size(w: &World, token: &str, requests: Vec<(&str, &str, String)>) {
-    let mut over = Vec::new();
+/// Sends each `(name, path, body)` request. Checks that the server rejects the request and that the
+/// peak heap growth is at most 3 times the body size.
+async fn assert_rejected_within_memory_limit(w: &World, token: &str, requests: Vec<(&str, &str, String)>) {
+    let mut over_limit = Vec::new();
     for (name, path, body) in requests {
         let body_bytes = body.len();
         let before = reset_peak_bytes();
@@ -257,10 +258,10 @@ async fn assert_rejected_near_body_size(w: &World, token: &str, requests: Vec<(&
         eprintln!("{result}");
         assert!((400..500).contains(&r.status), "{result}");
         if peak > 3 * body_bytes {
-            over.push(result);
+            over_limit.push(result);
         }
     }
-    assert!(over.is_empty(), "{over:#?}");
+    assert!(over_limit.is_empty(), "{over_limit:#?}");
 }
 
 #[test]
@@ -283,7 +284,7 @@ fn oversized_event_memory_stays_near_body_size() {
             ("bulk insert, nested array", "events/ev/rows", nested_array),
             ("bulk insert, large event", "events/ev/rows", large_event),
         ];
-        assert_rejected_near_body_size(&w, &t, requests).await;
+        assert_rejected_within_memory_limit(&w, &t, requests).await;
 
         let (items, _) = json_rows(baserunna_storage::events::schema::EVENT_JSON_MAX_BYTES - 200, ROW_SHAPES[1].1);
         let before = reset_peak_bytes();
@@ -308,7 +309,7 @@ fn txn_row_and_stream_parse_stays_near_body_size() {
         let (records, _) = json_rows(max_bytes, |_| r#"{"json":{"a":1}}"#.to_string());
         let insert_row = format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"items":{items}}}}}]}}"#);
         let append = format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#);
-        assert_rejected_near_body_size(&w, &t, vec![("insert_row", "txn", insert_row), ("append", "txn", append)])
+        assert_rejected_within_memory_limit(&w, &t, vec![("insert_row", "txn", insert_row), ("append", "txn", append)])
             .await;
         w.shutdown();
     });

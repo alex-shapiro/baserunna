@@ -261,30 +261,35 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
     Ok(s)
 }
 
-/// Parses the JSON `text` of an event if its length is within [`schema::EVENT_JSON_MAX_BYTES`].
-/// `position` identifies the event in error messages.
-pub fn parse_event(position: impl std::fmt::Display, text: &str) -> Result<Json> {
+/// Parses the JSON `text` of an event.
+///
+/// Returns [`Error::TooLarge`] if `text` is longer than [`schema::EVENT_JSON_MAX_BYTES`]. Error
+/// messages use `event_label` to identify the event.
+pub fn parse_event(event_label: impl std::fmt::Display, text: &str) -> Result<Json> {
     if text.len() > schema::EVENT_JSON_MAX_BYTES {
-        return Err(Error::TooLarge(format!("{position} exceeds {} bytes of JSON text", schema::EVENT_JSON_MAX_BYTES)));
+        return Err(Error::TooLarge(format!(
+            "{event_label} exceeds {} bytes of JSON text",
+            schema::EVENT_JSON_MAX_BYTES
+        )));
     }
-    serde_json::from_str(text).map_err(|e| Error::invalid(format!("{position}: invalid JSON: {e}")))
+    serde_json::from_str(text).map_err(|e| Error::invalid(format!("{event_label}: invalid JSON: {e}")))
 }
 
-/// Deserializes an array of events and passes each event to `f` before it parses the next event.
-pub struct EventArray<'a> {
-    pub f: &'a mut dyn FnMut(Json) -> Result<()>,
-    /// Set to the first error from [`parse_event`] or `f`.
-    pub failed: &'a mut Option<Error>,
+/// Deserializes an array of events and passes each event to `on_event` before it parses the next event.
+pub struct EventArraySeed<'a> {
+    pub on_event: &'a mut dyn FnMut(Json) -> Result<()>,
+    /// Receives the first error from [`parse_event`] or `on_event`.
+    pub event_error: &'a mut Option<Error>,
 }
 
-impl<'de> DeserializeSeed<'de> for EventArray<'_> {
+impl<'de> DeserializeSeed<'de> for EventArraySeed<'_> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
         d.deserialize_seq(self)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for EventArray<'_> {
+impl<'de> serde::de::Visitor<'de> for EventArraySeed<'_> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("an array of events")
@@ -294,8 +299,8 @@ impl<'de> serde::de::Visitor<'de> for EventArray<'_> {
         while let Some(text) = seq.next_element::<&RawValue>()? {
             let event = parse_event(format_args!("event {index}"), text.get());
             index += 1;
-            if let Err(e) = event.and_then(&mut *self.f) {
-                *self.failed = Some(e);
+            if let Err(e) = event.and_then(&mut *self.on_event) {
+                *self.event_error = Some(e);
                 return Err(serde::de::Error::custom("rejected"));
             }
         }
@@ -389,9 +394,9 @@ pub fn validate_rows(s: &EventSchema, rows: &[Json], now_ms: i64) -> Result<Vali
     Ok(out)
 }
 
-/// Inserts parsed `rows` with [`insert`].
+/// Converts parsed `rows` to JSON text and inserts them.
 #[cfg(test)]
-async fn insert_json(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
+async fn insert_parsed_rows(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
     insert(txn, name, &EventRows::new(rows).unwrap(), now_ms).await
 }
 
@@ -400,16 +405,16 @@ async fn insert_json(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> R
 pub async fn insert(txn: &mut Txn, name: &str, rows: &EventRows, now_ms: i64) -> Result<usize> {
     let s = get_schema(txn, name).await?;
     let mut valid = ValidRows::up_to(txn.write_budget());
-    let mut push = |event: Json| {
+    let mut push_event = |event: Json| {
         if valid.len() == ev::INSERT_MAX_ROWS {
             return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
         }
         valid.push(&s, &event, now_ms)
     };
-    let mut failed = None;
+    let mut event_error = None;
     let mut json = serde_json::Deserializer::from_slice(rows.as_json());
-    let parsed = EventArray { f: &mut push, failed: &mut failed }.deserialize(&mut json);
-    if let Some(e) = failed {
+    let parsed = EventArraySeed { on_event: &mut push_event, event_error: &mut event_error }.deserialize(&mut json);
+    if let Some(e) = event_error {
         return Err(e);
     }
     parsed.map_err(|e| Error::invalid(format!("invalid JSON in rows: {e}")))?;

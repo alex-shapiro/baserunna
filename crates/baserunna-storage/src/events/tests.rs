@@ -255,8 +255,8 @@ async fn run(seed: u64, steps: usize) -> Result<usize, String> {
         match g.r.usize(10) {
             0..=2 => {
                 let rows: Vec<Json> = (0..1 + g.r.usize(20)).map(|_| g.row()).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
-                txn_do(&model, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
+                txn_do(&model, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
             }
             3..=4 => {
                 let rows: Vec<Json> = (0..1 + g.r.usize(40)).map(|_| g.row()).collect();
@@ -273,7 +273,7 @@ async fn run(seed: u64, steps: usize) -> Result<usize, String> {
                     )
                     .await;
                 c.map_err(err)?;
-                txn_do(&model, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
+                txn_do(&model, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
             }
             5 => match maint::seal(&db, table).await {
                 Ok(_) | Err(Error::Conflict(_)) => {}
@@ -357,7 +357,7 @@ async fn many_parts_cold_with(days: i64, cfg: EngineConfig) -> (Arc<Db>, EngineC
     };
     let rows: Vec<Json> =
         (0..days).map(|d| json!({"time": T0 + d * DAY, "event": "a", "user": format!("u{}", d % 2)})).collect();
-    txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+    txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
     assert!(maint::seal(&db, table).await.unwrap());
     eng.release_leases(std::time::Duration::from_secs(2)).await;
     let cold = Engine::new(store.clone(), env, cfg.clone(), "node-b".into());
@@ -429,7 +429,7 @@ mod stored_values {
     }
 
     async fn ins(db: &Arc<Db>, rows: Vec<Json>) {
-        txn_do(db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
     }
 
     async fn seal_all(db: &Arc<Db>) {
@@ -556,7 +556,7 @@ mod stored_values {
             let db = create_db(&eng, "d").await;
             for props in [json!({"big": u64::MAX}), json!({"ids": [1, i64::MAX as u64 + 1]})] {
                 let row = [json!({"time": T0, "event": "a", "props": props})];
-                let r = txn_do(&db, async |t| insert_json(t, "events", &row, 0).await).await;
+                let r = txn_do(&db, async |t| insert_parsed_rows(t, "events", &row, 0).await).await;
                 assert!(matches!(r, Err(Error::InvalidArgument(ref m)) if m.contains("as a string")), "{r:?}");
             }
             ins(&db, vec![json!({"time": T0, "event": "a", "props": {"big": i64::MAX}})]).await;
@@ -702,7 +702,7 @@ mod stored_values {
             let (lo, hi) = (*schema::TIME_RANGE.start(), *schema::TIME_RANGE.end());
             for t in [i64::MIN, lo - 1, hi + 1, i64::MAX] {
                 let row = [json!({"time": t, "event": "a"})];
-                let r = txn_do(&db, async |tx| insert_json(tx, "events", &row, 0).await).await;
+                let r = txn_do(&db, async |tx| insert_parsed_rows(tx, "events", &row, 0).await).await;
                 assert!(matches!(r, Err(Error::InvalidArgument(_))), "time {t}: {r:?}");
             }
             assert_eq!(schema::parse_rfc3339("0000-01-01T00:00:00Z"), Some(lo));
@@ -754,7 +754,7 @@ mod query_semantics {
     }
 
     async fn ins(db: &Arc<Db>, table: &str, rows: Vec<Json>) {
-        txn_do(db, async |t| insert_json(t, table, &rows, 0).await).await.unwrap();
+        txn_do(db, async |t| insert_parsed_rows(t, table, &rows, 0).await).await.unwrap();
     }
 
     fn def(cols: Json) -> Json {
@@ -1077,7 +1077,7 @@ mod storage {
             let s = get_schema(&mut t, "events").await.unwrap();
             let everything = Filter::parse(json!({"col": "event", "op": "exists"})).unwrap();
             let earlier = [json!({"time": T0 + 1, "event": "b"})];
-            txn_do(&db, async |t| insert_json(t, "events", &earlier, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &earlier, 0).await).await.unwrap();
             let mut d = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             maint::delete(&db, &mut d, "events", T0 - DAY, T0 + DAY, &everything).await.unwrap();
             let (ins, deleted) = bind_beside(&db, &s, &[json!({"time": T0, "event": "a"})], d.into_request()).await;
@@ -1145,7 +1145,7 @@ mod storage {
             env.spawn(async {});
             let db = create_db(&eng, "d").await;
             let rows: Vec<Json> = (0..40).map(|i| json!({"time": T0 + i, "event": "a", "n": i})).collect();
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             let table = get_schema(&mut t, "events").await.unwrap().id;
             assert!(maint::seal(&db, table).await.unwrap());
@@ -1205,7 +1205,7 @@ mod storage {
             let (eng, store, env) = engine(8, cfg());
             env.spawn(async {});
             let db = create_db(&eng, "d").await;
-            txn_do(&db, async |t| insert_json(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
                 .await
                 .unwrap();
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
@@ -1240,7 +1240,7 @@ mod storage {
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             let s = get_schema(&mut t, "events").await.unwrap();
             let rows = [json!({"time": T0, "event": "a"})];
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             assert!(maint::seal(&db, s.id).await.unwrap());
             txn_do(&db, async |t| drop(t, "events").await).await.unwrap();
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
@@ -1269,7 +1269,7 @@ mod storage {
             db.shared().store_time_ms().await.unwrap();
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             let s = get_schema(&mut t, "events").await.unwrap();
-            txn_do(&db, async |t| insert_json(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
                 .await
                 .unwrap();
             assert!(maint::seal(&db, s.id).await.unwrap());
@@ -1278,7 +1278,7 @@ mod storage {
             let valid = validate_rows(&s, &[json!({"time": T0 + 1, "event": "b"})], 0).unwrap();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             buffers().submit(db.clone(), s.clone(), valid, 78, deadline).await.unwrap();
-            txn_do(&db, async |t| insert_json(t, "events", &[json!({"time": T0 + 2, "event": "c"})], 0).await)
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &[json!({"time": T0 + 2, "event": "c"})], 0).await)
                 .await
                 .unwrap();
             assert!(maint::seal(&db, s.id).await.unwrap());
@@ -1310,7 +1310,7 @@ mod storage {
             let db = create_db(&eng, "d").await;
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             let id = get_schema(&mut t, "events").await.unwrap().id;
-            txn_do(&db, async |t| insert_json(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
                 .await
                 .unwrap();
             assert!(maint::seal(&db, id).await.unwrap());
@@ -1408,7 +1408,7 @@ fn stalled_part_reads_are_hedged() {
         let eng = Engine::new(store.clone(), env.clone(), cfg.clone(), "node-a".into());
         let db = create_db(&eng, "db").await;
         let rows: Vec<Json> = (0..20).map(|d| json!({"time": T0 + d * DAY, "event": "a"})).collect();
-        txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
         let id = {
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             get_schema(&mut t, "events").await.unwrap().id
@@ -1440,7 +1440,7 @@ mod partial_results {
             let (eng, _store, _env) = engine(1, cfg());
             let db = create_db(&eng, "d").await;
             let rows = vec![json!({"time": T0, "event": "a", "props": {"z": -0.0}})];
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             let w = json!({"col": "props", "path": ["z"], "op": "eq", "value": -0.0});
             assert_eq!(count_where(&db, w.clone()).await, 1, "unsealed");
             let id = {
@@ -1529,7 +1529,7 @@ mod partial_results {
         let db = create_db(&eng, "db").await;
         let rows: Vec<Json> =
             (0..days).map(|d| json!({"time": T0 + d * DAY, "event": "a", "user": format!("u{}", d % 2)})).collect();
-        txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
         let id = {
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             get_schema(&mut t, "events").await.unwrap().id
@@ -1568,7 +1568,7 @@ mod partial_results {
         let cfg = EngineConfig { cache_bytes: 64 << 20, event_get_hedge_ms: 0, ..cfg };
         let eng = Engine::new(store.clone(), env.clone(), cfg.clone(), "node-a".into());
         let db = create_db(&eng, "db").await;
-        txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
         let id = {
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
             get_schema(&mut t, "events").await.unwrap().id
@@ -1652,7 +1652,7 @@ fn row_pages_match_brute_force_sort() {
                             })
                             .collect();
                         if r.chance(0.5) {
-                            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                         } else {
                             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
                             let s = get_schema(&mut t, "events").await.unwrap();
@@ -1773,7 +1773,7 @@ fn merges_fetch_each_small_input_once() {
             let rows: Vec<Json> = (0..20)
                 .map(|i| json!({"time": T0 + k * 100 + i, "event": "a", "user": format!("u{i}"), "n": i, "props": {"k": i}}))
                 .collect();
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             assert!(maint::seal(&db, id).await.unwrap());
         }
         eng.release_leases(std::time::Duration::from_secs(2)).await;
@@ -1818,7 +1818,7 @@ mod maintenance_limits {
         for chunk in (0..days).collect::<Vec<_>>().chunks(per_seal as usize) {
             let rows: Vec<Json> =
                 chunk.iter().map(|d| json!({"time": T0 - (days + 1 - d) * DAY, "event": "a"})).collect();
-            txn_do(db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             assert!(maint::seal(db, id).await.unwrap());
         }
         assert_eq!(part_count(db).await, days as usize);
@@ -1865,7 +1865,7 @@ mod maintenance_limits {
             let db = create_db(&eng, "d").await;
             let id = table_id(&db).await;
             let rows: Vec<Json> = (0..60).map(|d| json!({"time": T0 - (61 - d) * DAY, "event": "a"})).collect();
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             let mut outcomes = Vec::new();
             for _ in 0..10 {
                 let r = maint::seal(&db, id).await.map_err(|e| e.to_string());
@@ -1898,7 +1898,7 @@ mod maintenance_limits {
             let n = 120_000i64;
             for half in (0..n).collect::<Vec<_>>().chunks(n as usize / 2) {
                 let rows: Vec<Json> = half.iter().map(|h| json!({"time": T0 - (n - h) * HOUR, "event": "a"})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let r = maint::seal(&db, id).await;
             assert!(matches!(r, Ok(true)), "seal: {r:?}; part objects left in store: {}", part_objects(&db).await);
@@ -1920,7 +1920,7 @@ mod maintenance_limits {
                     let old = table_id(&db).await;
                     let rows: Vec<Json> =
                         (0..20).map(|i| json!({"time": T0 - DAY + i * 3_600_000, "event": "a", "n": 3})).collect();
-                    txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                    txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                     store.set_latency_ms(10);
                     let racer = async {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -1928,7 +1928,7 @@ mod maintenance_limits {
                             txn_do(&db, async |t| drop(t, "events").await).await.unwrap();
                             txn_do(&db, async |t| create(t, &table_def()).await).await.unwrap();
                             let new = [json!({"time": T0 - DAY, "event": "b", "n": 4})];
-                            txn_do(&db, async |t| insert_json(t, "events", &new, 0).await).await.unwrap();
+                            txn_do(&db, async |t| insert_parsed_rows(t, "events", &new, 0).await).await.unwrap();
                         } else {
                             txn_do(&db, async |t| drop_column(t, "events", "n").await).await.unwrap();
                             let c: ColumnSpec = serde_json::from_value(
@@ -1986,7 +1986,7 @@ mod maintenance_limits {
                     .map(|i| json!({"time": T0 - 10 * DAY + k * 1000 + i, "event": format!("e{i}"), "n": i}))
                     .collect();
                 rows.push(json!({"time": T0 - 9 * DAY + k, "event": "b"}));
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                 assert!(maint::seal(&db, id).await.unwrap());
             }
             assert_eq!(part_count(&db).await, 6);
@@ -2010,7 +2010,7 @@ mod maintenance_limits {
             let (eng, _store, _env) = engine(1, cfg());
             let db = create_db(&eng, "d").await;
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
-            assert_eq!(insert_json(&mut t, "events", &[], 0).await.unwrap(), 0);
+            assert_eq!(insert_parsed_rows(&mut t, "events", &[], 0).await.unwrap(), 0);
             let s = get_schema(&mut t, "events").await.unwrap();
             let q = Query::parse(json!({"from": 0, "to": T0, "aggregates": {"n": {"fn": "count"}}})).unwrap();
             let r = exec::run(
@@ -2041,7 +2041,7 @@ mod maintenance_limits {
             let id = table_id(&db).await;
             for k in 0..3i64 {
                 let rows: Vec<Json> = (0..6).map(|d| json!({"time": T0 - (d + 2) * DAY + k, "event": "a"})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                 assert!(maint::seal(&db, id).await.unwrap());
             }
             assert_eq!(part_count(&db).await, 18);
@@ -2074,12 +2074,12 @@ mod maintenance_limits {
                 let db = create_db(&eng, "d").await;
                 let id = table_id(&db).await;
                 let rows: Vec<Json> = (0..20).map(|i| json!({"time": T0 + i, "event": "a"})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                 store.set_latency_ms(10);
                 let racer = async {
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     let more = [json!({"time": T0 + 100, "event": "b"})];
-                    txn_do(&db, async |t| insert_json(t, "events", &more, 0).await).await.unwrap();
+                    txn_do(&db, async |t| insert_parsed_rows(t, "events", &more, 0).await).await.unwrap();
                 };
                 let (sealed, _) = tokio::join!(maint::seal(&db, id), racer);
                 outcomes.push((delay, sealed.map_err(|e| e.to_string())));
@@ -2102,7 +2102,7 @@ mod maintenance_limits {
                         json!({"time": T0 - (40 - d) * DAY, "event": format!("{}{d}", "x".repeat(400_000))})
                     })
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let mut outcomes = Vec::new();
             for _ in 0..5 {
@@ -2125,7 +2125,7 @@ mod part_limits {
     }
 
     async fn ins(db: &Arc<Db>, rows: Vec<Json>) {
-        txn_do(db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
     }
 
     async fn count(db: &Arc<Db>, w: Json) -> i64 {
@@ -2289,7 +2289,7 @@ mod part_limits {
             };
             let huge = json!({"time": T0, "event": "a", "props": props(40_000, 0)});
             assert!(huge.to_string().len() < 1 << 20, "serialized event is under 1 MiB");
-            let r = txn_do(&db, async |t| insert_json(t, "events", std::slice::from_ref(&huge), 0).await).await;
+            let r = txn_do(&db, async |t| insert_parsed_rows(t, "events", std::slice::from_ref(&huge), 0).await).await;
             assert!(matches!(r, Err(Error::TooLarge(_))), "event flattening to 80 MB was accepted: {r:?}");
             for salt in 0..30 {
                 ins(&db, vec![json!({"time": T0 + salt as i64, "event": "a", "props": props(1_500, salt)})]).await;
@@ -2428,7 +2428,7 @@ mod query_limits {
             for c in (0..n).collect::<Vec<_>>().chunks(20_000) {
                 let rows: Vec<Json> =
                     c.iter().map(|i| json!({"time": T0 + i, "event": "a", "user": format!("u{i}")})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let q = json!({"from": T0, "to": T0 + DAY, "group_by": ["user"], "aggregates": {"c": {"fn": "count"}}});
             let r = run_with(&db, q.clone(), Limits::default()).await;
@@ -2453,7 +2453,7 @@ mod query_limits {
                         json!({"time": T0 + d * DAY, "event": "a", "user": format!("{d}{pad}"), "n": d})
                     })
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             while maint::seal(&db, id).await.unwrap() {}
             let limits = Limits { max_memory_bytes: 512 << 10, ..Limits::default() };
@@ -2498,7 +2498,7 @@ mod query_limits {
                         json!({"time": T0 + d * DAY + i, "event": "a", "props": props})
                     })
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             while maint::seal(&db, id).await.unwrap() {}
             let any: Vec<Json> =
@@ -2532,7 +2532,7 @@ mod query_limits {
                 let rows: Vec<Json> = (0..1000i64)
                     .map(|i| json!({"time": T0 + c * 1000 + i, "event": "a", "user": format!("u{}", c * 1000 + i), "n": i}))
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             while maint::seal(&db, id).await.unwrap() {}
             let q = json!({"from": T0, "to": T0 + DAY, "group_by": ["user"],
@@ -2562,7 +2562,7 @@ mod query_limits {
                 let rows: Vec<Json> = (0..1000i64)
                     .map(|i| json!({"time": T0 + c * 1000 + i, "event": "a", "user": format!("u{}", c * 1000 + i), "n": i}))
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             while maint::seal(&db, id).await.unwrap() {}
             let mut times = Vec::new();
@@ -2591,7 +2591,7 @@ mod query_limits {
                 let rows: Vec<Json> = (0..8i64)
                     .map(|i| json!({"time": T0 + chunk * 8 + i, "event": "a", "props": {"blob": format!("{chunk}{i}{pad}")}}))
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let limits = Limits { max_memory_bytes: 256 << 10, ..Limits::default() };
             let q = json!({"from": T0, "to": T0 + DAY, "columns": ["props"], "limit": 1000});
@@ -2619,7 +2619,7 @@ mod query_limits {
             }
             for c in rows.chunks(500) {
                 let c = c.to_vec();
-                txn_do(&db, async |t| insert_json(t, "events", &c, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &c, 0).await).await.unwrap();
             }
             let cols = json!([{"col": "props", "path": ["v"], "as": "v"}, "time"]);
             let full = query(
@@ -2705,7 +2705,7 @@ mod costly_filters {
             let (eng, _store, _env) = engine(1, EngineConfig::small_for_tests());
             let db = create_db(&eng, "d").await;
             let rows: Vec<Json> = (0..2000i64).map(|i| json!({"time": T0 + i, "event": "a", "n": i})).collect();
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             let ors: Vec<Json> = (0..255i64)
                 .map(|k| {
                     json!({"col": "n", "op": "in", "value": (0..1000i64).map(|j| -1 - k * 1000 - j).collect::<Vec<_>>()})
@@ -2738,7 +2738,7 @@ mod costly_filters {
                 let long = "u".repeat(1000);
                 let rows: Vec<Json> =
                     (0..2000i64).map(|i| json!({"time": T0 + i, "event": "a", "user": format!("{long}{i}")})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                 if sealed {
                     let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
                     let id = get_schema(&mut t, "events").await.unwrap().id;
@@ -2782,7 +2782,7 @@ mod costly_filters {
                 let rows: Vec<Json> = (0..2400i64)
                     .map(|i| json!({"time": T0 + p * 10_000 + i, "event": "a", "user": format!("{long}{p}-{i}")}))
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
                 while maint::seal(&db, id).await.unwrap() {}
             }
             let ors: Vec<Json> =
@@ -2811,7 +2811,7 @@ mod answers {
     }
 
     async fn ins(db: &Arc<Db>, rows: Vec<Json>) {
-        txn_do(db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
     }
 
     #[test]
@@ -3076,7 +3076,7 @@ mod maintenance_robustness {
     }
 
     async fn ins(db: &Arc<Db>, rows: Vec<Json>) {
-        txn_do(db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
     }
 
     async fn schema_and_refs(db: &Arc<Db>) -> (EventSchema, Vec<PartRef>) {
@@ -3321,7 +3321,7 @@ mod maintenance_robustness {
             txn_do(&db, async |t| create(t, &def).await).await.unwrap();
             let store_now = db.shared().store_time_ms().await.unwrap() as i64;
             let rows = [json!({"time": store_now - 90 * 60_000, "event": "a"})];
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             let (s, _) = schema_and_refs(&db).await;
             assert!(maint::seal(&db, s.id).await.unwrap());
             store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3376,7 +3376,7 @@ mod liveness {
             for k in 0..10i64 {
                 let rows: Vec<Json> =
                     (0..100_000i64).map(|i| json!({"time": T0 + i, "event": "t", "n": i + k * 100_000})).collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             db.release_lease().await.unwrap();
             let small = EngineConfig { txn_max_write_bytes: 2048, ..big };
@@ -3395,9 +3395,11 @@ mod liveness {
             let (eng, _store, _env) = engine(1, cfg());
             let db = create_db(&eng, "d").await;
             let id = table_id(&db).await;
-            txn_do(&db, async |t| insert_json(t, "events", &[json!({"time": T0 - 10 * DAY, "event": "a"})], 0).await)
-                .await
-                .unwrap();
+            txn_do(&db, async |t| {
+                insert_parsed_rows(t, "events", &[json!({"time": T0 - 10 * DAY, "event": "a"})], 0).await
+            })
+            .await
+            .unwrap();
             assert!(maint::seal(&db, id).await.unwrap());
             txn_do(&db, async |t| set_retention(t, "events", Some(DAY as u64)).await).await.unwrap();
             let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
@@ -3424,7 +3426,7 @@ mod liveness {
                     done2.store(i, std::sync::atomic::Ordering::Relaxed);
                     let rows = vec![json!({"time": T0 + i, "event": "a", "user": "u".repeat(1500)})];
                     let mut t = db2.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
-                    insert_json(&mut t, "events", &rows, 0).await.unwrap();
+                    insert_parsed_rows(&mut t, "events", &rows, 0).await.unwrap();
                     db2.commit(t.into_request()).await.unwrap();
                     i += 1;
                     tokio::task::yield_now().await;
@@ -3471,7 +3473,7 @@ mod liveness {
                     done2.store(i, std::sync::atomic::Ordering::Relaxed);
                     let rows = vec![json!({"time": T0 - 10 * DAY + i, "event": "a", "user": "u".repeat(1500)})];
                     let mut t = db2.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
-                    insert_json(&mut t, "events", &rows, 0).await.unwrap();
+                    insert_parsed_rows(&mut t, "events", &rows, 0).await.unwrap();
                     db2.commit(t.into_request()).await.unwrap();
                     i += 1;
                     tokio::task::yield_now().await;
@@ -3524,8 +3526,8 @@ mod liveness {
             match g.r.usize(11) {
                 0..=2 => {
                     let rows: Vec<Json> = (0..1 + g.r.usize(20)).map(|_| keep(g.row())).collect();
-                    txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
-                    txn_do(&model, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
+                    txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
+                    txn_do(&model, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
                 }
                 3..=4 => {
                     let rows: Vec<Json> = (0..1 + g.r.usize(40)).map(|_| keep(g.row())).collect();
@@ -3534,7 +3536,7 @@ mod liveness {
                     let valid = validate_rows(&s, &rows, 0).map_err(err)?;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
                     bufs.submit(db.clone(), s, valid, env.random_u64(), deadline).await.map_err(err)?;
-                    txn_do(&model, async |t| insert_json(t, "events", &rows, 0).await).await.map_err(err)?;
+                    txn_do(&model, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
                 }
                 5 => match maint::seal(&db, table).await {
                     Ok(_) | Err(Error::Conflict(_)) => {}
@@ -3621,7 +3623,7 @@ fn cached_blocks_are_charged_their_decoded_size() {
         for c in 0..5i64 {
             let rows: Vec<Json> =
                 (0..10_000i64).map(|i| json!({"time": T0 + c * 10_000 + i, "event": "a", "n": 5})).collect();
-            txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+            txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
         }
         let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
         let s = get_schema(&mut t, "events").await.unwrap();
@@ -3669,7 +3671,7 @@ mod partial_reads_wide_json {
                         json!({"time": T0 + d * DAY + k, "event": "a", "props": props})
                     })
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let id = {
                 let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
@@ -3730,7 +3732,7 @@ mod partial_reads_at_defaults {
                         json!({"time": T0 + k, "event": format!("{k:08}{pad}"), "user": format!("{pad}{k:08}")})
                     })
                     .collect();
-                txn_do(&db, async |t| insert_json(t, "events", &rows, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
             }
             let id = {
                 let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();

@@ -206,7 +206,7 @@ impl<'de> Deserialize<'de> for Op {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Op, D::Error> {
         let text: Box<str> = Box::<RawValue>::deserialize(deserializer)?.into();
         parse_op(text).map_err(|err| {
-            // The outer deserializer adds the position in the request body.
+            // Remove the position in `text`. The outer deserializer adds the position in the body.
             let message = err.to_string();
             let position = format!(" at line {} column {}", err.line(), err.column());
             serde::de::Error::custom(message.strip_suffix(&position).unwrap_or(&message))
@@ -214,7 +214,7 @@ impl<'de> Deserialize<'de> for Op {
     }
 }
 
-/// Parses an operation. The rows of an `insert_events` operation stay as JSON text.
+/// Parses an operation and keeps the rows of `insert_events` as JSON text.
 fn parse_op(text: Box<str>) -> serde_json::Result<Op> {
     #[derive(Deserialize)]
     struct OpTag<'a> {
@@ -241,18 +241,21 @@ fn parse_op(text: Box<str>) -> serde_json::Result<Op> {
     Ok(Op::InsertEvents { table: insert.table, rows })
 }
 
-/// JSON array of events.
+/// JSON text of an array of events.
 ///
-/// The array stays as text because parsed rows can use many times more memory than the text.
+/// Parsed events can use about 100 times the memory of their text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventRows(Bytes);
 
 impl EventRows {
+    /// Serializes `rows` to JSON text.
     pub fn new<T: Serialize>(rows: &[T]) -> serde_json::Result<EventRows> {
         serde_json::to_vec(rows).map(|json| EventRows(json.into()))
     }
 
-    /// Requires `json` to be valid JSON without leading whitespace.
+    /// Returns an error if `json` is not an array.
+    ///
+    /// `json` must be valid JSON without leading whitespace.
     fn from_json(json: Bytes) -> serde_json::Result<EventRows> {
         match json.first() {
             Some(b'[') => Ok(EventRows(json)),

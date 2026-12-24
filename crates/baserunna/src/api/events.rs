@@ -222,7 +222,8 @@ impl<'de> serde::de::Visitor<'de> for Body<'_> {
         f.write_str(BODY_SHAPE)
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<Option<String>, A::Error> {
-        serde::de::Visitor::visit_seq(events::EventArray { f: self.f, failed: self.failed }, seq).map(|()| None)
+        serde::de::Visitor::visit_seq(events::EventArraySeed { on_event: self.f, event_error: self.failed }, seq)
+            .map(|()| None)
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
         let (mut key, mut rows, mut keyed) = (None, false, false);
@@ -232,7 +233,10 @@ impl<'de> serde::de::Visitor<'de> for Body<'_> {
             }
             match k.as_str() {
                 "rows" => {
-                    map.next_value_seed(events::EventArray { f: &mut *self.f, failed: &mut *self.failed })?;
+                    map.next_value_seed(events::EventArraySeed {
+                        on_event: &mut *self.f,
+                        event_error: &mut *self.failed,
+                    })?;
                     rows = true;
                 }
                 "idempotency_key" => {

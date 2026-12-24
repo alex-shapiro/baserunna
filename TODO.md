@@ -41,8 +41,9 @@ only.
       insert memory to `MemoryGate`.** Reserve memory before the server parses a
       body. These steps use many times the body size without a memory charge:
 
-      - **JSON bodies:** The parser can use up to 240 MiB for one request. The
-        server limits each request but not the total for concurrent requests.
+      - **JSON bodies:** The parser used up to 264 MiB for one request. A row
+        insert used 399 MiB in total. The server limits each request but not the
+        total for concurrent requests.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
         body size. Four concurrent inserts used 2 GiB. The node budget was
         768 MiB.

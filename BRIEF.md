@@ -34,8 +34,9 @@ Measured on 4 MiB bodies, as multiples of the body size:
 ## Result
 
 - The user approved the limit and the loss of some very large batches.
-- The largest measured heap growth for an accepted body was 240 MiB. Without the
-  limit, it was about 1.7 GiB. Rejected bodies used no extra memory.
+- The largest measured heap growth for an accepted body was 264 MiB for the
+  parser and 399 MiB for a full row insert. Without the limit, the parser used
+  about 1.7 GiB. Rejected bodies used no extra memory.
 - These batches still work: 10,000 rows of 50 integer columns, 100,000 records of
   `{"json":{"a":1}}`, and 100,000 transactional events of 10 columns.
 - The production change is about 80 lines, not 30. The extra lines leave out the

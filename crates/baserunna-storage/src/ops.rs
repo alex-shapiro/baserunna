@@ -241,6 +241,7 @@ pub async fn exec_ops(ctx: &OpCtx<'_>, txn: &mut Txn, ops: &[Op]) -> Result<Vec<
         }
         let r = exec_one(ctx, txn, op, i).await.map_err(|e| match e {
             Error::PreconditionFailed { message, .. } => Error::PreconditionFailed { message, op_index: Some(i) },
+            Error::InvalidArgument(message) => Error::InvalidArgument(format!("op {i}: {message}")),
             other => other,
         })?;
         results.push(r);
@@ -248,7 +249,8 @@ pub async fn exec_ops(ctx: &OpCtx<'_>, txn: &mut Txn, ops: &[Op]) -> Result<Vec<
     Ok(results)
 }
 
-async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Result<OpResult> {
+/// Executes `op`, which is at `index` in its transaction request.
+pub async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Result<OpResult> {
     let enc = ctx.encoding;
     let blobs = BlobResolver { db: ctx.db };
     match op {
@@ -499,13 +501,14 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
     }
 }
 
-/// Sets `first_seq` on each [`OpResult::Append`] from `appends`.
-pub fn fill_appends(ops: &[Op], results: &mut [OpResult], appends: &[Appended]) {
-    let appended = ops.iter().zip(results.iter_mut()).filter(|(o, _)| matches!(o, Op::Append { .. }));
-    for ((_, r), a) in appended.zip(appends) {
-        if let OpResult::Append(r) = r {
-            r.first_seq = Some(a.first_seq);
-        }
+/// Sets `first_seq` on the last results of `append` operations in `results` from the last `appends`.
+pub fn fill_appends(results: &mut [OpResult], appends: &[Appended]) {
+    let results = results.iter_mut().rev().filter_map(|r| match r {
+        OpResult::Append(r) => Some(r),
+        _ => None,
+    });
+    for (r, a) in results.zip(appends.iter().rev()) {
+        r.first_seq = Some(a.first_seq);
     }
 }
 

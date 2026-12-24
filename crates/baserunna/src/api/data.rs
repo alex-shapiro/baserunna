@@ -16,7 +16,7 @@ use baserunna_api::json::{array_items, split_values};
 use baserunna_api::{self as api, Endpoint as _, Op};
 use baserunna_storage::engine::manifest::ObjKind;
 use baserunna_storage::engine::{Change, ChangeCursor, Committed, Consistency, Isolation, Txn, Value, blob};
-use baserunna_storage::ops::{self, EncodingExt, OpCtx, exec_ops, user_key};
+use baserunna_storage::ops::{self, EncodingExt, OpCtx, exec_one, exec_ops, user_key};
 use baserunna_storage::table::{self, BlobResolver, InsertMode, Query, Selection};
 use baserunna_storage::txns::OpenTxn;
 use baserunna_util::error::{Error, Result};
@@ -237,8 +237,8 @@ async fn scan_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>
     };
     let c = consistency_of(&q)?;
     let octx = op_ctx(&node, &ctx, enc);
-    let (mut r, v) = with_read!(ctx.db, c, |t| exec_ops(&octx, t, std::slice::from_ref(&op)).await);
-    let mut out = r.pop().map_or(Ok(Json::Null), |r| to_json(&r))?;
+    let (page, v) = with_read!(ctx.db, c, |t| exec_one(&octx, t, &op, 0).await);
+    let mut out = to_json(&page)?;
     out["version"] = json!(v);
     Ok(axum::Json(out))
 }
@@ -512,7 +512,7 @@ async fn one_shot(
     Ok(match ran {
         Ran::Read { out, version } => reply(version, false, false, Some(out), None),
         Ran::Committed { mut out, commit } => {
-            ops::fill_appends(&req.ops, &mut out, &commit.appends);
+            ops::fill_appends(&mut out, &commit.appends);
             reply(commit.version, true, false, Some(out), Some(first_seqs(&commit)))
         }
         Ran::Replayed(c) if c.inserted.is_some() => {
@@ -617,8 +617,7 @@ async fn commit_txn(
         }
         naming_commit(err, commit_id)
     })?;
-    let own_appends = b.ops.iter().filter(|op| matches!(op, Op::Append { .. })).count();
-    ops::fill_appends(&b.ops, &mut results, &c.appends[c.appends.len().saturating_sub(own_appends)..]);
+    ops::fill_appends(&mut results, &c.appends);
     let (commit_id, appends) = (commit_hex(commit_id), first_seqs(&c));
     Ok(Reply::new(api::Committed { version: c.version, committed, commit_id, appends, results }))
 }

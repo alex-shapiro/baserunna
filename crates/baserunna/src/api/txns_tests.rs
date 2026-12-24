@@ -110,6 +110,20 @@ fn failed_interactive_commit_returns_txn_not_found_on_retry() {
 }
 
 #[test]
+fn invalid_operation_error_names_the_operation() {
+    run_paused(async {
+        let world = World::new(1, 1).await;
+        let token = world.signup(0, "a@x.io").await;
+        world.create_db(0, &token, "a").await;
+        let ops = json!({"ops": [{"get": {"key": "k"}}, {"scan": {"limit": 0}}]});
+        let error = world.json(0, "POST", "/v1/dbs/a/txn", &token, ops).await;
+        assert_eq!(error["error"]["message"], "op 1: limit must be in 1..=1000", "{error}");
+        let error = world.json(0, "GET", "/v1/dbs/a/kv?limit=0", &token, Json::Null).await;
+        assert_eq!(error["error"]["message"], "limit must be in 1..=1000", "{error}");
+    });
+}
+
+#[test]
 fn expired_transaction_returns_abort_reason() {
     run_paused(async {
         let w = World::new(1, 1).await;

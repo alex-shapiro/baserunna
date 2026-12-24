@@ -497,8 +497,8 @@ fn row_and_stream_ops_match_wire_format() {
     ];
     for (op, want) in cases {
         assert_eq!(wire(&op), want);
-        let back: api::Op = serde_json::from_value(want).unwrap();
-        assert_eq!(json!(back), json!(op.to_api()), "the server parses what the client sends");
+        let back: api::TxnRequest = serde_json::from_str(&json!({"ops": [want]}).to_string()).unwrap();
+        assert_eq!(json!(back.ops), json!([op.to_api()]), "the server parses what the client sends");
     }
     let writes = |op: Op| op.to_api().is_write();
     assert!(writes(Op::upsert(&row)) && !writes(Op::query_all::<Thing>()) && !writes(Op::read_stream("s", 0)));

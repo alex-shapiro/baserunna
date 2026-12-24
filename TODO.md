@@ -119,6 +119,14 @@ only.
       a metric in `/v1/admin/metrics`. Test:
       `persistent_segment_corruption_is_reported_and_backed_off` in
       `tests/store_integrity.rs`.
+- [ ] [blocker · Wrong data] **Store an explicit `null` in columns that have a
+      default.** `encode_row` omits `null`, and `load_row` then puts the default
+      in the column. A client that inserts `null` reads the default instead. If
+      the column has an index, a later update of the row deletes the index entry
+      for the default, which can belong to a different row. A unique index then
+      accepts duplicate values. Test:
+      `explicit_null_does_not_become_the_default` in `src/table/tests.rs` of
+      `baserunna-storage`.
 - [ ] [blocker · Lost acknowledged write] **Reject binds if a target column was
       dropped after validation.** Include column IDs in `Bind` and return a
       retryable conflict if any target column was dropped. `Db::bind` checks

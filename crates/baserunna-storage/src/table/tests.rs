@@ -885,6 +885,32 @@ fn reserved_json_key_is_rejected() {
 }
 
 #[test]
+#[ignore = "TODO blocker: store an explicit null in columns that have a default"]
+fn explicit_null_does_not_become_the_default() {
+    rt().block_on(async {
+        let (eng, _store, _env) = engine(21, EngineConfig::small_for_tests());
+        let db = eng.db("nulls");
+        db.open(true).await.unwrap();
+        let blobs = BlobResolver { db: &db };
+        let mut t = begin(&db).await;
+        let def = table_def(json!({
+            "name": "t",
+            "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "string", "default": "x"}],
+            "primary_key": ["id"],
+            "indexes": [{"name": "by_v", "columns": ["v"], "unique": true}]
+        }));
+        create_table(&mut t, &def).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 1, "v": null}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 2, "v": "x"}), InsertMode::Insert).await.unwrap();
+        let null_row = get(&mut t, "t", &json!(1)).await.unwrap();
+        update(&mut t, &blobs, "t", &json!(1), &json!({"v": "y"})).await.unwrap();
+        let duplicate = insert(&mut t, &blobs, "t", &json!({"id": 3, "v": "x"}), InsertMode::Insert).await;
+        assert!(duplicate.is_err(), "the unique index accepted a second row with the value of row 2");
+        assert_eq!(null_row, Some(json!({"id": 1, "v": null})));
+    });
+}
+
+#[test]
 fn insert_requires_non_nullable_columns() {
     rt().block_on(async {
         let (eng, _store, _env) = engine(19, EngineConfig::small_for_tests());

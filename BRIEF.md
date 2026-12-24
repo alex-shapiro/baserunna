@@ -62,6 +62,9 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
   could not read the row. The server now rejects this key.
 - Accepted: event tables had the same problem with that key, on `main` too. One event
   made each query of the table fail. The server now rejects the key in events.
+- Rejected as out of scope: a stored `null` becomes the column default, and can then
+  corrupt a unique index. This bug is on `main` and is now a blocker in `TODO.md`.
+- Open: decrease the limit for parsed JSON from 128 MiB to 64 MiB. The user decides.
 - Rejected: the server accepts values with 125 to 127 nested levels, and `serde_json`
   clients cannot parse the response. Values this deep are not normal use.
 

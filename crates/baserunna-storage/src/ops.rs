@@ -6,6 +6,7 @@ use crate::table::{self, BlobResolver, Expiry, InsertMode, Query, SPACE_KV, Sele
 use baserunna_api::{self as api, OpResult, b64};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -169,7 +170,7 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        rows: api::EventRows,
+        rows: Box<RawValue>,
     },
     QueryEvents(EventsQuery),
     DeleteEvents {
@@ -683,7 +684,7 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             Ok(done())
         }
         Op::InsertEvents { table, rows } => {
-            let n = crate::events::insert(txn, table, &rows.0, ctx.db.shared().time_ms() as i64).await?;
+            let n = crate::events::insert_json(txn, table, rows, ctx.db.shared().time_ms() as i64).await?;
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
         Op::QueryEvents(EventsQuery { table, query }) => {

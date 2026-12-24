@@ -166,28 +166,8 @@ async fn drop_skip_index(
     Ok(axum::Json(out))
 }
 
-/// Events in the body of a bulk insert.
-enum BulkEvents<'a> {
-    Array(&'a RawValue),
-    Lines(&'a str),
-}
-
-impl BulkEvents<'_> {
-    fn for_each(&self, mut on_event: impl FnMut(Json) -> Result<()>) -> Result<()> {
-        match self {
-            BulkEvents::Array(array) => events::for_each_event(array, on_event),
-            BulkEvents::Lines(text) => {
-                for (i, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
-                    on_event(events::parse_event(format_args!("line {}", i + 1), line)?)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-/// Returns the events and the `idempotency_key` in a bulk insert body.
-fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(BulkEvents<'a>, Option<String>)> {
+/// Returns the text of the events and the `idempotency_key` in a bulk insert body.
+fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(&'a str, Option<String>)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, expecting = "{\"rows\": [...]}, an array of events, or NDJSON")]
     struct BulkBody<'a> {
@@ -202,14 +182,14 @@ fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(BulkEvents
         "" | "application/json" => {
             let body: &RawValue = serde_json::from_slice(data).map_err(invalid)?;
             if body.get().starts_with('[') {
-                return Ok((BulkEvents::Array(body), None));
+                return Ok((events::array_items(body)?, None));
             }
             let body: BulkBody = serde_json::from_str(body.get()).map_err(invalid)?;
-            Ok((BulkEvents::Array(body.rows), body.idempotency_key))
+            Ok((events::array_items(body.rows)?, body.idempotency_key))
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => {
             let text = std::str::from_utf8(data).map_err(|_| Error::invalid("NDJSON must be UTF-8"))?;
-            Ok((BulkEvents::Lines(text.strip_prefix('\u{feff}').unwrap_or(text)), None))
+            Ok((text.strip_prefix('\u{feff}').unwrap_or(text), None))
         }
         other => Err(Error::invalid(format!(
             "unsupported content type {other:?}: use application/json or application/x-ndjson"
@@ -232,7 +212,7 @@ async fn insert(
         .await
         .map_err(|_| Error::TooLarge(format!("bulk inserts are limited to {limit} bytes")))?;
     // Extract the idempotency key first so a replay returns before validating rows.
-    let (bulk_events, body_key) = parse_bulk_body(&ct, &data)?;
+    let (event_text, body_key) = parse_bulk_body(&ct, &data)?;
     let key = one_idempotency_key(header_key, body_key)?;
     let commit_id = super::commit_id_for(&node, &ctx, key.as_deref())?;
     if let Some(c) = super::earlier_attempt(&ctx, commit_id, key.as_deref()).await? {
@@ -242,7 +222,7 @@ async fn insert(
     let now = node.now_ms() as i64;
     // Encoded column defaults can expand small JSON objects up to ~5x.
     let mut valid = events::ValidRows::up_to((8 * data.len()).max(limit));
-    bulk_events.for_each(|event| valid.push(&schema, &event, now))?;
+    events::for_each_event(event_text, |event| valid.push(&schema, &event, now))?;
     drop(data);
     if valid.is_empty() {
         return Err(Error::invalid("insert at least one event"));

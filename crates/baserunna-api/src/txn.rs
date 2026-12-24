@@ -175,7 +175,7 @@ pub enum Consistency {
     Snapshot,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TxnRequest {
     #[serde(deserialize_with = "deserialize_ops")]
@@ -219,7 +219,7 @@ pub struct TxnResponse {
     pub appends: Option<Vec<u64>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BeginRequest {
     #[serde(default, skip_serializing_if = "is_default")]
@@ -243,7 +243,7 @@ pub struct Begun {
     pub results: Vec<OpResult>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpsRequest {
     #[serde(deserialize_with = "deserialize_ops")]
@@ -251,7 +251,7 @@ pub struct OpsRequest {
 }
 
 /// Operations to execute before committing. Omit the body to commit without additional operations.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "Option<CommitBody>")]
 pub struct CommitRequest {
     pub ops: Vec<Op>,

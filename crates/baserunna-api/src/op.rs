@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 pub const PAGE_MAX: usize = 1000;
 
 /// Transaction operation. Key and value fields use the transaction's [`Encoding`](crate::Encoding).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Get {
@@ -179,7 +179,8 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        rows: EventRows,
+        /// JSON text of an array. Parsed events can use about 100 times the memory of their text.
+        rows: Box<RawValue>,
     },
     QueryEvents(QueryEvents),
     DeleteEvents {
@@ -193,30 +194,12 @@ pub enum Op {
     },
 }
 
-/// JSON text of an array of events.
+/// Deserializes operations and keeps the rows of `insert_events` as text.
 ///
-/// Parsed events can use about 100 times the memory of their text.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EventRows(pub Box<RawValue>);
-
-impl PartialEq for EventRows {
-    fn eq(&self, other: &EventRows) -> bool {
-        self.0.get() == other.0.get()
-    }
-}
-
-/// Deserializes the `ops` field of a request.
+/// The derived deserializer of [`Op`] cannot keep a field as text because `Op` has a tag.
 pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Op>, D::Error> {
-    let texts = Vec::<&RawValue>::deserialize(deserializer)?;
-    let parse = |(i, text): (usize, &RawValue)| {
-        parse_op(text.get()).map_err(|err| serde::de::Error::custom(format!("op {i}: {err}")))
-    };
-    texts.into_iter().enumerate().map(parse).collect()
-}
+    use serde::de::Error;
 
-/// Parses `insert_events` separately because the derived deserializer of a tagged enum cannot
-/// keep `rows` as text.
-fn parse_op(text: &str) -> serde_json::Result<Op> {
     #[derive(Deserialize)]
     struct OpName {
         op: String,
@@ -228,16 +211,18 @@ fn parse_op(text: &str) -> serde_json::Result<Op> {
         #[serde(rename = "op")]
         _op: String,
         table: String,
-        rows: EventRows,
+        rows: Box<RawValue>,
     }
 
-    match serde_json::from_str::<OpName>(text) {
-        Ok(name) if name.op == "insert_events" => {
-            let InsertEvents { table, rows, .. } = serde_json::from_str(text)?;
-            Ok(Op::InsertEvents { table, rows })
+    let parse_op = |text| match serde_json::from_str::<OpName>(text)?.op.as_str() {
+        "insert_events" => {
+            serde_json::from_str(text).map(|InsertEvents { table, rows, .. }| Op::InsertEvents { table, rows })
         }
         _ => serde_json::from_str(text),
-    }
+    };
+    let texts = Vec::<&RawValue>::deserialize(deserializer)?.into_iter().enumerate();
+    let ops = texts.map(|(i, text)| parse_op(text.get()).map_err(|e| D::Error::custom(format!("op {i}: {e}"))));
+    ops.collect()
 }
 
 fn default_increment() -> i64 {

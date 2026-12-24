@@ -31,9 +31,9 @@ pub use kv::{
 };
 pub use limits::{GetLimits, Limits};
 pub use op::{
-    AppendResult, ConsumerResult, CountResult, DeletedResult, EventRows, FoundResult, GetResult, IncrementResult,
-    NewRecord, Op, OpResult, PAGE_MAX, QueryEvents, RangeSpec, ReadStream, RecordsResult, RowResult, RowsResult,
-    ScanItem, ScanResult, Selection, StreamRecord, StreamState,
+    AppendResult, ConsumerResult, CountResult, DeletedResult, FoundResult, GetResult, IncrementResult, NewRecord, Op,
+    OpResult, PAGE_MAX, QueryEvents, RangeSpec, ReadStream, RecordsResult, RowResult, RowsResult, ScanItem, ScanResult,
+    Selection, StreamRecord, StreamState,
 };
 pub use stream::{
     AppendLines, AppendRecords, AppendRequest, Appended, Consumer, CreateStream, CreatedStream, GetStream, JsonLines,

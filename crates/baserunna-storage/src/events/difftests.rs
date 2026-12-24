@@ -747,10 +747,10 @@ pub(super) async fn run(seed: u64, steps: usize) -> std::result::Result<usize, S
         match g.r.usize(12) {
             0..=3 => {
                 let rows: Vec<Json> = (0..1 + g.r.usize(12)).map(|_| g.row()).collect();
-                txn_do(&a, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
+                txn_do(&a, async |t| insert(t, "events", &rows, 0).await).await.map_err(err)?;
                 model.insert(&rows)?;
                 if g.r.chance(0.5) {
-                    txn_do(&b, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.map_err(err)?;
+                    txn_do(&b, async |t| insert(t, "events", &rows, 0).await).await.map_err(err)?;
                 } else {
                     let mut t = b.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
                     let s = get_schema(&mut t, "events").await.map_err(err)?;
@@ -951,7 +951,7 @@ fn diff_filters_match_reference() {
             let mut model = reference();
             for _ in 0..10 {
                 let batch: Vec<Json> = (0..20).map(|_| g.row()).collect();
-                txn_do(&db, async |t| insert_parsed_rows(t, "events", &batch, 0).await).await.unwrap();
+                txn_do(&db, async |t| insert(t, "events", &batch, 0).await).await.unwrap();
                 model.insert(&batch).unwrap();
                 if g.r.chance(0.5) {
                     maint::seal(&db, id).await.unwrap();
@@ -984,7 +984,7 @@ async fn load(eng: &Arc<Engine>, id: &str, rows: &[Json], r: &mut Rng) -> (Arc<D
     while at < rows.len() {
         let batch = &rows[at..rows.len().min(at + 1 + r.usize(400))];
         at += batch.len();
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", batch, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", batch, 0).await).await.unwrap();
         model.insert(batch).unwrap();
         if r.chance(0.7) {
             maint::seal(&db, table).await.unwrap();
@@ -1081,7 +1081,7 @@ fn float_sum_overflow_is_null_in_then() {
             json!({"time": T0 + 2, "event": "a", "user": "one", "x": 1.0}),
             json!({"time": T0 + 3, "event": "a", "user": "none"}),
         ];
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", &rows, 0).await).await.unwrap();
         let first = json!({"from": T0, "to": T0 + DAY, "group_by": ["user"],
             "aggregates": {"s": {"fn": "sum", "of": "x"}, "a": {"fn": "avg", "of": "x"}}});
         let out = query(&db, &first).await.unwrap();
@@ -1110,9 +1110,7 @@ fn delete_validates_filter_on_empty_range() {
         let unsealed = create_db(&eng, "u").await;
         let sealed = create_db(&eng, "s").await;
         for db in [&unsealed, &sealed] {
-            txn_do(db, async |t| insert_parsed_rows(t, "events", &[json!({"time": T0, "event": "a"})], 0).await)
-                .await
-                .unwrap();
+            txn_do(db, async |t| insert(t, "events", &[json!({"time": T0, "event": "a"})], 0).await).await.unwrap();
         }
         let id = {
             let mut t = sealed.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
@@ -1138,7 +1136,7 @@ fn json_array_numbers_compare_exactly() {
         let db = create_db(&eng, "d").await;
         let row =
             json!({"time": T0, "event": "a", "props": {"s": 1152921504606846976.0, "a": [1152921504606846976.0]}});
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", std::slice::from_ref(&row), 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", std::slice::from_ref(&row), 0).await).await.unwrap();
         let count = async |w: Json| {
             let q = json!({"from": T0, "to": T0 + DAY, "where": w, "aggregates": {"n": {"fn": "count"}}});
             query(&db, &q).await.unwrap().rows[0][0].as_i64().unwrap()
@@ -1161,7 +1159,7 @@ fn equal_json_values_share_group_key() {
             json!({"time": T0, "event": "a", "props": {"a": [1]}}),
             json!({"time": T0 + 1, "event": "a", "props": {"a": [1.0]}}),
         ];
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", &rows, 0).await).await.unwrap();
         let q = json!({"from": T0, "to": T0 + DAY, "where": {"col": "props", "path": ["a"], "op": "eq", "value": [1]},
             "group_by": [{"col": "props", "path": ["a"], "as": "a"}], "aggregates": {"n": {"fn": "count"},
             "u": {"fn": "uniq_exact", "of": {"col": "props", "path": ["a"]}}}});
@@ -1189,7 +1187,7 @@ fn float_columns_reject_integers_beyond_i64() {
         env.spawn(async {});
         let db = create_db(&eng, "d").await;
         let row = json!({"time": T0, "event": "a", "x": 18446744073709551616.0});
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", std::slice::from_ref(&row), 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", std::slice::from_ref(&row), 0).await).await.unwrap();
         let count = async |w: Json| {
             let q = json!({"from": T0, "to": T0 + DAY, "where": w, "aggregates": {"n": {"fn": "count"}}});
             query(&db, &q).await.map(|o| o.rows[0][0].as_i64().unwrap())
@@ -1249,7 +1247,7 @@ fn funnel_modes_ignore_expired_attempts() {
         for (user, evs) in [("order", &order[..]), ("dedup", &dedup[..])] {
             rows.extend(evs.iter().map(|(t, e)| json!({"time": T0 + t, "event": e, "user": user})));
         }
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", &rows, 0).await).await.unwrap();
         let steps: Vec<Json> =
             ["a", "b", "c"].iter().map(|e| json!({"col": "event", "op": "eq", "value": e})).collect();
         let mut got = Vec::new();
@@ -1269,7 +1267,7 @@ fn avg_of_huge_values_is_finite() {
         env.spawn(async {});
         let db = create_db(&eng, "d").await;
         let rows: Vec<Json> = (0..2).map(|i| json!({"time": T0 + i, "event": "a", "x": 1e308})).collect();
-        txn_do(&db, async |t| insert_parsed_rows(t, "events", &rows, 0).await).await.unwrap();
+        txn_do(&db, async |t| insert(t, "events", &rows, 0).await).await.unwrap();
         let q = json!({"from": T0, "to": T0 + DAY, "aggregates": {"m": {"fn": "avg", "of": "x"}}});
         assert_eq!(query(&db, &q).await.unwrap().rows[0][0], json!(1e308));
     });

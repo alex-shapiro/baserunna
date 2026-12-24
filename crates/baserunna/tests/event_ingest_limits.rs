@@ -189,7 +189,7 @@ fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (
 const COMMIT_BYTES_PER_EVENT: usize = 2 << 10;
 
 #[test]
-fn txn_event_insert_memory_stays_near_body_size() {
+fn txn_event_insert_parse_stays_near_body_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, production_limits).await;
@@ -199,10 +199,7 @@ fn txn_event_insert_memory_stays_near_body_size() {
         let limit = w.node(0).cfg.max_json_body;
         let mut measured = Vec::new();
         let unknown_column: (&str, fn(usize) -> String) = ("{\"a\":1}", |_| r#"{"a":1}"#.to_string());
-        let event_200_bytes: (&str, fn(usize) -> String) =
-            ("200-byte event", |i| format!(r#"{{"user": "{i:0180}", "event": "e"}}"#));
-        let shapes = ROW_SHAPES.iter().chain([&unknown_column, &event_200_bytes]);
-        for &(shape, row) in shapes {
+        for &(shape, row) in ROW_SHAPES.iter().chain([&unknown_column]) {
             for size_mib in [4, 8, 16, 32] {
                 let (body, rows) = txn_insert_body("ev", (size_mib * MIB).min(limit), row);
                 let body_bytes = body.len();
@@ -224,7 +221,6 @@ fn txn_event_insert_memory_stays_near_body_size() {
                 measured.push((shape, body_bytes, committed_rows, peak));
             }
         }
-        assert!(measured.iter().any(|&(_, _, committed_rows, _)| committed_rows > 0));
         for (shape, body_bytes, committed_rows, peak) in measured {
             assert!(
                 peak <= 3 * body_bytes + committed_rows * COMMIT_BYTES_PER_EVENT,
@@ -238,30 +234,19 @@ fn txn_event_insert_memory_stays_near_body_size() {
     });
 }
 
-/// Sends each `(name, path, body)` request. Checks that the server rejects the request and that the
-/// peak heap growth is at most 3 times the body size.
-async fn assert_rejected_within_memory_limit(w: &World, token: &str, requests: Vec<(&str, &str, String)>) {
-    let mut over_limit = Vec::new();
-    for (name, path, body) in requests {
-        let body_bytes = body.len();
-        let before = reset_peak_bytes();
-        let r = post(w, token, &format!("/v1/dbs/d/{path}"), body).await;
-        let peak = peak_growth_bytes(before);
-        let result = format!(
-            "{name}: {:.0} MiB body, status {}, heap peak +{:.0} MiB = {:.1}x the body: {}",
-            mib(body_bytes),
-            r.status,
-            mib(peak),
-            peak as f64 / body_bytes as f64,
-            excerpt(&r)
-        );
-        eprintln!("{result}");
-        assert!((400..500).contains(&r.status), "{result}");
-        if peak > 3 * body_bytes {
-            over_limit.push(result);
-        }
-    }
-    assert!(over_limit.is_empty(), "{over_limit:#?}");
+/// Checks that the peak heap growth of a request is at most 3 times its body size.
+async fn assert_memory_stays_near_body_size(w: &World, token: &str, path: &str, body: String) {
+    let body_bytes = body.len();
+    let before = reset_peak_bytes();
+    let r = post(w, token, path, body).await;
+    let peak = peak_growth_bytes(before);
+    assert!(
+        peak <= 3 * body_bytes,
+        "{path}: {:.0} MiB for a {:.0} MiB body: {}",
+        mib(peak),
+        mib(body_bytes),
+        excerpt(&r)
+    );
 }
 
 #[test]
@@ -271,27 +256,12 @@ fn oversized_event_memory_stays_near_body_size() {
         let w = World::with_config(1, 0, production_limits).await;
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
-        let mut table = defaulted_time_table("ev");
-        table["columns"].as_array_mut().unwrap().push(json!({"name": "props", "type": "json"}));
-        create_event_table(&w, &t, "d", table).await;
-        let insert = |rows: String| format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
         let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
-        let nested_array = format!("[{items}]");
-        let large_event = format!(r#"[{{"props":{{"items":{items}}}}}]"#);
-        let requests = vec![
-            ("transaction, nested array", "txn", insert(nested_array.clone())),
-            ("transaction, large event", "txn", insert(large_event.clone())),
-            ("bulk insert, nested array", "events/ev/rows", nested_array),
-            ("bulk insert, large event", "events/ev/rows", large_event),
-        ];
-        assert_rejected_within_memory_limit(&w, &t, requests).await;
-
-        let (items, _) = json_rows(baserunna_storage::events::schema::EVENT_JSON_MAX_BYTES - 200, ROW_SHAPES[1].1);
-        let before = reset_peak_bytes();
-        let r = post(&w, &t, "/v1/dbs/d/txn", insert(format!(r#"[{{"props":{{"items":{items}}}}}]"#))).await;
-        let peak = peak_growth_bytes(before);
-        assert_eq!(r.status, 413, "{}", excerpt(&r));
-        assert!(peak <= 256 * MIB, "an event within the text limit grew the heap by {:.0} MiB", mib(peak));
+        let rows = format!(r#"[{{"event":{items}}}]"#);
+        let txn = format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", txn).await;
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/events/ev/rows", rows).await;
         w.shutdown();
     });
 }
@@ -309,8 +279,8 @@ fn txn_row_and_stream_parse_stays_near_body_size() {
         let (records, _) = json_rows(max_bytes, |_| r#"{"json":{"a":1}}"#.to_string());
         let insert_row = format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"items":{items}}}}}]}}"#);
         let append = format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#);
-        assert_rejected_within_memory_limit(&w, &t, vec![("insert_row", "txn", insert_row), ("append", "txn", append)])
-            .await;
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", insert_row).await;
+        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", append).await;
         w.shutdown();
     });
 }

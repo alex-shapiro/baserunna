@@ -128,7 +128,7 @@ pub enum Datum {
     Str(String),
     Bytes(Vec<u8>),
     Json(Json),
-    /// JSON as compact text, for a value that is not parsed yet.
+    /// Compact JSON text that the server has not parsed.
     JsonText(String),
     Blob(BlobRef),
 }
@@ -206,7 +206,7 @@ pub fn datum_from_json(ty: ColType, v: &Json, col: &str) -> Result<Datum> {
     })
 }
 
-/// Converts the JSON text of a column value to a datum of `ty` without a tree of JSON values.
+/// Converts the JSON text of a column value to a datum of `ty`. Keeps the value of a JSON column as text.
 pub fn datum_from_text(ty: ColType, text: &str, col: &str) -> Result<Datum> {
     let invalid = |e: serde_json::Error| Error::invalid(format!("column {col:?}: invalid JSON: {e}"));
     if ty == ColType::Json && text != "null" {

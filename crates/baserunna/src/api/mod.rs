@@ -52,7 +52,7 @@ const BIND_BODY_MAX: usize = 1 << 30;
 /// Maximum request body size in bytes for routes that run metadata commands.
 pub(crate) const META_BODY_MAX: usize = 64 * 1024;
 
-/// Maximum estimated memory of a parsed JSON request body.
+/// Maximum estimated memory of a parsed JSON request body in bytes.
 const PARSED_JSON_MAX_BYTES: usize = 128 << 20;
 
 /// Reconstructs an [`Error`] from a JSON error response, falling back to `status`
@@ -152,7 +152,7 @@ where
         let text = read_json_text(req, state).await?;
         let mut parsed_size = parsed_size_estimate(&text);
         if parsed_size > PARSED_JSON_MAX_BYTES {
-            parsed_size -= unparsed_ops_size(&text);
+            parsed_size -= write_data_size_estimate(&text);
         }
         check_parsed_size(parsed_size)?;
         deserialize_json(&text).map(Req)
@@ -229,9 +229,9 @@ async fn read_json_text<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes
     Ok(if text.iter().all(|c| c.is_ascii_whitespace()) { Bytes::from_static(b"{}") } else { text })
 }
 
-/// Returns the part of [`parsed_size_estimate`] for rows, records, and events that the operations
-/// of a transaction write. These fields stay as text when the server parses the transaction.
-fn unparsed_ops_size(text: &[u8]) -> usize {
+/// Returns the part of [`parsed_size_estimate`] for the rows, records, and events that a
+/// transaction writes. The server keeps these fields as text.
+fn write_data_size_estimate(text: &[u8]) -> usize {
     #[derive(Deserialize)]
     struct OpsBody<'a> {
         #[serde(borrow)]
@@ -267,8 +267,8 @@ fn check_parsed_size(parsed_size: usize) -> Result<()> {
     Ok(())
 }
 
-/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that uses too much
-/// memory after parsing.
+/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that needs too
+/// much memory.
 pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> Result<T> {
     check_parsed_size(parsed_size_estimate(text))?;
     deserialize_json(text)

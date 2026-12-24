@@ -17,7 +17,7 @@ pub fn compact(text: &str) -> serde_json::Result<String> {
     Ok(compacted)
 }
 
-/// Returns the text between the brackets of the JSON array `value`. Errors refer to it as `name`.
+/// Returns the text between the brackets of the JSON array `value`. Errors contain `name`.
 pub fn array_items<'a>(value: &'a RawValue, name: &str) -> Result<&'a str> {
     let items = value.get().strip_prefix('[').and_then(|items| items.strip_suffix(']'));
     items.ok_or_else(|| Error::invalid(format!("{name} must be an array")))
@@ -70,9 +70,9 @@ pub fn reject_inexact_integers(text: &[u8]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Estimates the peak memory, in bytes, to parse `text` into JSON values.
+/// Estimates the memory, in bytes, of the JSON values in `text`.
 ///
-/// The peak for a large body is at most about twice the estimate. The weights come from heap
+/// The parser can use about twice the estimate at its peak. The weights come from heap
 /// measurements of `serde_json` values.
 pub fn parsed_size_estimate(text: &[u8]) -> usize {
     let mut size = text.len();

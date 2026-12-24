@@ -292,7 +292,7 @@ fn parsed_json_memory_is_bounded() {
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
         for item in JSON_ITEMS {
-            // The largest array that the limit accepts, then an array that fills a 16 MiB body.
+            // The first array is the largest that the limit accepts. The second fills a 16 MiB body.
             let item_estimate =
                 100 + 600 * item.matches('{').count() + 160 * item.matches('[').count() + item.len() + 1;
             for (max_bytes, is_accepted) in [(127 * MIB / item_estimate * (item.len() + 1), true), (16 * MIB, false)] {
@@ -307,7 +307,7 @@ fn parsed_json_memory_is_bounded() {
                     let is_rejected_early = String::from_utf8_lossy(&r.body).contains("memory after parsing");
                     assert_eq!(is_rejected_early, !is_accepted, "{route} with {item}");
                     assert!(is_accepted || r.status == 413 && peak <= 3 * body_bytes, "{route} with {item}");
-                    // The 32 MiB body and about twice the 128 MiB limit on estimated memory.
+                    // The bound is the 32 MiB body plus twice the 128 MiB limit on estimated memory.
                     assert!(peak <= 288 * MIB, "{route} with {item}: {:.0} MiB", mib(peak));
                 }
             }

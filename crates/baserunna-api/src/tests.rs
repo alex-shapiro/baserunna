@@ -3,7 +3,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
 
-fn raw(value: &impl Serialize) -> Box<RawValue> {
+fn raw_json(value: &impl Serialize) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).unwrap()
 }
 
@@ -156,14 +156,14 @@ fn random_op(r: &mut Rng) -> Op {
             ..ReadStream::default()
         }),
         8 => Op::GetRow { table: r.text(), pk: r.json() },
-        9 => Op::InsertRow { table: r.text(), row: raw(&r.json()), ttl_ms: ttl_ms(r) },
-        10 => Op::UpsertRow { table: r.text(), row: raw(&r.json()), ttl_ms: ttl_ms(r) },
-        11 => Op::UpdateRow { table: r.text(), pk: r.json(), set: raw(&r.json()), ttl_ms: ttl_ms(r) },
+        9 => Op::InsertRow { table: r.text(), row: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
+        10 => Op::UpsertRow { table: r.text(), row: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
+        11 => Op::UpdateRow { table: r.text(), pk: r.json(), set: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
         12 => Op::DeleteRow { table: r.text(), pk: r.json() },
         13 => Op::UpdateRows {
             table: r.text(),
             selection: r.selection(),
-            set: raw(&r.json()),
+            set: raw_json(&r.json()),
             ttl_ms: ttl_ms(r),
             limit: r.maybe(|r| r.below(9)),
         },
@@ -175,13 +175,15 @@ fn random_op(r: &mut Rng) -> Op {
         }
         16 => Op::Append {
             stream: r.text(),
-            records: raw(&(0..r.below(3))
-                .map(|_| NewRecord {
-                    value: r.opt(),
-                    json: r.maybe(Rng::json),
-                    headers: (0..r.below(2)).map(|_| (r.text(), r.text())).collect(),
-                })
-                .collect::<Vec<_>>()),
+            records: raw_json(
+                &(0..r.below(3))
+                    .map(|_| NewRecord {
+                        value: r.opt(),
+                        json: r.maybe(Rng::json),
+                        headers: (0..r.below(2)).map(|_| (r.text(), r.text())).collect(),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             expect_seq: n(r),
             create: r.below(2) == 0,
         },

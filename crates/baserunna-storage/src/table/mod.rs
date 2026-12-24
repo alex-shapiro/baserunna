@@ -459,7 +459,7 @@ impl BlobResolver<'_> {
 /// Converts the JSON object `values` to a datum for each column that it contains.
 async fn column_values(s: &TableSchema, values: &RawValue, blobs: &BlobResolver<'_>) -> Result<Row> {
     let values: BTreeMap<String, &RawValue> =
-        serde_json::from_str(values.get()).map_err(|e| Error::invalid(format!("row must be a JSON object: {e}")))?;
+        serde_json::from_str(values.get()).map_err(|e| Error::invalid(format!("expected a JSON object: {e}")))?;
     let mut row = Row::new();
     for (name, value) in values {
         let c = s.column(&name).ok_or_else(|| Error::invalid(format!("unknown column {name:?}")))?;

@@ -436,7 +436,7 @@ pub fn datum(c: &EvColumn, v: &Json) -> Result<Datum> {
     })
 }
 
-/// Decodes a stored event and parses its JSON columns, which the event engine flattens to paths.
+/// Decodes a stored event and parses its JSON columns. The event engine flattens them to paths.
 pub fn decode_event(data: &[u8]) -> DResult<Row> {
     let mut row = decode_row(data)?;
     for datum in row.values_mut() {

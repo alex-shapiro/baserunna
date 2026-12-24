@@ -84,10 +84,10 @@ Each PR adds a test to check that a request of size `N` uses at most
 - [x] Move the counting allocator into `tests/support/` and remove the extra
       copies in `memory_bound.rs`, `event_ingest_limits.rs`, and
       `event_query_limits.rs`.
-- [x] Keep rows and records as JSON text until the node writes them, and limit the
-      estimated memory of other parsed JSON request bodies. This PR covers
-      part of the `TODO.md` item "Charge request parsing and bulk
-      insert memory to `MemoryGate`".
+- [x] Keep rows and records as JSON text until the node writes them. Limit the
+      estimated memory of other parsed JSON request bodies. This PR covers part
+      of the `TODO.md` item "Charge request parsing and bulk insert memory to
+      `MemoryGate`".
 - [x] Stream-parse JSON request bodies for event rows. This PR covers another
       part of that `TODO.md` item.
 - [ ] Return stored JSON as text. This PR removes the matching `TODO.md` item.

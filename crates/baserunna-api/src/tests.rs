@@ -444,27 +444,24 @@ fn insert_events_keeps_rows_as_json_text() {
     let body = r#"{"ops":[{"rows": [{"n": 1.50}, {}], "table": "ev", "op": "insert_\u0065vents"}, {"op": "get", "key": "k"}]}"#;
     let ops = OpsRequest::decode(body.into()).unwrap().ops;
     let Op::InsertEvents { table, rows } = &ops[0] else { panic!("{ops:?}") };
-    assert_eq!((table.as_str(), rows.as_json()), ("ev", br#"[{"n": 1.50}, {}]"#.as_slice()));
+    assert_eq!((table.as_str(), rows.0.get()), ("ev", r#"[{"n": 1.50}, {}]"#));
     assert_eq!(ops[1], Op::Get { key: "k".into() });
     let req = OpsRequest { ops };
     assert_eq!(OpsRequest::decode(req.encode()).unwrap(), req);
-    let op = Op::InsertEvents { table: "ev".into(), rows: EventRows::new(&[json!({"n": 1})]).unwrap() };
-    assert_eq!(serde_json::from_value::<Op>(serde_json::to_value(&op).unwrap()).unwrap(), op);
 }
 
 #[test]
-fn malformed_ops_are_rejected_with_their_position_in_the_body() {
+fn malformed_ops_are_rejected_with_their_position() {
     for (op, message) in [
         (r#"{"op":"insert_events","table":"t"}"#, "missing field `rows`"),
-        (r#"{"op":"insert_events","table":"t","rows":{}}"#, "rows must be an array of events"),
         (r#"{"op":"insert_events","table":"t","rows":[],"x":1}"#, "unknown field `x`"),
         (r#"{"op":"insert_events","op":"get","table":"t","rows":[]}"#, "duplicate field `op`"),
         (r#"{"op":"get","x":1}"#, "unknown field `x`"),
         (r#"{"key":"k"}"#, "missing field `op`"),
         (r#"{"op":"insert_events","table":"t","rows":[{]}"#, "key must be a string"),
     ] {
-        let err = OpsRequest::decode(format!(r#"{{"ops":[{op}]}}"#).into()).unwrap_err();
-        assert!(err.starts_with(message), "{op}: {err}");
+        let err = OpsRequest::decode(format!(r#"{{"ops":[{{"op":"get","key":"k"}},{op}]}}"#).into()).unwrap_err();
+        assert!(err.contains(message), "{op}: {err}");
         assert_eq!(err.matches(" at line ").count(), 1, "{op}: {err}");
     }
 }

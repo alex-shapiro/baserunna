@@ -17,6 +17,7 @@ use baserunna_storage::events::{self, ColumnSpec, CreateEvents};
 use baserunna_util::error::{Error, Result};
 use http::StatusCode;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
@@ -165,95 +166,54 @@ async fn drop_skip_index(
     Ok(axum::Json(out))
 }
 
-const BODY_SHAPE: &str = "the body is {\"rows\": [...]}, an array of events, or NDJSON";
+/// Events in the body of a bulk insert.
+enum BulkEvents<'a> {
+    Array(&'a RawValue),
+    Lines(&'a str),
+}
 
-/// Streams events from a JSON or NDJSON insert body into `f` without buffering
-/// the parsed array, and returns the body's `idempotency_key` if present.
-fn each_event(content_type: &str, data: &[u8], f: &mut dyn FnMut(Json) -> Result<()>) -> Result<Option<String>> {
+impl BulkEvents<'_> {
+    fn for_each(&self, mut on_event: impl FnMut(Json) -> Result<()>) -> Result<()> {
+        match self {
+            BulkEvents::Array(array) => events::for_each_event(array, on_event),
+            BulkEvents::Lines(text) => {
+                for (i, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+                    on_event(events::parse_event(format_args!("line {}", i + 1), line)?)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Returns the events and the `idempotency_key` in a bulk insert body.
+fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(BulkEvents<'a>, Option<String>)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, expecting = "{\"rows\": [...]}, an array of events, or NDJSON")]
+    struct BulkBody<'a> {
+        #[serde(borrow)]
+        rows: &'a RawValue,
+        idempotency_key: Option<String>,
+    }
+
     baserunna_util::json::reject_inexact_integers(data).map_err(Error::invalid)?;
+    let invalid = |e: serde_json::Error| Error::invalid(format!("invalid JSON body: {e}"));
     match content_type {
         "" | "application/json" => {
-            let mut failed = None;
-            let mut de = serde_json::Deserializer::from_slice(data);
-            let parsed = serde::de::DeserializeSeed::deserialize(Body { f, failed: &mut failed }, &mut de)
-                .and_then(|key| de.end().map(|()| key));
-            match (failed, parsed) {
-                (Some(e), _) => Err(e),
-                (None, Ok(key)) => Ok(key),
-                (None, Err(e)) => Err(Error::invalid(format!("invalid JSON body: {e}"))),
+            let body: &RawValue = serde_json::from_slice(data).map_err(invalid)?;
+            if body.get().starts_with('[') {
+                return Ok((BulkEvents::Array(body), None));
             }
+            let body: BulkBody = serde_json::from_str(body.get()).map_err(invalid)?;
+            Ok((BulkEvents::Array(body.rows), body.idempotency_key))
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => {
             let text = std::str::from_utf8(data).map_err(|_| Error::invalid("NDJSON must be UTF-8"))?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-                f(events::parse_event(format_args!("line {}", i + 1), l)?)?;
-            }
-            Ok(None)
+            Ok((BulkEvents::Lines(text.strip_prefix('\u{feff}').unwrap_or(text)), None))
         }
         other => Err(Error::invalid(format!(
             "unsupported content type {other:?}: use application/json or application/x-ndjson"
         ))),
-    }
-}
-
-struct Body<'a> {
-    f: &'a mut dyn FnMut(Json) -> Result<()>,
-    failed: &'a mut Option<Error>,
-}
-
-impl Body<'_> {
-    fn serde_err<E: serde::de::Error>(self, e: Error) -> E {
-        *self.failed = Some(e);
-        E::custom("rejected")
-    }
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for Body<'_> {
-    type Value = Option<String>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Option<String>, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for Body<'_> {
-    type Value = Option<String>;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(BODY_SHAPE)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<Option<String>, A::Error> {
-        serde::de::Visitor::visit_seq(events::EventArraySeed { on_event: self.f, event_error: self.failed }, seq)
-            .map(|()| None)
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
-        let (mut key, mut rows, mut keyed) = (None, false, false);
-        while let Some(k) = map.next_key::<String>()? {
-            if (k == "rows" && rows) || (k == "idempotency_key" && keyed) {
-                return Err(self.serde_err(Error::invalid(format!("{k:?} appears twice"))));
-            }
-            match k.as_str() {
-                "rows" => {
-                    map.next_value_seed(events::EventArraySeed {
-                        on_event: &mut *self.f,
-                        event_error: &mut *self.failed,
-                    })?;
-                    rows = true;
-                }
-                "idempotency_key" => {
-                    keyed = true;
-                    match map.next_value::<Json>()? {
-                        Json::Null => key = None,
-                        Json::String(k) => key = Some(k),
-                        _ => return Err(self.serde_err(Error::invalid("idempotency_key is a string"))),
-                    }
-                }
-                other => return Err(self.serde_err(Error::invalid(format!("unknown field {other:?}")))),
-            }
-        }
-        if !rows {
-            return Err(self.serde_err(Error::invalid(BODY_SHAPE)));
-        }
-        Ok(key)
     }
 }
 
@@ -272,7 +232,7 @@ async fn insert(
         .await
         .map_err(|_| Error::TooLarge(format!("bulk inserts are limited to {limit} bytes")))?;
     // Extract the idempotency key first so a replay returns before validating rows.
-    let body_key = each_event(&ct, &data, &mut |_| Ok(()))?;
+    let (bulk_events, body_key) = parse_bulk_body(&ct, &data)?;
     let key = one_idempotency_key(header_key, body_key)?;
     let commit_id = super::commit_id_for(&node, &ctx, key.as_deref())?;
     if let Some(c) = super::earlier_attempt(&ctx, commit_id, key.as_deref()).await? {
@@ -282,7 +242,7 @@ async fn insert(
     let now = node.now_ms() as i64;
     // Encoded column defaults can expand small JSON objects up to ~5x.
     let mut valid = events::ValidRows::up_to((8 * data.len()).max(limit));
-    each_event(&ct, &data, &mut |v| valid.push(&schema, &v, now))?;
+    bulk_events.for_each(|event| valid.push(&schema, &event, now))?;
     drop(data);
     if valid.is_empty() {
         return Err(Error::invalid("insert at least one event"));

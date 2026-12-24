@@ -683,7 +683,7 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             Ok(done())
         }
         Op::InsertEvents { table, rows } => {
-            let n = crate::events::insert(txn, table, rows, ctx.db.shared().time_ms() as i64).await?;
+            let n = crate::events::insert(txn, table, &rows.0, ctx.db.shared().time_ms() as i64).await?;
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
         Op::QueryEvents(EventsQuery { table, query }) => {

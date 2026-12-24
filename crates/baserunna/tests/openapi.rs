@@ -3,6 +3,7 @@
 
 use baserunna::sim::SimResponse;
 use baserunna::sim::openapi_check::{check_response, doc, match_path, validate};
+use baserunna_api::{Body, OpsRequest};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -234,8 +235,8 @@ fn op_schema_matches_accepted_ops() {
     ];
     let schema = json!({"$ref": "#/components/schemas/Op"});
     let parse = |op: &Value| -> Result<baserunna_storage::ops::Op, String> {
-        let op: baserunna_api::Op = serde_json::from_value(op.clone()).map_err(|e| e.to_string())?;
-        baserunna_storage::ops::Op::try_from(op).map_err(|e| e.to_string())
+        let mut request = OpsRequest::decode(json!({"ops": [op]}).to_string().into())?;
+        baserunna_storage::ops::Op::try_from(request.ops.remove(0)).map_err(|e| e.to_string())
     };
     for op in accepted {
         parse(&op).unwrap_or_else(|e| panic!("server rejects {op}: {e}"));

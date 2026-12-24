@@ -31,12 +31,10 @@ use crate::engine::events::{self as ev, EventOp, PartRef, TableState};
 use crate::engine::{ReadValue, Txn, Value};
 use crate::table::SPACE_CATALOG;
 use crate::table::schema::{Datum, encode_row};
-use baserunna_api::EventRows;
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use schema::{EvColumn, EvType, EventSchema, Granularity, SkipIndex};
 use serde::Deserialize;
-use serde::de::DeserializeSeed;
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
 
@@ -275,37 +273,24 @@ pub fn parse_event(event_label: impl std::fmt::Display, text: &str) -> Result<Js
     serde_json::from_str(text).map_err(|e| Error::invalid(format!("{event_label}: invalid JSON: {e}")))
 }
 
-/// Deserializes an array of events and passes each event to `on_event` before it parses the next event.
-pub struct EventArraySeed<'a> {
-    pub on_event: &'a mut dyn FnMut(Json) -> Result<()>,
-    /// Receives the first error from [`parse_event`] or `on_event`.
-    pub event_error: &'a mut Option<Error>,
-}
-
-impl<'de> DeserializeSeed<'de> for EventArraySeed<'_> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
-        d.deserialize_seq(self)
+/// Parses the events in `array` one at a time and passes each event to `on_event`.
+pub fn for_each_event(array: &RawValue, mut on_event: impl FnMut(Json) -> Result<()>) -> Result<()> {
+    let Some(events) = array.get().strip_prefix('[') else {
+        return Err(Error::invalid("rows must be an array of events"));
+    };
+    let mut rest = events.trim_start();
+    let mut index = 0;
+    while !rest.starts_with(']') {
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
+        let Some(Ok(event)) = values.next() else {
+            return Err(Error::invalid(format!("event {index} is not valid JSON")));
+        };
+        on_event(parse_event(format_args!("event {index}"), event.get())?)?;
+        rest = rest[values.byte_offset()..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+        index += 1;
     }
-}
-
-impl<'de> serde::de::Visitor<'de> for EventArraySeed<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("an array of events")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        let mut index = 0;
-        while let Some(text) = seq.next_element::<&RawValue>()? {
-            let event = parse_event(format_args!("event {index}"), text.get());
-            index += 1;
-            if let Err(e) = event.and_then(&mut *self.on_event) {
-                *self.event_error = Some(e);
-                return Err(serde::de::Error::custom("rejected"));
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Validated and encoded rows stored in a single buffer.
@@ -397,27 +382,20 @@ pub fn validate_rows(s: &EventSchema, rows: &[Json], now_ms: i64) -> Result<Vali
 /// Converts parsed `rows` to JSON text and inserts them.
 #[cfg(test)]
 async fn insert_parsed_rows(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
-    insert(txn, name, &EventRows::new(rows).unwrap(), now_ms).await
+    insert(txn, name, &serde_json::value::to_raw_value(rows).unwrap(), now_ms).await
 }
 
 /// Buffers `rows` for insertion into table `name` at commit and returns the
 /// number of inserted rows.
-pub async fn insert(txn: &mut Txn, name: &str, rows: &EventRows, now_ms: i64) -> Result<usize> {
+pub async fn insert(txn: &mut Txn, name: &str, rows: &RawValue, now_ms: i64) -> Result<usize> {
     let s = get_schema(txn, name).await?;
     let mut valid = ValidRows::up_to(txn.write_budget());
-    let mut push_event = |event: Json| {
+    for_each_event(rows, |event| {
         if valid.len() == ev::INSERT_MAX_ROWS {
             return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
         }
         valid.push(&s, &event, now_ms)
-    };
-    let mut event_error = None;
-    let mut json = serde_json::Deserializer::from_slice(rows.as_json());
-    let parsed = EventArraySeed { on_event: &mut push_event, event_error: &mut event_error }.deserialize(&mut json);
-    if let Some(e) = event_error {
-        return Err(e);
-    }
-    parsed.map_err(|e| Error::invalid(format!("invalid JSON in rows: {e}")))?;
+    })?;
     let rows = valid;
     txn.insert_events(s.id, rows.iter().map(|(_, r)| Bytes::copy_from_slice(r)).collect())?;
     Ok(rows.len())

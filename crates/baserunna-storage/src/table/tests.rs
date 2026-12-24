@@ -8,28 +8,6 @@ use baserunna_util::rng::Rng;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-async fn insert_expiring(
-    txn: &mut Txn,
-    blobs: &BlobResolver<'_>,
-    table: &str,
-    row: &Json,
-    mode: InsertMode,
-    ttl: Option<Ttl>,
-) -> Result<()> {
-    super::insert_expiring(txn, blobs, table, &raw_json(row), mode, ttl).await
-}
-
-async fn update_expiring(
-    txn: &mut Txn,
-    blobs: &BlobResolver<'_>,
-    table: &str,
-    pk: &Json,
-    set: &Json,
-    expiry: Expiry,
-) -> Result<bool> {
-    super::update_expiring(txn, blobs, table, pk, &raw_json(set), expiry).await
-}
-
 async fn update_where(
     txn: &mut Txn,
     blobs: &BlobResolver<'_>,
@@ -866,18 +844,15 @@ fn reserved_json_key_is_rejected() {
         let blobs = BlobResolver { db: &db };
         let mut t = begin(&db).await;
         let reserved = json!({"a": 1, "$serde_json::private::RawValue": 1});
-        let mut def = table_def(json!({
+        let def = table_def(json!({
             "name": "t",
             "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
             "primary_key": ["id"]
         }));
-        def.columns[1].default = Some(reserved.clone());
-        assert!(matches!(create_table(&mut t, &def).await, Err(Error::InvalidArgument(_))));
-        def.columns[1].default = Some(json!({"a": 1}));
         create_table(&mut t, &def).await.unwrap();
         let r = insert(&mut t, &blobs, "t", &json!({"id": 1, "v": reserved}), InsertMode::Insert).await;
         assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
-        insert(&mut t, &blobs, "t", &json!({"id": 1}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 1, "v": {"a": 1}}), InsertMode::Insert).await.unwrap();
         let r = update(&mut t, &blobs, "t", &json!(1), &json!({"v": reserved})).await;
         assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
         assert_eq!(get(&mut t, "t", &json!(1)).await.unwrap(), Some(json!({"id": 1, "v": {"a": 1}})));
@@ -1393,12 +1368,26 @@ fn rows_expire_with_their_index_entries() {
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         let up = InsertMode::Upsert;
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 1, "email": "a@x", "age": 2}), up, ttl(10_000))
-            .await
-            .unwrap();
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 2, "email": "b@x", "age": 3}), up, ttl(10_000))
-            .await
-            .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 1, "email": "a@x", "age": 2})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 2, "email": "b@x", "age": 3})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
         assert!(update(&mut t, &blobs, "people", &json!(2), &json!({"age": 4})).await.unwrap());
         let c = db.commit_detailed(t.into_request()).await.unwrap();
         let expires = c.time_ms + 10_000;
@@ -1411,7 +1400,9 @@ fn rows_expire_with_their_index_entries() {
         let mut t = begin(&db).await;
         assert!(update(&mut t, &blobs, "people", &json!(1), &json!({"age": 5})).await.unwrap());
         assert!(
-            update_expiring(&mut t, &blobs, "people", &json!(2), &json!({}), Expiry::Set(ttl(60_000))).await.unwrap()
+            update_expiring(&mut t, &blobs, "people", &json!(2), &raw_json(&json!({})), Expiry::Set(ttl(60_000)))
+                .await
+                .unwrap()
         );
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;

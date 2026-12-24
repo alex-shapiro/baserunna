@@ -266,10 +266,6 @@ fn oversized_event_memory_stays_near_body_size() {
     });
 }
 
-/// Maximum heap growth while the server parses a JSON body: the 32 MiB body and about twice the
-/// 128 MiB limit on estimated memory.
-const JSON_PARSE_HEAP_MAX: usize = 288 * MIB;
-
 /// Sends `body` to a database `route` and returns the response and the peak heap growth.
 async fn post_measured(w: &World, token: &str, route: &str, body: String) -> (Resp, usize) {
     let body_bytes = body.len();
@@ -311,7 +307,8 @@ fn parsed_json_memory_is_bounded() {
                     let is_rejected_early = String::from_utf8_lossy(&r.body).contains("memory after parsing");
                     assert_eq!(is_rejected_early, !is_accepted, "{route} with {item}");
                     assert!(is_accepted || r.status == 413 && peak <= 3 * body_bytes, "{route} with {item}");
-                    assert!(peak <= JSON_PARSE_HEAP_MAX, "{route} with {item}: {:.0} MiB", mib(peak));
+                    // The 32 MiB body and about twice the 128 MiB limit on estimated memory.
+                    assert!(peak <= 288 * MIB, "{route} with {item}: {:.0} MiB", mib(peak));
                 }
             }
         }

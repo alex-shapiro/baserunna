@@ -15,6 +15,7 @@ use baserunna_storage::events::query::{Filter, Query};
 use baserunna_storage::events::schema::SkipIndex;
 use baserunna_storage::events::{self, ColumnSpec, CreateEvents};
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json::array_items;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -182,10 +183,10 @@ fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(&'a str, O
         "" | "application/json" => {
             let body: &RawValue = serde_json::from_slice(data).map_err(invalid)?;
             if body.get().starts_with('[') {
-                return Ok((events::array_items(body)?, None));
+                return Ok((array_items(body, "rows")?, None));
             }
             let body: BulkBody = serde_json::from_str(body.get()).map_err(invalid)?;
-            Ok((events::array_items(body.rows)?, body.idempotency_key))
+            Ok((array_items(body.rows, "rows")?, body.idempotency_key))
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => {
             let text = std::str::from_utf8(data).map_err(|_| Error::invalid("NDJSON must be UTF-8"))?;

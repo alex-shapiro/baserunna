@@ -166,7 +166,7 @@ impl Body {
 
 /// Parses a JSON array of [`api::NewRecord`] one record at a time.
 pub fn parse_records(records: &RawValue, enc: api::Encoding) -> Result<Vec<Body>> {
-    let items = json::array_items(records).ok_or_else(|| Error::invalid("records must be an array"))?;
+    let items = json::array_items(records, "records")?;
     let mut out = Vec::new();
     for (i, record) in json::split_values(items).enumerate() {
         check_record_count(i + 1)?;
@@ -223,9 +223,9 @@ fn record_body(text: &str, enc: api::Encoding) -> Result<Body> {
     Ok(b)
 }
 
-/// Splits a body of lines into records: each line JSON with `is_json`, text
+/// Splits a body of lines into records: each line JSON with `json`, text
 /// otherwise. Empty lines and a leading byte order mark are skipped.
-pub fn parse_lines(data: &Bytes, is_json: bool) -> Result<Vec<Body>> {
+pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
     let data = &data.slice(if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }..);
     let mut out = Vec::new();
     let mut start = 0;
@@ -238,7 +238,7 @@ pub fn parse_lines(data: &Bytes, is_json: bool) -> Result<Vec<Body>> {
         }
         check_record_count(out.len() + 1)?;
         let slice = data.slice(at..at + line.len());
-        if is_json {
+        if json {
             let invalid = |e: String| Error::invalid(format!("line {}: {e}", i + 1));
             json::reject_inexact_integers(line).map_err(invalid)?;
             let text = std::str::from_utf8(line).map_err(|e| invalid(e.to_string()))?;

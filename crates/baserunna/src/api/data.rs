@@ -870,7 +870,7 @@ async fn insert_rows(
     let rows: Vec<&RawValue> = match (b.row, b.rows) {
         (Some(row), None) => vec![row],
         (None, Some(rows)) => {
-            let items = array_items(rows).ok_or_else(|| Error::invalid("rows must be an array"))?;
+            let items = array_items(rows, "rows")?;
             let rows = split_values(items).take(INSERT_MAX_ROWS + 1).collect::<serde_json::Result<_>>();
             rows.map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?
         }

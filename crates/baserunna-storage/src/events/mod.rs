@@ -259,11 +259,6 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
     Ok(s)
 }
 
-/// Returns the text between the brackets of a JSON array of events.
-pub fn array_items(array: &RawValue) -> Result<&str> {
-    baserunna_util::json::array_items(array).ok_or_else(|| Error::invalid("rows must be an array of events"))
-}
-
 /// Parses `events` one at a time and passes each event to `on_event`.
 ///
 /// Commas or whitespace separate the events.
@@ -378,7 +373,7 @@ async fn insert(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result
 pub async fn insert_json(txn: &mut Txn, name: &str, rows: &RawValue, now_ms: i64) -> Result<usize> {
     let s = get_schema(txn, name).await?;
     let mut valid = ValidRows::up_to(txn.write_budget());
-    for_each_event(array_items(rows)?, |event| {
+    for_each_event(baserunna_util::json::array_items(rows, "rows")?, |event| {
         if valid.len() == ev::INSERT_MAX_ROWS {
             return Err(Error::TooLarge(format!("a transaction inserts at most {} events", ev::INSERT_MAX_ROWS)));
         }

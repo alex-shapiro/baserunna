@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
 use std::cell::OnceCell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -468,7 +469,6 @@ async fn column_values(s: &TableSchema, values: &RawValue, blobs: &BlobResolver<
         };
         row.insert(c.id, datum);
     }
-    check_not_null(s, &row)?;
     Ok(row)
 }
 
@@ -485,17 +485,17 @@ async fn updated_values(s: &TableSchema, set: &RawValue, blobs: &BlobResolver<'_
     if s.primary_key.iter().filter_map(|name| s.column(name)).any(|c| values.contains_key(&c.id)) {
         return Err(Error::invalid("primary key columns cannot be updated"));
     }
+    check_not_null(s, &values)?;
     Ok(values)
 }
 
 fn fill_defaults(s: &TableSchema, row: &mut Row) -> Result<()> {
     for c in &s.columns {
-        if !row.contains_key(&c.id) && c.ty != ColType::Blob {
-            let d = match &c.default {
+        if let Entry::Vacant(column) = row.entry(c.id) {
+            column.insert(match &c.default {
                 Some(dv) => datum_from_json(c.ty, dv, &c.name)?,
                 None => Datum::Null,
-            };
-            row.insert(c.id, d);
+            });
         }
     }
     Ok(())
@@ -639,9 +639,6 @@ pub async fn insert_expiring(
     let s = get_schema(txn, table).await?;
     let mut row = column_values(&s, row, blobs).await?;
     fill_defaults(&s, &mut row)?;
-    for c in &s.columns {
-        row.entry(c.id).or_insert(Datum::Null);
-    }
     check_not_null(&s, &row)?;
     let pk = pk_keys_of_row(&s, &row)?;
     let old = load_row(txn, &s, &pk).await?;

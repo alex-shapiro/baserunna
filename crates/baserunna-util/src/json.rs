@@ -1,10 +1,7 @@
 //! Functions for JSON text that do not build a tree of values.
 
-use serde::de::Error;
+use crate::error::{Error, Result};
 use serde_json::value::RawValue;
-
-/// Object key that `serde_json` reserves. An object that starts with it does not parse as an object.
-pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
 
 /// Validates `text` as one JSON value and removes its whitespace.
 pub fn compact(text: &str) -> serde_json::Result<String> {
@@ -13,15 +10,17 @@ pub fn compact(text: &str) -> serde_json::Result<String> {
     serde_transcode::transcode(&mut parser, &mut serde_json::Serializer::new(&mut compacted))?;
     parser.end()?;
     let compacted = String::from_utf8(compacted).expect("JSON text is UTF-8");
-    if compacted.contains(&format!("\"{RESERVED_KEY}\":")) {
-        return Err(Error::custom(format!("the object key {RESERVED_KEY:?} is reserved")));
+    // `serde_json` cannot parse an object that starts with this key.
+    if compacted.contains(r#""$serde_json::private::RawValue":"#) {
+        return Err(serde::de::Error::custom("the object key $serde_json::private::RawValue is reserved"));
     }
     Ok(compacted)
 }
 
-/// Returns the text between the brackets of a JSON array, or `None` if `value` is not an array.
-pub fn array_items(value: &RawValue) -> Option<&str> {
-    value.get().strip_prefix('[')?.strip_suffix(']')
+/// Returns the text between the brackets of the JSON array `value`. Errors refer to it as `name`.
+pub fn array_items<'a>(value: &'a RawValue, name: &str) -> Result<&'a str> {
+    let items = value.get().strip_prefix('[').and_then(|items| items.strip_suffix(']'));
+    items.ok_or_else(|| Error::invalid(format!("{name} must be an array")))
 }
 
 /// Splits `text` into JSON values that commas or whitespace separate.
@@ -38,7 +37,7 @@ pub fn split_values(text: &str) -> impl Iterator<Item = serde_json::Result<&RawV
 
 /// Rejects JSON text that contains an integer literal outside the `i64` and `u64`
 /// ranges, which `serde_json` would round to `f64`.
-pub fn reject_inexact_integers(text: &[u8]) -> Result<(), String> {
+pub fn reject_inexact_integers(text: &[u8]) -> std::result::Result<(), String> {
     let mut i = 0;
     while i < text.len() {
         match text[i] {

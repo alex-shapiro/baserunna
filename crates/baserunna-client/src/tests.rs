@@ -72,7 +72,7 @@ async fn requests_include_endpoint_route_method_token_and_body() {
 
 #[tokio::test(start_paused = true)]
 async fn empty_request_bodies_omit_content_type() {
-    let limits = r#"{"txn_max_ops":1,"txn_max_write_bytes":1,"txn_max_read_bytes":1,"txn_max_open_per_user":1,"value_inline_max":1,"scan_limit_max":1,"long_poll_max_ms":1,"json_value_max":1,"json_body_max":1,"blob_max":1,"blob_stage_ttl_ms":1,"added_later":true}"#;
+    let limits = r#"{"txn_max_ops":1,"txn_max_write_bytes":1,"txn_max_read_bytes":1,"txn_max_open_per_user":1,"value_inline_max":1,"scan_limit_max":1,"long_poll_max_ms":1,"json_value_max":1,"json_body_max":1,"parsed_json_max":1,"blob_max":1,"blob_stage_ttl_ms":1,"added_later":true}"#;
     let (c, s) = script(vec![resp(200, &[], limits)]);
     assert_eq!(c.limits().await.unwrap().txn_max_ops, 1, "unknown fields are ignored");
     let r = &s.requests.lock()[0];

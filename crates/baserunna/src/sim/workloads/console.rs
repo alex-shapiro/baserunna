@@ -321,7 +321,7 @@ async fn streams(b: &mut Browser, evil: &str) -> Result<(), String> {
 
 /// Verifies multipart file uploads and attachment download headers.
 async fn files(sim: &Arc<Sim>, b: &mut Browser) -> Result<(), String> {
-    let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
     expect(data.len() > sim.cfg.engine.value_inline_max, "the upload is too small to become a blob")?;
     let boundary = "----sim0boundary";
     let ct = format!("multipart/form-data; boundary={boundary}");

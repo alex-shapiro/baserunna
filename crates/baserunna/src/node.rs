@@ -1911,6 +1911,7 @@ mod tests {
             assert_eq!(limits["txn_max_open_per_user"], node.cfg.txns_per_user);
             assert_eq!(limits["json_value_max"], node.cfg.json_value_max);
             assert_eq!(limits["json_body_max"], node.cfg.max_json_body);
+            assert_eq!(limits["parsed_json_max"], baserunna_storage::ops::PARSED_JSON_MAX_BYTES);
             assert_eq!(limits["blob_stage_ttl_ms"], node.engine.shared.cfg.blob_stage_ttl_ms);
         });
     }

@@ -1102,6 +1102,7 @@ async fn limits(State(node): State<Arc<Node>>, _: Req<api::GetLimits>) -> Result
         long_poll_max_ms: LONG_POLL_MAX_MS,
         json_value_max: node.cfg.json_value_max,
         json_body_max: node.cfg.max_json_body as u64,
+        parsed_json_max: PARSED_JSON_MAX_BYTES as u64,
         blob_max: engine_cfg.blob_max,
         blob_stage_ttl_ms: engine_cfg.blob_stage_ttl_ms,
     }))
@@ -1140,6 +1141,7 @@ pub fn router(node: Arc<Node>) -> Router {
         .merge(db_routes)
         .merge(internal)
         .merge(crate::console::routes().layer(DefaultBodyLimit::max(PARSED_JSON_MAX_BYTES)))
+        .merge(crate::console::db::upload_route())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(node.clone(), dedup_forwarded))
         .layer(middleware::from_fn_with_state(node.clone(), tag_client))

@@ -654,7 +654,7 @@ fn paths() -> Value {
                                 "txn_max_ops": i(), "txn_max_write_bytes": i(), "txn_max_read_bytes": i(),
                                 "txn_max_open_per_user": i(), "value_inline_max": i(),
                                 "scan_limit_max": i(), "long_poll_max_ms": i(), "json_value_max": i(),
-                                "json_body_max": i(), "blob_max": i(), "blob_stage_ttl_ms": i(),
+                                "json_body_max": i(), "parsed_json_max": i(), "blob_max": i(), "blob_stage_ttl_ms": i(),
                             }),
                             &[
                                 "txn_max_ops",
@@ -666,6 +666,7 @@ fn paths() -> Value {
                                 "long_poll_max_ms",
                                 "json_value_max",
                                 "json_body_max",
+                                "parsed_json_max",
                                 "blob_max",
                                 "blob_stage_ttl_ms",
                             ],

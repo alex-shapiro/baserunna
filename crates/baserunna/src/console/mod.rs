@@ -4,7 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 mod account;
-mod db;
+pub mod db;
 pub(crate) mod events;
 pub mod multipart;
 mod orgs;

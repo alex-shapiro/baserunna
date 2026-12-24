@@ -376,6 +376,12 @@ pub fn validate_rows(s: &EventSchema, rows: &[Json], now_ms: i64) -> Result<Vali
     Ok(out)
 }
 
+/// Inserts parsed `rows` with [`insert`].
+#[cfg(test)]
+async fn insert_json(txn: &mut Txn, name: &str, rows: &[Json], now_ms: i64) -> Result<usize> {
+    insert(txn, name, &EventRows::new(rows).unwrap(), now_ms).await
+}
+
 /// Buffers `rows` for insertion into table `name` at commit and returns the
 /// number of inserted rows.
 pub async fn insert(txn: &mut Txn, name: &str, rows: &EventRows, now_ms: i64) -> Result<usize> {

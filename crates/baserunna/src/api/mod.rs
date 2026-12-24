@@ -229,8 +229,8 @@ async fn read_json_text<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes
     Ok(if text.iter().all(|c| c.is_ascii_whitespace()) { Bytes::from_static(b"{}") } else { text })
 }
 
-/// Returns the part of [`parsed_size_estimate`] for rows, records, and events in the operations of
-/// a transaction. These fields stay as text when the server parses the transaction.
+/// Returns the part of [`parsed_size_estimate`] for rows, records, and events that the operations
+/// of a transaction write. These fields stay as text when the server parses the transaction.
 fn unparsed_ops_size(text: &[u8]) -> usize {
     #[derive(Deserialize)]
     struct OpsBody<'a> {
@@ -241,16 +241,18 @@ fn unparsed_ops_size(text: &[u8]) -> usize {
     #[derive(Deserialize)]
     struct OpData<'a> {
         op: &'a str,
-        #[serde(alias = "row", alias = "records")]
-        rows: Option<&'a RawValue>,
+        #[serde(alias = "row", alias = "rows", alias = "set", alias = "records")]
+        data: Option<&'a RawValue>,
     }
 
     let ops = serde_json::from_slice::<OpsBody>(text).map(|body| body.ops).unwrap_or_default();
     let data = ops
         .iter()
-        .filter(|op| matches!(op.op, "insert_row" | "upsert_row" | "append" | "insert_events"))
-        .filter_map(|op| op.rows);
-    data.map(|rows| parsed_size_estimate(rows.get().as_bytes())).sum()
+        .filter(|op| {
+            matches!(op.op, "insert_row" | "upsert_row" | "update_row" | "update_rows" | "append" | "insert_events")
+        })
+        .filter_map(|op| op.data);
+    data.map(|data| parsed_size_estimate(data.get().as_bytes())).sum()
 }
 
 fn check_parsed_size(parsed_size: usize) -> Result<()> {

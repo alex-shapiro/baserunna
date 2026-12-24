@@ -16,6 +16,7 @@ use schema::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -454,38 +455,37 @@ impl BlobResolver<'_> {
     }
 }
 
-async fn row_from_json(s: &TableSchema, row: &RawValue, blobs: &BlobResolver<'_>, base: Option<&Row>) -> Result<Row> {
+/// Converts the JSON object `values` to a datum for each column that it contains.
+async fn column_values(s: &TableSchema, values: &RawValue, blobs: &BlobResolver<'_>) -> Result<Row> {
     let values: BTreeMap<String, &RawValue> =
-        serde_json::from_str(row.get()).map_err(|e| Error::invalid(format!("row must be a JSON object: {e}")))?;
-    for k in values.keys() {
-        if s.column(k).is_none() {
-            return Err(Error::invalid(format!("unknown column {k:?}")));
-        }
-    }
+        serde_json::from_str(values.get()).map_err(|e| Error::invalid(format!("row must be a JSON object: {e}")))?;
     let mut row = Row::new();
-    for c in &s.columns {
-        let d = match values.get(&c.name) {
-            Some(v) => {
-                let d = datum_from_text(c.ty, v.get(), &c.name)?;
-                match (c.ty, d) {
-                    (ColType::Blob, Datum::Str(id)) => Datum::Blob(blobs.resolve(&id).await?),
-                    (_, d) => d,
-                }
-            }
-            None => match base.and_then(|b| b.get(&c.id)) {
-                Some(d) => d.clone(),
-                None => match &c.default {
-                    Some(dv) => datum_from_json(c.ty, dv, &c.name)?,
-                    None => Datum::Null,
-                },
-            },
+    for (name, value) in values {
+        let c = s.column(&name).ok_or_else(|| Error::invalid(format!("unknown column {name:?}")))?;
+        let datum = match (c.ty, datum_from_text(c.ty, value.get(), &name)?) {
+            (ColType::Blob, Datum::Str(id)) => Datum::Blob(blobs.resolve(&id).await?),
+            (_, datum) => datum,
         };
-        if d.is_null() && !c.nullable {
-            return Err(Error::invalid(format!("column {:?} must not be null", c.name)));
-        }
-        row.insert(c.id, d);
+        row.insert(c.id, datum);
     }
+    check_not_null(s, &row)?;
     Ok(row)
+}
+
+fn check_not_null(s: &TableSchema, row: &Row) -> Result<()> {
+    match s.columns.iter().find(|c| !c.nullable && row.get(&c.id).is_some_and(Datum::is_null)) {
+        Some(c) => Err(Error::invalid(format!("column {:?} must not be null", c.name))),
+        None => Ok(()),
+    }
+}
+
+/// Converts the `set` object of an update to a datum for each column that it contains.
+async fn updated_values(s: &TableSchema, set: &RawValue, blobs: &BlobResolver<'_>) -> Result<Row> {
+    let values = column_values(s, set, blobs).await?;
+    if s.primary_key.iter().filter_map(|name| s.column(name)).any(|c| values.contains_key(&c.id)) {
+        return Err(Error::invalid("primary key columns cannot be updated"));
+    }
+    Ok(values)
 }
 
 fn fill_defaults(s: &TableSchema, row: &mut Row) -> Result<()> {
@@ -637,7 +637,12 @@ pub async fn insert_expiring(
     ttl: Option<Ttl>,
 ) -> Result<()> {
     let s = get_schema(txn, table).await?;
-    let row = row_from_json(&s, row, blobs, None).await?;
+    let mut row = column_values(&s, row, blobs).await?;
+    fill_defaults(&s, &mut row)?;
+    for c in &s.columns {
+        row.entry(c.id).or_insert(Datum::Null);
+    }
+    check_not_null(&s, &row)?;
     let pk = pk_keys_of_row(&s, &row)?;
     let old = load_row(txn, &s, &pk).await?;
     if old.is_some() && mode == InsertMode::Insert {
@@ -648,7 +653,7 @@ pub async fn insert_expiring(
 }
 
 pub async fn update(txn: &mut Txn, blobs: &BlobResolver<'_>, table: &str, pk: &Json, set: &Json) -> Result<bool> {
-    update_expiring(txn, blobs, table, pk, set, Expiry::Keep).await
+    update_expiring(txn, blobs, table, pk, &raw_json(set), Expiry::Keep).await
 }
 
 pub async fn update_expiring(
@@ -656,7 +661,7 @@ pub async fn update_expiring(
     blobs: &BlobResolver<'_>,
     table: &str,
     pk: &Json,
-    set: &Json,
+    set: &RawValue,
     expiry: Expiry,
 ) -> Result<bool> {
     let s = get_schema(txn, table).await?;
@@ -664,27 +669,22 @@ pub async fn update_expiring(
     let Some(old) = load_row(txn, &s, &pk).await? else {
         return Ok(false);
     };
-    if let Some(obj) = set.as_object() {
-        for p in &s.primary_key {
-            if obj.contains_key(p) {
-                return Err(Error::invalid("primary key columns cannot be updated"));
-            }
-        }
-    }
-    update_stored(txn, blobs, &s, &pk, old, set, expiry).await?;
+    let values = updated_values(&s, set, blobs).await?;
+    update_stored(txn, &s, &pk, old, &values, expiry).await?;
     Ok(true)
 }
 
 async fn update_stored(
     txn: &mut Txn,
-    blobs: &BlobResolver<'_>,
     s: &TableSchema,
     pk: &[Key],
     old: Stored,
-    set: &Json,
+    values: &Row,
     expiry: Expiry,
 ) -> Result<()> {
-    let row = row_from_json(s, &raw_json(set), blobs, Some(&old.0)).await?;
+    let mut row = old.0.clone();
+    row.extend(values.iter().map(|(id, datum)| (*id, datum.clone())));
+    row.retain(|id, _| s.columns.iter().any(|c| c.id == *id));
     let ttl = expiry.of(old.1);
     update_indexes(txn, s, pk, Some((&old.0, old.1)), Some((&row, ttl))).await?;
     write_row(txn, s, pk, &row, ttl, Some(&old))
@@ -715,15 +715,15 @@ pub async fn update_where(
     blobs: &BlobResolver<'_>,
     table: &str,
     sel: &Selection,
-    set: &Json,
+    set: &RawValue,
     expiry: Expiry,
     limit: Option<usize>,
 ) -> Result<usize> {
     let s = get_schema(txn, table).await?;
-    check_set(&s, set)?;
+    let values = updated_values(&s, set, blobs).await?;
     let rows = select(txn, &s, sel, limit).await?;
     for (pk, old) in &rows {
-        update_stored(txn, blobs, &s, pk, old.clone(), set, expiry).await?;
+        update_stored(txn, &s, pk, old.clone(), &values, expiry).await?;
     }
     Ok(rows.len())
 }
@@ -736,21 +736,6 @@ pub async fn delete_where(txn: &mut Txn, table: &str, sel: &Selection, limit: Op
         delete_stored(txn, &s, pk, old).await?;
     }
     Ok(rows.len())
-}
-
-fn check_set(s: &TableSchema, set: &Json) -> Result<()> {
-    let obj = set.as_object().ok_or_else(|| Error::invalid("set must be a JSON object"))?;
-    for (k, v) in obj {
-        let c = s.column(k).ok_or_else(|| Error::invalid(format!("unknown column {k:?}")))?;
-        if s.primary_key.contains(k) {
-            return Err(Error::invalid("primary key columns cannot be updated"));
-        }
-        if v.is_null() && !c.nullable {
-            return Err(Error::invalid(format!("column {k:?} must not be null")));
-        }
-        datum_from_json(c.ty, v, k)?;
-    }
-    Ok(())
 }
 
 /// Collect up to `limit` rows matching `sel` before any writes occur, preventing
@@ -949,7 +934,14 @@ fn filter_arg(ty: ColType, v: &Json, name: &str) -> Result<Datum> {
 }
 
 fn row_matches(f: &RowFilter, row: &Row) -> bool {
-    f.eval(&mut |id| row.get(id).filter(|d| !matches!(d, Datum::Null | Datum::Json(Json::Null))))
+    // The filter can read a column many times, so parse each JSON column at most once.
+    let json_columns = row.iter().filter(|(_, d)| matches!(d, Datum::JsonText(_)));
+    let parsed: BTreeMap<u32, OnceCell<Datum>> = json_columns.map(|(id, _)| (*id, OnceCell::new())).collect();
+    f.eval(&mut |id| {
+        let datum = row.get(id)?;
+        let datum = parsed.get(id).map_or(datum, |cell| cell.get_or_init(|| Datum::Json(datum.to_json())));
+        Some(datum).filter(|d| !matches!(d, Datum::Null | Datum::Json(Json::Null)))
+    })
 }
 
 fn plain(d: &Datum) -> Option<filter::Plain<'_>> {
@@ -975,21 +967,18 @@ impl filter::Arg for Datum {
 impl Target<Datum> for &Datum {
     fn equals(&self, arg: &Datum) -> bool {
         match (self, arg) {
-            (x, Datum::Json(y)) => x.as_json().is_some_and(|x| Target::equals(&&*x, y)),
+            (Datum::Json(x), Datum::Json(y)) => Target::equals(&x, y),
             _ => Target::order(self, arg) == Some(std::cmp::Ordering::Equal),
         }
     }
 
     fn eq_hash(&self) -> Option<u64> {
-        match self.as_json() {
-            Some(value) => Some(filter::Plain::Json(&value).eq_hash()),
-            None => plain(self).map(filter::Plain::eq_hash),
-        }
+        plain(self).map(filter::Plain::eq_hash)
     }
 
     fn order(&self, arg: &Datum) -> Option<std::cmp::Ordering> {
-        if let Datum::Json(y) = arg {
-            return Target::order(&&*self.as_json()?, y);
+        if let (Datum::Json(x), Datum::Json(y)) = (self, arg) {
+            return Target::order(&x, y);
         }
         let (a, b) = (self.to_key()?, arg.to_key()?);
         (std::mem::discriminant(&a) == std::mem::discriminant(&b)).then(|| a.cmp_key(&b))
@@ -999,7 +988,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.starts_with(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => x.starts_with(p),
-            (x, Datum::Json(p)) => x.as_json().is_some_and(|x| Target::starts_with(&&*x, p)),
+            (Datum::Json(x), Datum::Json(p)) => Target::starts_with(&x, p),
             _ => false,
         }
     }
@@ -1008,7 +997,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.contains(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => filter::contains_bytes(x, p),
-            (x, Datum::Json(p)) => x.as_json().is_some_and(|x| Target::contains(&&*x, p)),
+            (Datum::Json(x), Datum::Json(p)) => Target::contains(&x, p),
             _ => false,
         }
     }

@@ -942,15 +942,13 @@ fn target<'a>(pk: &'a Option<Json>, selection: &'a Option<Selection>, limit: Opt
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateBody {
-    #[serde(default)]
-    pk: Option<Json>,
-    #[serde(default, rename = "where")]
-    selection: Option<Selection>,
-    #[serde(default)]
+struct UpdateBody<'a> {
+    #[serde(borrow)]
+    pk: Option<&'a RawValue>,
+    #[serde(rename = "where")]
+    selection: Option<&'a RawValue>,
     limit: Option<usize>,
-    set: Json,
-    #[serde(default)]
+    set: &'a RawValue,
     ttl_ms: Option<u64>,
 }
 
@@ -958,20 +956,24 @@ async fn update_row(
     State(node): State<Arc<Node>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
-    JsonBody(b): JsonBody<UpdateBody>,
+    req: Request,
 ) -> Result<J> {
+    let text = super::read_json_text(req, &node).await?;
+    let b: UpdateBody = super::deserialize_json(&text)?;
+    let pk = b.pk.map(|pk| super::parse_json(pk.get().as_bytes())).transpose()?;
+    let selection = b.selection.map(|selection| super::parse_json(selection.get().as_bytes())).transpose()?;
     let name = param(&p, "t")?.to_string();
     let db = ctx.db.clone();
-    let rows = target(&b.pk, &b.selection, b.limit)?;
+    let rows = target(&pk, &selection, b.limit)?;
     let (out, v) = with_txn!(node, ctx, |t| {
         let blobs = BlobResolver { db: &db };
         let e = ops::row_expiry(b.ttl_ms)?;
         match rows {
             Rows::One(pk) => {
-                table::update_expiring(t, &blobs, &name, pk, &b.set, e).await.map(|found| json!({"found": found}))
+                table::update_expiring(t, &blobs, &name, pk, b.set, e).await.map(|found| json!({"found": found}))
             }
             Rows::Where(sel, limit) => {
-                table::update_where(t, &blobs, &name, sel, &b.set, e, limit).await.map(|n| json!({"count": n}))
+                table::update_where(t, &blobs, &name, sel, b.set, e, limit).await.map(|n| json!({"count": n}))
             }
         }
     });

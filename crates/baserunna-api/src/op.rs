@@ -109,7 +109,8 @@ pub enum Op {
     UpdateRow {
         table: String,
         pk: Json,
-        set: Json,
+        /// JSON text of an object.
+        set: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
@@ -121,7 +122,8 @@ pub enum Op {
         table: String,
         #[serde(rename = "where")]
         selection: Selection,
-        set: Json,
+        /// JSON text of an object.
+        set: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +228,30 @@ fn parse_op(text: &str) -> serde_json::Result<Op> {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
+    struct UpdateRow {
+        #[serde(rename = "op")]
+        _op: String,
+        table: String,
+        pk: Json,
+        set: Box<RawValue>,
+        ttl_ms: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct UpdateRows {
+        #[serde(rename = "op")]
+        _op: String,
+        table: String,
+        #[serde(rename = "where")]
+        selection: Selection,
+        set: Box<RawValue>,
+        ttl_ms: Option<u64>,
+        limit: Option<usize>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Append {
         #[serde(rename = "op")]
         _op: String,
@@ -253,6 +279,14 @@ fn parse_op(text: &str) -> serde_json::Result<Op> {
         "upsert_row" => {
             let InsertRow { table, row, ttl_ms, .. } = serde_json::from_str(text)?;
             Op::UpsertRow { table, row, ttl_ms }
+        }
+        "update_row" => {
+            let UpdateRow { table, pk, set, ttl_ms, .. } = serde_json::from_str(text)?;
+            Op::UpdateRow { table, pk, set, ttl_ms }
+        }
+        "update_rows" => {
+            let UpdateRows { table, selection, set, ttl_ms, limit, .. } = serde_json::from_str(text)?;
+            Op::UpdateRows { table, selection, set, ttl_ms, limit }
         }
         "append" => {
             let Append { stream, records, expect_seq, create, .. } = serde_json::from_str(text)?;

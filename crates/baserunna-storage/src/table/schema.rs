@@ -9,7 +9,6 @@ use baserunna_util::error::{Error, Result};
 use baserunna_util::json;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Stored column type.
@@ -158,15 +157,6 @@ impl Datum {
         }
     }
 
-    /// Returns the value of a JSON datum and parses it if necessary.
-    pub fn as_json(&self) -> Option<Cow<'_, Json>> {
-        match self {
-            Datum::Json(value) => Some(Cow::Borrowed(value)),
-            Datum::JsonText(text) => Some(Cow::Owned(parse_stored_json(text))),
-            _ => None,
-        }
-    }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Datum::Null)
     }
@@ -180,14 +170,12 @@ impl Datum {
             Datum::Str(s) => json!(s),
             Datum::Bytes(b) => json!(b64::encode(b)),
             Datum::Json(j) => j.clone(),
-            Datum::JsonText(text) => parse_stored_json(text),
+            Datum::JsonText(text) => {
+                serde_json::from_str(text).expect("the server validates JSON text before it stores the text")
+            }
             Datum::Blob(r) => blob_json(r),
         }
     }
-}
-
-fn parse_stored_json(text: &str) -> Json {
-    serde_json::from_str(text).expect("the server validates JSON text before it stores the text")
 }
 
 pub fn blob_json(r: &BlobRef) -> Json {

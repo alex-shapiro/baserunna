@@ -115,7 +115,7 @@ pub enum Op {
     UpdateRow {
         table: String,
         pk: Json,
-        set: Json,
+        set: Box<RawValue>,
         ttl_ms: Option<u64>,
     },
     DeleteRow {
@@ -125,7 +125,7 @@ pub enum Op {
     UpdateRows {
         table: String,
         selection: Selection,
-        set: Json,
+        set: Box<RawValue>,
         ttl_ms: Option<u64>,
         limit: Option<usize>,
     },

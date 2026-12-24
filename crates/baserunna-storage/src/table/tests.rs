@@ -8,6 +8,40 @@ use baserunna_util::rng::Rng;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+async fn insert_expiring(
+    txn: &mut Txn,
+    blobs: &BlobResolver<'_>,
+    table: &str,
+    row: &Json,
+    mode: InsertMode,
+    ttl: Option<Ttl>,
+) -> Result<()> {
+    super::insert_expiring(txn, blobs, table, &raw_json(row), mode, ttl).await
+}
+
+async fn update_expiring(
+    txn: &mut Txn,
+    blobs: &BlobResolver<'_>,
+    table: &str,
+    pk: &Json,
+    set: &Json,
+    expiry: Expiry,
+) -> Result<bool> {
+    super::update_expiring(txn, blobs, table, pk, &raw_json(set), expiry).await
+}
+
+async fn update_where(
+    txn: &mut Txn,
+    blobs: &BlobResolver<'_>,
+    table: &str,
+    sel: &Selection,
+    set: &Json,
+    expiry: Expiry,
+    limit: Option<usize>,
+) -> Result<usize> {
+    super::update_where(txn, blobs, table, sel, &raw_json(set), expiry, limit).await
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct MRow {
     name: Option<String>,
@@ -824,6 +858,29 @@ fn columns_come_and_go() {
 }
 
 #[test]
+fn insert_requires_non_nullable_columns() {
+    rt().block_on(async {
+        let (eng, _store, _env) = engine(19, EngineConfig::small_for_tests());
+        let db = eng.db("required");
+        db.open(true).await.unwrap();
+        let blobs = BlobResolver { db: &db };
+        let mut t = begin(&db).await;
+        for ty in ["string", "json", "blob"] {
+            let def = table_def(json!({
+                "name": ty,
+                "columns": [{"name": "id", "type": "int"}, {"name": "x", "type": ty, "nullable": false}],
+                "primary_key": ["id"]
+            }));
+            create_table(&mut t, &def).await.unwrap();
+            for row in [json!({"id": 1}), json!({"id": 1, "x": null})] {
+                let err = insert(&mut t, &blobs, ty, &row, InsertMode::Insert).await.unwrap_err();
+                assert!(err.to_string().contains("must not be null"), "{ty} {row}: {err}");
+            }
+        }
+    });
+}
+
+#[test]
 fn dropping_blob_columns() {
     rt().block_on(async {
         let (eng, _store, _env) = engine(18, EngineConfig::small_for_tests());
@@ -1283,26 +1340,12 @@ fn rows_expire_with_their_index_entries() {
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         let up = InsertMode::Upsert;
-        insert_expiring(
-            &mut t,
-            &blobs,
-            "people",
-            &raw_json(&json!({"id": 1, "email": "a@x", "age": 2})),
-            up,
-            ttl(10_000),
-        )
-        .await
-        .unwrap();
-        insert_expiring(
-            &mut t,
-            &blobs,
-            "people",
-            &raw_json(&json!({"id": 2, "email": "b@x", "age": 3})),
-            up,
-            ttl(10_000),
-        )
-        .await
-        .unwrap();
+        insert_expiring(&mut t, &blobs, "people", &json!({"id": 1, "email": "a@x", "age": 2}), up, ttl(10_000))
+            .await
+            .unwrap();
+        insert_expiring(&mut t, &blobs, "people", &json!({"id": 2, "email": "b@x", "age": 3}), up, ttl(10_000))
+            .await
+            .unwrap();
         assert!(update(&mut t, &blobs, "people", &json!(2), &json!({"age": 4})).await.unwrap());
         let c = db.commit_detailed(t.into_request()).await.unwrap();
         let expires = c.time_ms + 10_000;

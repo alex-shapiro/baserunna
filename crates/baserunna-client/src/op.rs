@@ -350,10 +350,10 @@ impl Op {
             Op::GetRow { table, pk } => api::Op::GetRow { table, pk },
             Op::InsertRow { table, row, ttl_ms } => api::Op::InsertRow { table, row: raw_json(&row), ttl_ms },
             Op::UpsertRow { table, row } => api::Op::UpsertRow { table, row: raw_json(&row), ttl_ms: None },
-            Op::UpdateRow { table, pk, set } => api::Op::UpdateRow { table, pk, set, ttl_ms: None },
+            Op::UpdateRow { table, pk, set } => api::Op::UpdateRow { table, pk, set: raw_json(&set), ttl_ms: None },
             Op::DeleteRow { table, pk } => api::Op::DeleteRow { table, pk },
             Op::UpdateRows { table, selection, set } => {
-                api::Op::UpdateRows { table, selection, set, ttl_ms: None, limit: None }
+                api::Op::UpdateRows { table, selection, set: raw_json(&set), ttl_ms: None, limit: None }
             }
             Op::DeleteRows { table, selection } => api::Op::DeleteRows { table, selection, limit: None },
             Op::QueryRows { table, selection, limit, reverse, cursor } => {

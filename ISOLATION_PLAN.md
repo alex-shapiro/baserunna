@@ -90,6 +90,7 @@ Each PR adds a test to check that a request of size `N` uses at most
       insert memory to `MemoryGate`".
 - [x] Stream-parse JSON request bodies for event rows. This PR covers another
       part of that `TODO.md` item.
+- [ ] Return stored JSON as text. This PR removes the matching `TODO.md` item.
 - [ ] Limit the rows that a bulk insert buffers before a flush. This PR
       completes that `TODO.md` item.
 - [ ] Limit partitions per bulk insert. This PR removes the matching `TODO.md`

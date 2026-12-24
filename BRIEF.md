@@ -1,5 +1,8 @@
 # Keep rows and records as JSON text
 
+This branch covers writes. Reads still use trees, and one large read can still stop a
+node. The read change is next.
+
 - **Problem:** One tenant can stop a node that other tenants use. A 32 MiB body of
   small JSON objects used about 1.7 GiB. The node memory budget is 768 MiB.
 - **Necessity:** A few requests are sufficient. `TODO.md` lists it as a blocker.
@@ -18,8 +21,8 @@
   type of its column. A JSON column stays as text (`Datum::JsonText`).
 - A stored JSON column also stays as text until a filter or a response needs it.
   Event tables parse it immediately because they flatten it into columns.
-- Keys, filters, queries, and the `set` field of updates need a parsed value. The
-  server estimates the memory for these fields and rejects a body above 128 MiB.
+- Keys, filters, and queries need a parsed value. The server estimates the
+  memory for these fields and rejects a body above 128 MiB.
 
 ## Results
 
@@ -35,7 +38,8 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
 
 ## Behavior changes
 
-- Stored JSON keeps the key order of the client. Before, the server sorted keys.
+- Stored JSON keeps the key order of the client. Reads still sort keys until the
+  read change.
 - The server stores duplicate keys. A read returns the last value, as before.
 - NDJSON appends now reject text that the server cannot read back, such as `1e400`.
 - NDJSON and text appends stop at 100,000 records before they store more lines.
@@ -45,6 +49,15 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
 - Reads still build trees. A read of one 15 MiB row used 2,498 MiB. See `TODO.md`.
 - No limit applies to the total for concurrent requests. See `TODO.md` and
   `ISOLATION_PLAN.md`.
+
+## Review decisions
+
+- Accepted: a filter parsed a JSON column for each comparison. It now parses each
+  column at most once for each row.
+- Accepted: an update could not set a value that an insert accepted. The `set` field
+  is now text too.
+- Accepted: `SPEC.md` did not state the rule for duplicate keys and key order.
+- Accepted: this brief did not say in its first lines that reads are not covered.
 
 ## Rejected: only limit the estimated memory
 

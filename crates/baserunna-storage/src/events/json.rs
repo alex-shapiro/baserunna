@@ -5,18 +5,22 @@
 //! removed during insertion so that every stored path has a non-null leaf
 //! value in both unsealed rows and parts.
 
+use baserunna_util::json::RESERVED_KEY;
 use serde_json::{Map, Value as Json};
 
 /// Number of shared hash buckets per JSON column for non-subcolumn paths.
 pub const BUCKETS: u8 = 32;
 
 /// Normalizes an inserted JSON value in place by recursively removing null
-/// object fields, converting `-0.0` to `0.0`, and rejecting integers outside
-/// the signed 64-bit range.
+/// object fields, converting `-0.0` to `0.0`, and rejecting [`RESERVED_KEY`] and
+/// integers outside the signed 64-bit range.
 pub fn normalize(v: &mut Json) -> Result<(), String> {
     match v {
         Json::Object(o) => {
             o.retain(|_, x| !x.is_null());
+            if o.contains_key(RESERVED_KEY) {
+                return Err(format!("the object key {RESERVED_KEY:?} is reserved"));
+            }
             o.values_mut().try_for_each(normalize)
         }
         Json::Array(a) => a.iter_mut().try_for_each(normalize),
@@ -187,6 +191,12 @@ mod tests {
         assert!(normalize(&mut json!({"id": u64::MAX})).is_err());
         assert!(normalize(&mut json!({"ids": [1, i64::MAX as u64 + 1]})).is_err());
         assert!(normalize(&mut json!({"id": i64::MAX})).is_ok());
+    }
+
+    #[test]
+    fn normalize_rejects_the_reserved_key() {
+        assert!(normalize(&mut json!({"a": [{"b": 1, RESERVED_KEY: 1}]})).is_err());
+        assert!(normalize(&mut json!({"a": RESERVED_KEY})).is_ok());
     }
 
     #[test]

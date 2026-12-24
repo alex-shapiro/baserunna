@@ -4,7 +4,7 @@ use serde::de::Error;
 use serde_json::value::RawValue;
 
 /// Object key that `serde_json` reserves. An object that starts with it does not parse as an object.
-const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
 
 /// Validates `text` as one JSON value and removes its whitespace.
 pub fn compact(text: &str) -> serde_json::Result<String> {

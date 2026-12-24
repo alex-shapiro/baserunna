@@ -10,7 +10,7 @@ node. The read change is next.
   wrote the trees back as text or typed columns. The trees were not necessary.
 - **Precedent:** PostgreSQL validates a `json` value and stores its text.
 - **Cost:** One small dependency (`serde-transcode`) and one new `Datum` variant.
-- **Size:** About 250 lines of production code.
+- **Size:** About 330 lines of production code.
 - **Verdict:** Build it. The user approved this design in place of a limit alone.
 
 ## Design
@@ -60,6 +60,8 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
 - Accepted: this brief did not say in its first lines that reads are not covered.
 - Accepted: the server stored an object with a key that `serde_json` reserves, and then
   could not read the row. The server now rejects this key.
+- Accepted: event tables had the same problem with that key, on `main` too. One event
+  made each query of the table fail. The server now rejects the key in events.
 - Rejected: the server accepts values with 125 to 127 nested levels, and `serde_json`
   clients cannot parse the response. Values this deep are not normal use.
 

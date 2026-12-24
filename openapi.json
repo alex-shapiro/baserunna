@@ -7878,6 +7878,9 @@
                     "long_poll_max_ms": {
                       "type": "integer"
                     },
+                    "parsed_json_max": {
+                      "type": "integer"
+                    },
                     "scan_limit_max": {
                       "type": "integer"
                     },
@@ -7907,6 +7910,7 @@
                     "long_poll_max_ms",
                     "json_value_max",
                     "json_body_max",
+                    "parsed_json_max",
                     "blob_max",
                     "blob_stage_ttl_ms"
                   ],

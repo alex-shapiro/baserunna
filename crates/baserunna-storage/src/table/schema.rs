@@ -261,7 +261,7 @@ impl TableSchema {
                 if c.ty == ColType::Blob {
                     return Err(Error::invalid("blob columns cannot have defaults"));
                 }
-                datum_from_json(c.ty, d, &c.name)?;
+                datum_from_text(c.ty, &d.to_string(), &c.name)?;
             }
         }
         if self.primary_key.is_empty() || self.primary_key.len() > 8 {

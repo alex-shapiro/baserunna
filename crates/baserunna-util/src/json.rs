@@ -1,6 +1,10 @@
 //! Functions for JSON text that do not build a tree of values.
 
+use serde::de::Error;
 use serde_json::value::RawValue;
+
+/// Object key that `serde_json` reserves. An object that starts with it does not parse as an object.
+const RESERVED_KEY: &str = "$serde_json::private::RawValue";
 
 /// Validates `text` as one JSON value and removes its whitespace.
 pub fn compact(text: &str) -> serde_json::Result<String> {
@@ -8,7 +12,11 @@ pub fn compact(text: &str) -> serde_json::Result<String> {
     let mut parser = serde_json::Deserializer::from_str(text);
     serde_transcode::transcode(&mut parser, &mut serde_json::Serializer::new(&mut compacted))?;
     parser.end()?;
-    Ok(String::from_utf8(compacted).expect("JSON text is UTF-8"))
+    let compacted = String::from_utf8(compacted).expect("JSON text is UTF-8");
+    if compacted.contains(&format!("\"{RESERVED_KEY}\":")) {
+        return Err(Error::custom(format!("the object key {RESERVED_KEY:?} is reserved")));
+    }
+    Ok(compacted)
 }
 
 /// Returns the text between the brackets of a JSON array, or `None` if `value` is not an array.
@@ -101,6 +109,9 @@ mod tests {
             "1e2",
             "1e400",
             r#""\ud800""#,
+            r#"[{"$serde_json::private::RawValue":1}]"#,
+            r#"{"\u0024serde_json::private::RawValue" : 1}"#,
+            r#"["$serde_json::private::RawValue","\"$serde_json::private::RawValue\":"]"#,
             "[1",
             "1 2",
             "",

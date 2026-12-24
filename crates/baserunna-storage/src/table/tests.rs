@@ -858,6 +858,33 @@ fn columns_come_and_go() {
 }
 
 #[test]
+fn reserved_json_key_is_rejected() {
+    rt().block_on(async {
+        let (eng, _store, _env) = engine(20, EngineConfig::small_for_tests());
+        let db = eng.db("reserved");
+        db.open(true).await.unwrap();
+        let blobs = BlobResolver { db: &db };
+        let mut t = begin(&db).await;
+        let reserved = json!({"a": 1, "$serde_json::private::RawValue": 1});
+        let mut def = table_def(json!({
+            "name": "t",
+            "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]
+        }));
+        def.columns[1].default = Some(reserved.clone());
+        assert!(matches!(create_table(&mut t, &def).await, Err(Error::InvalidArgument(_))));
+        def.columns[1].default = Some(json!({"a": 1}));
+        create_table(&mut t, &def).await.unwrap();
+        let r = insert(&mut t, &blobs, "t", &json!({"id": 1, "v": reserved}), InsertMode::Insert).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        insert(&mut t, &blobs, "t", &json!({"id": 1}), InsertMode::Insert).await.unwrap();
+        let r = update(&mut t, &blobs, "t", &json!(1), &json!({"v": reserved})).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+        assert_eq!(get(&mut t, "t", &json!(1)).await.unwrap(), Some(json!({"id": 1, "v": {"a": 1}})));
+    });
+}
+
+#[test]
 fn insert_requires_non_nullable_columns() {
     rt().block_on(async {
         let (eng, _store, _env) = engine(19, EngineConfig::small_for_tests());

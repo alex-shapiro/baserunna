@@ -58,6 +58,10 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
   is now text too.
 - Accepted: `SPEC.md` did not state the rule for duplicate keys and key order.
 - Accepted: this brief did not say in its first lines that reads are not covered.
+- Accepted: the server stored an object with a key that `serde_json` reserves, and then
+  could not read the row. The server now rejects this key.
+- Rejected: the server accepts values with 125 to 127 nested levels, and `serde_json`
+  clients cannot parse the response. Values this deep are not normal use.
 
 ## Rejected: only limit the estimated memory
 

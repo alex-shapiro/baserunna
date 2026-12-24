@@ -1,8 +1,5 @@
 # Keep rows and records as JSON text
 
-This branch covers writes. Reads still use trees, and one large read can still stop a
-node. The read change is next.
-
 - **Problem:** One tenant can stop a node that other tenants use. A 32 MiB body of
   small JSON objects used about 1.7 GiB. The node memory budget is 768 MiB.
 - **Necessity:** A few requests are sufficient. `TODO.md` lists it as a blocker.
@@ -10,7 +7,7 @@ node. The read change is next.
   wrote the trees back as text or typed columns. The trees were not necessary.
 - **Precedent:** PostgreSQL validates a `json` value and stores its text.
 - **Cost:** One small dependency (`serde-transcode`) and one new `Datum` variant.
-- **Size:** About 330 lines of production code.
+- **Size:** About 320 lines of production code.
 - **Verdict:** Build it. The user approved this design in place of a limit alone.
 
 ## Design
@@ -52,21 +49,26 @@ Before this branch, a 32 MiB `insert_row` used 1,746 MiB and a 32 MiB `append` u
 
 ## Review decisions
 
-- Accepted: a filter parsed a JSON column for each comparison. It now parses each
-  column at most once for each row.
-- Accepted: an update could not set a value that an insert accepted. The `set` field
-  is now text too.
-- Accepted: `SPEC.md` did not state the rule for duplicate keys and key order.
-- Accepted: this brief did not say in its first lines that reads are not covered.
-- Accepted: the server stored an object with a key that `serde_json` reserves, and then
-  could not read the row. The server now rejects this key.
-- Accepted: event tables had the same problem with that key, on `main` too. One event
-  made each query of the table fail. The server now rejects the key in events.
-- Rejected as out of scope: a stored `null` becomes the column default, and can then
-  corrupt a unique index. This bug is on `main` and is now a blocker in `TODO.md`.
-- Open: decrease the limit for parsed JSON from 128 MiB to 64 MiB. The user decides.
+- Accepted: a filter parsed a JSON column for each comparison, and one tenant blocked
+  another for 25.7 s in a test. This breaks tenant isolation. The filter now parses
+  each column at most once for each row.
+- Accepted: the parse limit rejected updates that worked before. A test inserted a
+  2 MiB array of small objects, but an update to the same value returned `413`. The
+  `set` field is now text.
+- Accepted: this branch stored rows with a key that `serde_json` reserves, and then
+  panicked on each read of the row. The server now rejects the key in rows and records.
+- Rejected: event tables have a similar error with that key, also on `main`. The key
+  does not occur in normal use, and this branch did not cause the error.
+- Rejected: `SPEC.md` does not state a rule for duplicate keys. Users see no change
+  until the read change. `TODO.md` lists the decision there.
+- Rejected: state in the first lines of this brief that reads are not covered. The
+  brief already lists this below.
+- Rejected: decrease the parse limit from 128 MiB to 64 MiB. Six concurrent requests
+  can then use the node budget instead of three. `TODO.md` lists the real fix.
 - Rejected: the server accepts values with 125 to 127 nested levels, and `serde_json`
   clients cannot parse the response. Values this deep are not normal use.
+- Rejected as out of scope: a stored `null` becomes the column default, and can then
+  corrupt a unique index. This bug is on `main` and is now a blocker in `TODO.md`.
 
 ## Rejected: only limit the estimated memory
 

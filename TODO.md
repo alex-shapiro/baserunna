@@ -56,6 +56,8 @@ only.
       server builds a tree of JSON values for each response. A read of one row
       with 15 MiB of small JSON objects used 2,498 MiB. A read of 14 MiB of
       stream records used 1,194 MiB. Copy the stored text into the response.
+      Responses then show the key order of the client and duplicate keys. Decide
+      if the server keeps them or rejects duplicate keys.
       Test: `stored_json_read_memory_stays_near_response_size` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request

@@ -194,6 +194,9 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        if out.len() == es::APPEND_MAX_RECORDS {
+            return Err(Error::TooLarge(format!("a transaction appends at most {} records", es::APPEND_MAX_RECORDS)));
+        }
         let slice = data.slice(at..at + line.len());
         if json {
             if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {

@@ -320,6 +320,33 @@ fn json_body_parse_memory_is_bounded() {
 }
 
 #[test]
+fn ndjson_append_stops_at_record_limit() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        for (lines, status) in [(100_000, 200), (8 * MIB, 413)] {
+            let body = "1\n".repeat(lines);
+            let body_bytes = body.len();
+            let request = http::Request::post("/v1/dbs/d/streams/s/records")
+                .header("authorization", format!("Bearer {t}"))
+                .header("content-type", "application/x-ndjson")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let before = reset_peak_bytes();
+            let r = tower::ServiceExt::oneshot(w.node(0).router().unwrap(), request).await.unwrap();
+            let peak = peak_growth_bytes(before);
+            assert_eq!(r.status(), status, "{lines} lines");
+            assert!(status == 200 || peak <= 3 * body_bytes, "{:.0} MiB for {lines} lines", mib(peak));
+        }
+        w.shutdown();
+    });
+}
+
+#[test]
 fn large_batches_stay_under_json_parse_limit() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {

@@ -41,6 +41,8 @@ Measured on 4 MiB bodies, as multiples of the body size:
 - The production change is about 80 lines, not 30. The extra lines leave out the
   `insert_events` rows from the estimate and return `413` instead of `400`. The
   design is still smaller than the alternative.
+- An append of 100,000 records of `{"json":{"a":1,"b":2}}` is over the limit. The
+  client can split it or send NDJSON.
 - This change does not limit the total for concurrent requests. `TODO.md` keeps
   that work. The plan is in `ISOLATION_PLAN.md`.
 
@@ -50,3 +52,10 @@ This design keeps rows and records as text until the server executes each one. I
 uses the least memory and rejects no valid request. It needs new handling for each
 operation, a new limit for each row, and changes to the public `Op` type. The
 estimated size is 150 to 250 lines. It does not protect the other JSON routes.
+
+## Review decisions
+
+- Accepted: NDJSON and text appends stored all lines before the record limit.
+  A 16 MiB body used 1,032 MiB. `parse_lines` now stops at the limit.
+- Accepted: JSON appends of small records can reach the memory limit before the
+  record limit. `SPEC.md` now states this.

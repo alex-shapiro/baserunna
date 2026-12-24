@@ -43,9 +43,6 @@ only.
 
       - **JSON bodies:** The parser can use up to 240 MiB for one request. The
         server limits each request but not the total for concurrent requests.
-      - **NDJSON and text appends:** `parse_lines` stores all records before the
-        server checks `APPEND_MAX_RECORDS`. A 16 MiB body of 2-byte lines used
-        1,032 MiB.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
         body size. Four concurrent inserts used 2 GiB. The node budget was
         768 MiB.

@@ -238,6 +238,82 @@ fn txn_event_insert_memory_stays_near_body_size() {
     });
 }
 
+/// Posts each `(name, path, body)` and requires the peak heap growth to stay within 3 times the body.
+async fn assert_rejected_near_body_size(w: &World, token: &str, requests: Vec<(&str, &str, String)>) {
+    let mut over = Vec::new();
+    for (name, path, body) in requests {
+        let body_bytes = body.len();
+        let before = reset_peak_bytes();
+        let r = post(w, token, &format!("/v1/dbs/d/{path}"), body).await;
+        let peak = peak_growth_bytes(before);
+        let result = format!(
+            "{name}: {:.0} MiB body, status {}, heap peak +{:.0} MiB = {:.1}x the body: {}",
+            mib(body_bytes),
+            r.status,
+            mib(peak),
+            peak as f64 / body_bytes as f64,
+            excerpt(&r)
+        );
+        eprintln!("{result}");
+        assert!((400..500).contains(&r.status), "{result}");
+        if peak > 3 * body_bytes {
+            over.push(result);
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
+#[test]
+fn oversized_event_memory_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let mut table = defaulted_time_table("ev");
+        table["columns"].as_array_mut().unwrap().push(json!({"name": "props", "type": "json"}));
+        create_event_table(&w, &t, "d", table).await;
+        let insert = |rows: String| format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
+        let nested_array = format!("[{items}]");
+        let large_event = format!(r#"[{{"props":{{"items":{items}}}}}]"#);
+        let requests = vec![
+            ("transaction, nested array", "txn", insert(nested_array.clone())),
+            ("transaction, large event", "txn", insert(large_event.clone())),
+            ("bulk insert, nested array", "events/ev/rows", nested_array),
+            ("bulk insert, large event", "events/ev/rows", large_event),
+        ];
+        assert_rejected_near_body_size(&w, &t, requests).await;
+
+        let (items, _) = json_rows(baserunna_storage::events::schema::EVENT_JSON_MAX_BYTES - 200, ROW_SHAPES[1].1);
+        let before = reset_peak_bytes();
+        let r = post(&w, &t, "/v1/dbs/d/txn", insert(format!(r#"[{{"props":{{"items":{items}}}}}]"#))).await;
+        let peak = peak_growth_bytes(before);
+        assert_eq!(r.status, 413, "{}", excerpt(&r));
+        assert!(peak <= 256 * MIB, "an event within the text limit grew the heap by {:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate"]
+fn txn_row_and_stream_parse_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let max_bytes = w.node(0).cfg.max_json_body - 200;
+        let (items, _) = json_rows(max_bytes, ROW_SHAPES[1].1);
+        let (records, _) = json_rows(max_bytes, |_| r#"{"json":{"a":1}}"#.to_string());
+        let insert_row = format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"items":{items}}}}}]}}"#);
+        let append = format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#);
+        assert_rejected_near_body_size(&w, &t, vec![("insert_row", "txn", insert_row), ("append", "txn", append)])
+            .await;
+        w.shutdown();
+    });
+}
+
 /// Maximum bulk insert body size used in tests, below the 32 MiB limit.
 const BULK_BODY_BYTES: usize = 30 * MIB;
 

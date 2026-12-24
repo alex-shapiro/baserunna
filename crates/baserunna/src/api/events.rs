@@ -187,7 +187,7 @@ fn each_event(content_type: &str, data: &[u8], f: &mut dyn FnMut(Json) -> Result
             let text = std::str::from_utf8(data).map_err(|_| Error::invalid("NDJSON must be UTF-8"))?;
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-                f(serde_json::from_str(l).map_err(|e| Error::invalid(format!("line {}: {e}", i + 1)))?)?;
+                f(events::parse_event(format_args!("line {}", i + 1), l)?)?;
             }
             Ok(None)
         }

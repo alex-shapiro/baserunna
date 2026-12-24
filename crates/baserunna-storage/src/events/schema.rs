@@ -7,6 +7,11 @@ use serde_json::{Map, Value as Json, json};
 
 pub const COLUMNS_MAX: usize = 256;
 pub const ROW_MAX_BYTES: usize = 1 << 20;
+
+/// Maximum JSON text length of an event. Parsed JSON can use about 100 times the memory of its
+/// text. The limit is larger than [`ROW_MAX_BYTES`] because whitespace and escape sequences do
+/// not count toward the encoded length.
+pub const EVENT_JSON_MAX_BYTES: usize = 2 * ROW_MAX_BYTES;
 /// Maximum byte length of a row's column values in a part after JSON objects
 /// are flattened to paths; see [`super::build::stored_len`].
 pub const ROW_STORED_MAX_BYTES: usize = 4 * ROW_MAX_BYTES;

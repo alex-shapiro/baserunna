@@ -38,6 +38,7 @@ use schema::{EvColumn, EvType, EventSchema, Granularity, SkipIndex};
 use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 /// Key prefix for event table schemas, indexed by table name.
 pub const SCHEMAS: &[u8] = &[SPACE_CATALOG, b'e', b'/'];
@@ -260,10 +261,19 @@ pub async fn set_retention(txn: &mut Txn, table: &str, retention_ms: Option<u64>
     Ok(s)
 }
 
+/// Parses the JSON `text` of an event if its length is within [`schema::EVENT_JSON_MAX_BYTES`].
+/// `position` identifies the event in error messages.
+pub fn parse_event(position: impl std::fmt::Display, text: &str) -> Result<Json> {
+    if text.len() > schema::EVENT_JSON_MAX_BYTES {
+        return Err(Error::TooLarge(format!("{position} exceeds {} bytes of JSON text", schema::EVENT_JSON_MAX_BYTES)));
+    }
+    serde_json::from_str(text).map_err(|e| Error::invalid(format!("{position}: invalid JSON: {e}")))
+}
+
 /// Deserializes an array of events and passes each event to `f` before it parses the next event.
 pub struct EventArray<'a> {
     pub f: &'a mut dyn FnMut(Json) -> Result<()>,
-    /// Set to the error from `f` if `f` fails.
+    /// Set to the first error from [`parse_event`] or `f`.
     pub failed: &'a mut Option<Error>,
 }
 
@@ -280,8 +290,11 @@ impl<'de> serde::de::Visitor<'de> for EventArray<'_> {
         f.write_str("an array of events")
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        while let Some(v) = seq.next_element::<Json>()? {
-            if let Err(e) = (self.f)(v) {
+        let mut index = 0;
+        while let Some(text) = seq.next_element::<&RawValue>()? {
+            let event = parse_event(format_args!("event {index}"), text.get());
+            index += 1;
+            if let Err(e) = event.and_then(&mut *self.f) {
                 *self.failed = Some(e);
                 return Err(serde::de::Error::custom("rejected"));
             }

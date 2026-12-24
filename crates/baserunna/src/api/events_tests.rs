@@ -78,7 +78,7 @@ fn integers_beyond_64_bits_are_rejected() {
             assert_eq!(s, 400, "bulk {n}: {r}");
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/events/ev/rows", &ndjson, &event).await;
             assert_eq!(s, 400, "NDJSON {n}: {r}");
-            let txn = format!(r#"{{"ops": [{{"op": "insert_events", "table": "ev", "rows": [{event}]}}]}}"#);
+            let txn = format!(r#"{{"ops": [{{"insert_events": {{"table": "ev", "rows": [{event}]}}}}]}}"#);
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn).await;
             assert_eq!(s, 400, "txn {n}: {r}");
         }
@@ -99,12 +99,12 @@ fn invalid_event_aborts_whole_transaction() {
             [(r#"{"event": "a"}"#, 400), (r#"[{"event": "a"}, {"event": "\ud800"}]"#, 400), (&too_many, 413)]
         {
             let txn = format!(
-                r#"{{"ops": [{{"op": "put", "key": "k", "value": "v"}},
-                    {{"op": "insert_events", "table": "ev", "rows": {rows}}}]}}"#
+                r#"{{"ops": [{{"put": {{"key": "k", "value": "v"}}}},
+                    {{"insert_events": {{"table": "ev", "rows": {rows}}}}}]}}"#
             );
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn).await;
             assert_eq!(s, status, "{rows:.60}: {r}");
-            let read = r#"{"ops": [{"op": "get", "key": "k"}]}"#;
+            let read = r#"{"ops": [{"get": {"key": "k"}}]}"#;
             let (_, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], read).await;
             assert_eq!(r["results"][0]["found"], false, "{r}");
             assert_eq!(count(&w, 0, &t).await, json!(0));
@@ -117,7 +117,7 @@ fn invalid_event_aborts_whole_transaction() {
 fn bulk_insert_rejects_idempotency_key_used_by_transaction() {
     run_paused(async {
         let (w, t) = setup(1).await;
-        let txn = json!({"ops": [{"op": "put", "key": "x", "value": "y"}], "idempotency_key": "shared"});
+        let txn = json!({"ops": [{"put": {"key": "x", "value": "y"}}], "idempotency_key": "shared"});
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn.to_string()).await;
         assert_eq!(s, 200, "{r}");
         let h = [("content-type", "application/json"), ("idempotency-key", "shared")];
@@ -154,10 +154,10 @@ fn read_only_keys_and_strangers_cannot_write_events() {
         let si = r#"{"column":"user","type":"bloom"}"#;
         assert_eq!(send(&w, 0, &ro, "POST", "/v1/dbs/d/events/ev/skip-indexes", &j, si).await.0, 403);
         assert_eq!(send(&w, 0, &ro, "POST", "/v1/dbs/d/events", &j, TABLE).await.0, 403);
-        let txn = json!({"ops": [{"op": "insert_events", "table": "ev", "rows": [{"event": "a"}]}]}).to_string();
+        let txn = json!({"ops": [{"insert_events": {"table": "ev", "rows": [{"event": "a"}]}}]}).to_string();
         assert_eq!(send(&w, 0, &ro, "POST", "/v1/dbs/d/txn", &j, &txn).await.0, 403);
-        let txn = json!({"ops": [{"op": "delete_events", "table": "ev",
-            "where": {"col": "event", "op": "eq", "value": "a"}}]})
+        let txn = json!({"ops": [{"delete_events": {"table": "ev",
+            "where": {"col": "event", "op": "eq", "value": "a"}}}]})
         .to_string();
         assert_eq!(send(&w, 0, &ro, "POST", "/v1/dbs/d/txn", &j, &txn).await.0, 403);
         let (s, r) = send(&w, 0, &ro, "POST", "/v1/dbs/d/events/ev/rows/query", &j, r#"{"from":0,"to":1}"#).await;
@@ -298,16 +298,16 @@ fn event_responses_match_the_openapi_document() {
             (
                 "POST",
                 "/v1/dbs/d/txn",
-                json!({"ops": [{"op": "insert_events", "table": "ev", "rows": [{"event": "c"}]},
-                {"op": "query_events", "table": "ev", "from": 0, "to": "2100-01-01",
-                 "aggregates": {"n": {"fn": "count"}}}]}),
+                json!({"ops": [{"insert_events": {"table": "ev", "rows": [{"event": "c"}]}},
+                {"query_events": {"table": "ev", "from": 0, "to": "2100-01-01",
+                 "aggregates": {"n": {"fn": "count"}}}}]}),
             ),
             ("POST", "/v1/dbs/d/events/ev/rows/delete", json!({"where": {"col": "event", "op": "eq", "value": "a"}})),
             (
                 "POST",
                 "/v1/dbs/d/txn",
-                json!({"ops": [{"op": "delete_events", "table": "ev",
-                "where": {"col": "event", "op": "eq", "value": "b"}}]}),
+                json!({"ops": [{"delete_events": {"table": "ev",
+                "where": {"col": "event", "op": "eq", "value": "b"}}}]}),
             ),
             ("DELETE", "/v1/dbs/d/events/ev/skip-indexes/user", Json::Null),
             ("DELETE", "/v1/dbs/d/events/ev/columns/n", Json::Null),
@@ -574,7 +574,7 @@ fn meta_commands_survive_a_system_lease_move() {
 fn null_consistency_is_treated_as_absent() {
     run_paused(async {
         let (w, t) = setup(1).await;
-        let txn = r#"{"ops": [{"op": "get", "key": "x"}], "consistency": null, "max_staleness_ms": null}"#;
+        let txn = r#"{"ops": [{"get": {"key": "x"}}], "consistency": null, "max_staleness_ms": null}"#;
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], txn).await;
         assert_eq!(s, 200, "/txn: {r}");
         let q = r#"{"from": 0, "to": 1, "consistency": null, "max_staleness_ms": null}"#;
@@ -588,10 +588,10 @@ fn null_consistency_is_treated_as_absent() {
 fn a_transaction_cannot_read_events_it_inserts() {
     run_paused(async {
         let (w, t) = setup(1).await;
-        let insert = json!({"op": "insert_events", "table": "ev", "rows": [{"event": "a", "time": 1000}]});
+        let insert = json!({"insert_events": {"table": "ev", "rows": [{"event": "a", "time": 1000}]}});
         for second in [
-            json!({"op": "query_events", "table": "ev", "from": 0, "to": "2100-01-01", "aggregates": {"n": {"fn": "count"}}}),
-            json!({"op": "delete_events", "table": "ev", "where": {"col": "event", "op": "eq", "value": "a"}}),
+            json!({"query_events": {"table": "ev", "from": 0, "to": "2100-01-01", "aggregates": {"n": {"fn": "count"}}}}),
+            json!({"delete_events": {"table": "ev", "where": {"col": "event", "op": "eq", "value": "a"}}}),
         ] {
             let txn = json!({"ops": [insert, second]});
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn.to_string()).await;
@@ -784,8 +784,7 @@ mod requests {
             let (s, r) =
                 send(&w, 0, &t, "POST", "/v1/dbs/d/events/ev/rows", &[], r#"[{"event": "bulk", "time": 1000}]"#).await;
             assert_eq!(s, 201, "{r}");
-            let txn =
-                json!({"ops": [{"op": "insert_events", "table": "ev", "rows": [{"event": "txn", "time": 2000}]}]});
+            let txn = json!({"ops": [{"insert_events": {"table": "ev", "rows": [{"event": "txn", "time": 2000}]}}]});
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn.to_string()).await;
             assert_eq!(s, 200, "{r}");
             let (s, r) = send(&w, 0, &t, "PATCH", "/v1/dbs/d/events/ev", &[], r#"{"retention_ms": 3600000}"#).await;
@@ -961,7 +960,7 @@ fn transactions_reject_idempotency_key_used_by_bulk_insert() {
         let h = [("content-type", "application/json"), ("idempotency-key", "shared")];
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/events/ev/rows", &h, r#"[{"event": "a"}]"#).await;
         assert_eq!(s, 201, "{r}");
-        let txn = json!({"ops": [{"op": "put", "key": "x", "value": "y"}], "idempotency_key": "shared"});
+        let txn = json!({"ops": [{"put": {"key": "x", "value": "y"}}], "idempotency_key": "shared"});
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &txn.to_string()).await;
         let (g, _) = send(&w, 0, &t, "GET", "/v1/dbs/d/kv/x", &[], "").await;
         assert!(s == 400 || g == 200, "the transaction answered {s} {r} but its put was not applied (GET x: {g})");
@@ -1085,7 +1084,7 @@ fn deleted_events_are_eventually_purged_from_storage() {
         assert_eq!((s, r["deleted"].clone()), (200, json!(1)), "{r}");
         for i in 0..30 {
             tokio::time::sleep(std::time::Duration::from_secs(3 * 3600)).await;
-            let put = json!({"ops": [{"op": "put", "key": format!("k{i}"), "value": "v"}]});
+            let put = json!({"ops": [{"put": {"key": format!("k{i}"), "value": "v"}}]});
             let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/txn", &[], &put.to_string()).await;
             assert_eq!(s, 200, "{r}");
         }

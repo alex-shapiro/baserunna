@@ -233,10 +233,9 @@ fn count_query() -> Json {
 }
 
 fn txn_query_body(table: &str, query: &Json) -> String {
-    let mut op = query.clone();
-    op["op"] = json!("query_events");
-    op["table"] = json!(table);
-    json!({"ops": [op]}).to_string()
+    let mut query = query.clone();
+    query["table"] = json!(table);
+    json!({"ops": [{"query_events": query}]}).to_string()
 }
 
 /// Commits a key so that node 0 holds the lease of database `db` before a timed request.

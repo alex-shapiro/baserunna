@@ -1018,8 +1018,11 @@ fn bodies_and_lines() {
         assert!(parse_lines(&Bytes::from(format!("{{}}\n{line}\n")), true).is_err(), "{line}");
     }
     assert_eq!(parse_lines(&Bytes::from_static(b"one\ntwo"), false).unwrap().len(), 2);
-    assert_eq!(record_body(r#"{"json": null}"#, api::Encoding::Utf8).unwrap().data, Bytes::from_static(b"null"));
-    assert!(record_body(r#"{"json": 1, "value": "x"}"#, api::Encoding::Utf8).is_err());
+    let parse = |records: Json| parse_records(&api::raw_json(&records), api::Encoding::Utf8);
+    let bodies = parse(json!([{"json": null}, {"json": {"a": 1}}])).unwrap();
+    assert_eq!(bodies.iter().map(|b| &b.data[..]).collect::<Vec<_>>(), [&b"null"[..], b"{\"a\":1}"]);
+    let both = parse(json!([{"value": "x"}, {"json": 1, "value": "x"}])).unwrap_err();
+    assert!(both.to_string().contains("record 1: "), "{both}");
     assert!(valid_name("app.api:prod-1") && !valid_name("a/b") && !valid_name("") && !valid_name(&"x".repeat(129)));
     let rec = Record { seq: 4, time_ms: 9, pos: 0, payload: Bytes::new() };
     let raw = Body::text(Bytes::from_static(b"\xff"));

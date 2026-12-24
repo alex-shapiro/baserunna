@@ -29,7 +29,7 @@ fn random_value(c: &Client, tag: &str) -> String {
 }
 
 async fn settled_put(c: &Client, db: &str, key: &str, value: &str, id: &str) -> Result<Option<u64>, String> {
-    let body = json!({"ops": [{"op": "put", "key": key, "value": value}], "idempotency_key": id});
+    let body = json!({"ops": [{"put": {"key": key, "value": value}}], "idempotency_key": id});
     let began = c.sim.now_ms();
     match c.call("POST", &format!("/v1/dbs/{db}/txn"), Some(body)).await {
         Ok(r) if r.status == 200 => return Ok(r.json["version"].as_u64()),
@@ -48,7 +48,7 @@ async fn settled_put(c: &Client, db: &str, key: &str, value: &str, id: &str) -> 
 }
 
 async fn strong_get(c: &Client, db: &str, key: &str) -> Result<Option<String>, String> {
-    let r = c.call_retry("POST", &format!("/v1/dbs/{db}/txn"), Some(json!({"ops": [{"op": "get", "key": key}]}))).await;
+    let r = c.call_retry("POST", &format!("/v1/dbs/{db}/txn"), Some(json!({"ops": [{"get": {"key": key}}]}))).await;
     match r.status {
         200 => Ok(r.json["results"][0]["value"].as_str().map(str::to_string)),
         s => Err(format!("get {db}/{key}: {s} {}", r.json)),
@@ -125,9 +125,7 @@ fn is_memory_rejection(r: &super::super::client::Resp) -> bool {
 /// Values below `value_inline_max` are kept in the in-memory write set instead of staged as blobs.
 fn padding_ops(c: &Client) -> Vec<Json> {
     let inline = c.sim.cfg.engine.value_inline_max - 16;
-    (0..80 * 1024 / inline)
-        .map(|i| json!({"op": "put", "key": format!("pad{i}"), "value": "p".repeat(inline)}))
-        .collect()
+    (0..80 * 1024 / inline).map(|i| json!({"put": {"key": format!("pad{i}"), "value": "p".repeat(inline)}})).collect()
 }
 
 async fn hog_worker(c: Client, db: String, max_open: usize, until_ms: u64) -> Result<(), String> {
@@ -144,7 +142,7 @@ async fn hog_worker(c: Client, db: String, max_open: usize, until_ms: u64) -> Re
         }
         let mut kept = Vec::new();
         for id in open {
-            let touch = json!({"ops": [{"op": "get", "key": "pad0"}]});
+            let touch = json!({"ops": [{"get": {"key": "pad0"}}]});
             match c.call("POST", &format!("{base}/{id}/ops"), Some(touch)).await {
                 Ok(r) if r.status == 404 => {}
                 Ok(r) if r.status == 200 || r.status == 503 => kept.push(id),
@@ -202,7 +200,7 @@ async fn interactive_txn_worker(
         };
         let key = format!("t{}", round % 3);
         let v = random_value(&c, &format!("{db}-{round}"));
-        let mut ops = vec![json!({"op": "put", "key": key, "value": v})];
+        let mut ops = vec![json!({"put": {"key": key, "value": v}})];
         ops.extend(padding_ops(&c));
         let ops = json!({"ops": ops});
         let added = match c.call("POST", &format!("{base}/{id}/ops"), Some(ops)).await {

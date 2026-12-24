@@ -1645,681 +1645,804 @@
         "type": "object"
       },
       "Op": {
-        "description": "Transaction operation. Keys and values are UTF-8 strings unless `encoding: base64` is set. `ttl_ms` sets the entry or row expiration relative to the commit timestamp; row updates preserve existing expiration unless `ttl_ms` is specified. `update_rows` and `delete_rows` modify all rows matching `where` (up to `limit`) within the transaction write limit and return `count`. For stream operations: `append` assigns sequence numbers at commit (`expect_seq` aborts the transaction with 412 if the stream's next sequence number does not match); `read_stream` conflicts with concurrent appends only if the read reaches the end of the stream, and observes earlier trims in the same transaction but not uncommitted appends; `stream_info` conflicts with concurrent appends; `set_consumer` requires `seq` to be at most the stream's `next_seq`. For event tables: `insert_events` assigns row positions at commit, so a transaction that inserts into a table cannot also query or delete from it (400); `query_events` in a read-write serializable transaction conflicts with concurrent inserts into the table; `delete_events` masks matching rows in parts and deletes matching unsealed rows.",
+        "description": "Transaction operation: an object with the operation name as its only key. Keys and values are UTF-8 strings unless `encoding: base64` is set. `ttl_ms` sets the entry or row expiration relative to the commit timestamp; row updates preserve existing expiration unless `ttl_ms` is specified. `update_rows` and `delete_rows` modify all rows matching `where` (up to `limit`) within the transaction write limit and return `count`. For stream operations: `append` assigns sequence numbers at commit (`expect_seq` aborts the transaction with 412 if the stream's next sequence number does not match); `read_stream` conflicts with concurrent appends only if the read reaches the end of the stream, and observes earlier trims in the same transaction but not uncommitted appends; `stream_info` conflicts with concurrent appends; `set_consumer` requires `seq` to be at most the stream's `next_seq`. For event tables: `insert_events` assigns row positions at commit, so a transaction that inserts into a table cannot also query or delete from it (400); `query_events` in a read-write serializable transaction conflicts with concurrent inserts into the table; `delete_events` masks matching rows in parts and deletes matching unsealed rows.",
         "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
-              "key": {
-                "type": "string"
-              },
-              "op": {
-                "const": "get"
-              }
-            },
-            "required": [
-              "op",
-              "key"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "cursor": {
-                "type": "string"
-              },
-              "end": {
-                "type": "string"
-              },
-              "keys_only": {
-                "type": "boolean"
-              },
-              "limit": {
-                "maximum": 1000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "op": {
-                "const": "scan"
-              },
-              "prefix": {
-                "type": "string"
-              },
-              "reverse": {
-                "type": "boolean"
-              },
-              "start": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "blob_id": {
-                "type": "string"
-              },
-              "key": {
-                "type": "string"
-              },
-              "op": {
-                "const": "put"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "key"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "key": {
-                "type": "string"
-              },
-              "op": {
-                "const": "delete"
-              }
-            },
-            "required": [
-              "op",
-              "key"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "from": {
-                "type": "string"
-              },
-              "op": {
-                "const": "copy"
-              },
-              "to": {
-                "type": "string"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "from",
-              "to"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "end": {
-                "type": "string"
-              },
-              "op": {
-                "const": "delete_range"
-              },
-              "prefix": {
-                "type": "string"
-              },
-              "start": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "exists": {
-                "type": "boolean"
-              },
-              "key": {
-                "type": "string"
-              },
-              "op": {
-                "const": "check"
-              },
-              "value": {
-                "type": "string"
-              },
-              "version": {
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "key"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "by": {
-                "type": "integer"
-              },
-              "key": {
-                "type": "string"
-              },
-              "op": {
-                "const": "increment"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "key"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "get_row"
-              },
-              "pk": {},
-              "table": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "pk"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "insert_row"
-              },
-              "row": {
-                "$ref": "#/components/schemas/Row"
-              },
-              "table": {
-                "type": "string"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "row"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "upsert_row"
-              },
-              "row": {
-                "$ref": "#/components/schemas/Row"
-              },
-              "table": {
-                "type": "string"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "row"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "update_row"
-              },
-              "pk": {},
-              "set": {
-                "$ref": "#/components/schemas/Row"
-              },
-              "table": {
-                "type": "string"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "pk",
-              "set"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "delete_row"
-              },
-              "pk": {},
-              "table": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "pk"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "limit": {
-                "minimum": 1,
-                "type": "integer"
-              },
-              "op": {
-                "const": "update_rows"
-              },
-              "set": {
-                "$ref": "#/components/schemas/Row"
-              },
-              "table": {
-                "type": "string"
-              },
-              "ttl_ms": {
-                "maximum": 315360000000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "where": {
-                "$ref": "#/components/schemas/Selection"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "where",
-              "set"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "limit": {
-                "minimum": 1,
-                "type": "integer"
-              },
-              "op": {
-                "const": "delete_rows"
-              },
-              "table": {
-                "type": "string"
-              },
-              "where": {
-                "$ref": "#/components/schemas/Selection"
-              }
-            },
-            "required": [
-              "op",
-              "table",
-              "where"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "cursor": {
-                "type": "string"
-              },
-              "eq": {
-                "items": {},
-                "type": "array"
-              },
-              "filter": {
-                "$ref": "#/components/schemas/Filter"
-              },
-              "index": {
-                "type": "string"
-              },
-              "limit": {
-                "maximum": 1000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "op": {
-                "const": "query_rows"
-              },
-              "range": {
+              "get": {
                 "additionalProperties": false,
                 "properties": {
-                  "gt": {},
-                  "gte": {},
-                  "lt": {},
-                  "lte": {}
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "get"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "scan": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  },
+                  "keys_only": {
+                    "type": "boolean"
+                  },
+                  "limit": {
+                    "maximum": 1000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "prefix": {
+                    "type": "string"
+                  },
+                  "reverse": {
+                    "type": "boolean"
+                  },
+                  "start": {
+                    "type": "string"
+                  }
                 },
                 "required": [],
                 "type": "object"
-              },
-              "reverse": {
-                "type": "boolean"
-              },
-              "table": {
-                "type": "string"
               }
             },
             "required": [
-              "op",
-              "table"
+              "scan"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
             "properties": {
-              "create": {
-                "type": "boolean"
-              },
-              "expect_seq": {
-                "type": "integer"
-              },
-              "op": {
-                "const": "append"
-              },
-              "records": {
-                "items": {
-                  "$ref": "#/components/schemas/NewRecord"
+              "put": {
+                "additionalProperties": false,
+                "properties": {
+                  "blob_id": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
                 },
-                "type": "array"
-              },
-              "stream": {
-                "type": "string"
+                "required": [
+                  "key"
+                ],
+                "type": "object"
               }
             },
             "required": [
-              "op",
-              "stream",
-              "records"
+              "put"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
             "properties": {
-              "consumer": {
-                "type": "string"
-              },
-              "filter": {
-                "$ref": "#/components/schemas/StreamFilter"
-              },
-              "from_seq": {
-                "type": "integer"
-              },
-              "from_time": {
-                "type": "integer"
-              },
-              "limit": {
-                "maximum": 1000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "max_bytes": {
-                "maximum": 16777216,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "op": {
-                "const": "read_stream"
-              },
-              "reverse": {
-                "type": "boolean"
-              },
-              "scan_limit": {
-                "maximum": 100000,
-                "minimum": 1,
-                "type": "integer"
-              },
-              "stream": {
-                "type": "string"
-              },
-              "tail": {
-                "type": "integer"
-              },
-              "until_seq": {
-                "type": "integer"
-              },
-              "until_time": {
-                "type": "integer"
-              }
-            },
-            "required": [
-              "op",
-              "stream"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "stream_info"
-              },
-              "stream": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "stream"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "before_seq": {
-                "type": "integer"
-              },
-              "before_time": {
-                "type": "integer"
-              },
-              "op": {
-                "const": "trim_stream"
-              },
-              "stream": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "stream"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "consumer": {
-                "type": "string"
-              },
-              "op": {
-                "const": "get_consumer"
-              },
-              "stream": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "stream",
-              "consumer"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "consumer": {
-                "type": "string"
-              },
-              "op": {
-                "const": "set_consumer"
-              },
-              "seq": {
-                "type": "integer"
-              },
-              "stream": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "op",
-              "stream",
-              "consumer",
-              "seq"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "op": {
-                "const": "insert_events"
-              },
-              "rows": {
-                "items": {
-                  "type": "object"
+              "delete": {
+                "additionalProperties": false,
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  }
                 },
-                "type": "array"
-              },
-              "table": {
-                "type": "string"
+                "required": [
+                  "key"
+                ],
+                "type": "object"
               }
             },
             "required": [
-              "op",
-              "table",
-              "rows"
+              "delete"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
             "properties": {
-              "aggregates": {
+              "copy": {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ],
                 "type": "object"
-              },
-              "columns": {
-                "items": {},
-                "type": "array"
-              },
-              "cursor": {
-                "type": "string"
-              },
-              "from": {
-                "$ref": "#/components/schemas/Time"
-              },
-              "group_by": {
-                "items": {},
-                "type": "array"
-              },
-              "limit": {
-                "type": "integer"
-              },
-              "lookups": {
-                "type": "object"
-              },
-              "op": {
-                "const": "query_events"
-              },
-              "order_by": {
-                "items": {},
-                "type": "array"
-              },
-              "table": {
-                "type": "string"
-              },
-              "then": {
-                "type": "object"
-              },
-              "to": {
-                "$ref": "#/components/schemas/Time"
-              },
-              "where": {
-                "$ref": "#/components/schemas/EventFilter"
               }
             },
             "required": [
-              "op",
-              "table",
-              "from",
-              "to"
+              "copy"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
             "properties": {
-              "from": {
-                "$ref": "#/components/schemas/Time"
-              },
-              "op": {
-                "const": "delete_events"
-              },
-              "table": {
-                "type": "string"
-              },
-              "to": {
-                "$ref": "#/components/schemas/Time"
-              },
-              "where": {
-                "$ref": "#/components/schemas/EventFilter"
+              "delete_range": {
+                "additionalProperties": false,
+                "properties": {
+                  "end": {
+                    "type": "string"
+                  },
+                  "prefix": {
+                    "type": "string"
+                  },
+                  "start": {
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
               }
             },
             "required": [
-              "op",
-              "table",
-              "where"
+              "delete_range"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "check": {
+                "additionalProperties": false,
+                "properties": {
+                  "exists": {
+                    "type": "boolean"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "check"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "increment": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "type": "integer"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "increment"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "get_row": {
+                "additionalProperties": false,
+                "properties": {
+                  "pk": {},
+                  "table": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "table",
+                  "pk"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "get_row"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "insert_row": {
+                "additionalProperties": false,
+                "properties": {
+                  "row": {
+                    "$ref": "#/components/schemas/Row"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "table",
+                  "row"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "insert_row"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "upsert_row": {
+                "additionalProperties": false,
+                "properties": {
+                  "row": {
+                    "$ref": "#/components/schemas/Row"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "table",
+                  "row"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "upsert_row"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "update_row": {
+                "additionalProperties": false,
+                "properties": {
+                  "pk": {},
+                  "set": {
+                    "$ref": "#/components/schemas/Row"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "table",
+                  "pk",
+                  "set"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "update_row"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delete_row": {
+                "additionalProperties": false,
+                "properties": {
+                  "pk": {},
+                  "table": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "table",
+                  "pk"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "delete_row"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "update_rows": {
+                "additionalProperties": false,
+                "properties": {
+                  "limit": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "set": {
+                    "$ref": "#/components/schemas/Row"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "ttl_ms": {
+                    "maximum": 315360000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "where": {
+                    "$ref": "#/components/schemas/Selection"
+                  }
+                },
+                "required": [
+                  "table",
+                  "where",
+                  "set"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "update_rows"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delete_rows": {
+                "additionalProperties": false,
+                "properties": {
+                  "limit": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "where": {
+                    "$ref": "#/components/schemas/Selection"
+                  }
+                },
+                "required": [
+                  "table",
+                  "where"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "delete_rows"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "query_rows": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "type": "string"
+                  },
+                  "eq": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "filter": {
+                    "$ref": "#/components/schemas/Filter"
+                  },
+                  "index": {
+                    "type": "string"
+                  },
+                  "limit": {
+                    "maximum": 1000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "range": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "gt": {},
+                      "gte": {},
+                      "lt": {},
+                      "lte": {}
+                    },
+                    "required": [],
+                    "type": "object"
+                  },
+                  "reverse": {
+                    "type": "boolean"
+                  },
+                  "table": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "table"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "query_rows"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "append": {
+                "additionalProperties": false,
+                "properties": {
+                  "create": {
+                    "type": "boolean"
+                  },
+                  "expect_seq": {
+                    "type": "integer"
+                  },
+                  "records": {
+                    "items": {
+                      "$ref": "#/components/schemas/NewRecord"
+                    },
+                    "type": "array"
+                  },
+                  "stream": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stream",
+                  "records"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "append"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "read_stream": {
+                "additionalProperties": false,
+                "properties": {
+                  "consumer": {
+                    "type": "string"
+                  },
+                  "filter": {
+                    "$ref": "#/components/schemas/StreamFilter"
+                  },
+                  "from_seq": {
+                    "type": "integer"
+                  },
+                  "from_time": {
+                    "type": "integer"
+                  },
+                  "limit": {
+                    "maximum": 1000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_bytes": {
+                    "maximum": 16777216,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "reverse": {
+                    "type": "boolean"
+                  },
+                  "scan_limit": {
+                    "maximum": 100000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "stream": {
+                    "type": "string"
+                  },
+                  "tail": {
+                    "type": "integer"
+                  },
+                  "until_seq": {
+                    "type": "integer"
+                  },
+                  "until_time": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "stream"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "read_stream"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "stream_info": {
+                "additionalProperties": false,
+                "properties": {
+                  "stream": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stream"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "stream_info"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "trim_stream": {
+                "additionalProperties": false,
+                "properties": {
+                  "before_seq": {
+                    "type": "integer"
+                  },
+                  "before_time": {
+                    "type": "integer"
+                  },
+                  "stream": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stream"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "trim_stream"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "get_consumer": {
+                "additionalProperties": false,
+                "properties": {
+                  "consumer": {
+                    "type": "string"
+                  },
+                  "stream": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stream",
+                  "consumer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "get_consumer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "set_consumer": {
+                "additionalProperties": false,
+                "properties": {
+                  "consumer": {
+                    "type": "string"
+                  },
+                  "seq": {
+                    "type": "integer"
+                  },
+                  "stream": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stream",
+                  "consumer",
+                  "seq"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "set_consumer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "insert_events": {
+                "additionalProperties": false,
+                "properties": {
+                  "rows": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "table": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "table",
+                  "rows"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "insert_events"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "query_events": {
+                "additionalProperties": false,
+                "properties": {
+                  "aggregates": {
+                    "type": "object"
+                  },
+                  "columns": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "$ref": "#/components/schemas/Time"
+                  },
+                  "group_by": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "lookups": {
+                    "type": "object"
+                  },
+                  "order_by": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "then": {
+                    "type": "object"
+                  },
+                  "to": {
+                    "$ref": "#/components/schemas/Time"
+                  },
+                  "where": {
+                    "$ref": "#/components/schemas/EventFilter"
+                  }
+                },
+                "required": [
+                  "table",
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "query_events"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "delete_events": {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "$ref": "#/components/schemas/Time"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "$ref": "#/components/schemas/Time"
+                  },
+                  "where": {
+                    "$ref": "#/components/schemas/EventFilter"
+                  }
+                },
+                "required": [
+                  "table",
+                  "where"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "delete_events"
             ],
             "type": "object"
           }

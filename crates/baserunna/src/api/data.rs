@@ -12,14 +12,14 @@ use axum::body::Body;
 use axum::extract::{Extension, Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use baserunna_api::{self as api, Endpoint as _};
+use baserunna_api::json::{array_items, split_values};
+use baserunna_api::{self as api, Endpoint as _, Op};
 use baserunna_storage::engine::manifest::ObjKind;
 use baserunna_storage::engine::{Change, ChangeCursor, Committed, Consistency, Isolation, Txn, Value, blob};
-use baserunna_storage::ops::{self, EncodingExt, Op, OpCtx, exec_ops, user_key};
+use baserunna_storage::ops::{self, EncodingExt, OpCtx, exec_ops, user_key};
 use baserunna_storage::table::{self, BlobResolver, InsertMode, Query, Selection};
 use baserunna_storage::txns::OpenTxn;
 use baserunna_util::error::{Error, Result};
-use baserunna_util::json::{array_items, split_values};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -39,11 +39,7 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/v1/dbs/{db}/kv/{*key}", get(get_kv).put(put_kv).delete(delete_kv))
         .route(api::StageBlob::ROUTE, post(stage_blob))
         .route(api::ReadBlob::ROUTE, get(get_blob))
-        .endpoint::<api::Txn, _>(one_shot)
-        .endpoint::<api::BeginTxn, _>(begin_txn)
         .endpoint::<api::AbortTxn, _>(abort_txn)
-        .endpoint::<api::TxnOps, _>(txn_ops)
-        .endpoint::<api::CommitTxn, _>(commit_txn)
         .endpoint::<api::GetCommit, _>(commit_status)
         .endpoint::<api::ListTables, _>(list_tables)
         .endpoint::<api::CreateTable, _>(create_table)
@@ -53,12 +49,22 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/v1/dbs/{db}/tables/{t}/columns/{c}", delete(drop_column))
         .endpoint::<api::AddIndex, _>(add_index)
         .route("/v1/dbs/{db}/tables/{t}/indexes/{i}", delete(drop_index))
-        .route("/v1/dbs/{db}/tables/{t}/rows", post(insert_rows))
         .route("/v1/dbs/{db}/tables/{t}/rows/get", post(get_row))
-        .route("/v1/dbs/{db}/tables/{t}/rows/update", post(update_row))
         .route("/v1/dbs/{db}/tables/{t}/rows/delete", post(delete_row))
         .route("/v1/dbs/{db}/tables/{t}/rows/query", post(query_rows))
         .route("/v1/dbs/{db}/tables/{t}/changes", get(row_changes))
+}
+
+/// Routes with JSON bodies that contain rows, records, or events. These bodies can be large because the
+/// server keeps the data as text.
+pub fn write_routes() -> Router<Arc<Node>> {
+    Router::new()
+        .endpoint::<api::Txn, _>(one_shot)
+        .endpoint::<api::BeginTxn, _>(begin_txn)
+        .endpoint::<api::TxnOps, _>(txn_ops)
+        .endpoint::<api::CommitTxn, _>(commit_txn)
+        .route("/v1/dbs/{db}/tables/{t}/rows", post(insert_rows))
+        .route("/v1/dbs/{db}/tables/{t}/rows/update", post(update_row))
 }
 
 pub(super) type PathMap = Path<HashMap<String, String>>;
@@ -485,8 +491,7 @@ async fn one_shot(
     Extension(ctx): Extension<DbCtx>,
     Req(req): Req<api::Txn>,
 ) -> Result<Reply<api::Txn>> {
-    let ops = ops::parse_ops(req.ops)?;
-    let writes = ops.iter().any(|o| o.is_write());
+    let writes = req.ops.iter().any(|o| o.is_write());
     if writes {
         ctx.require_write()?;
     }
@@ -497,7 +502,8 @@ async fn one_shot(
     let octx = op_ctx(&node, &ctx, req.encoding);
     // Ignore idempotency keys on read-only requests so a failed check cannot abort a write key without write permission.
     let key = req.idempotency_key.as_deref().filter(|_| writes);
-    let (commit_id, ran) = run_txn!(node, ctx, isolation(req.isolation), c, key, |t| exec_ops(&octx, t, &ops).await);
+    let (commit_id, ran) =
+        run_txn!(node, ctx, isolation(req.isolation), c, key, |t| exec_ops(&octx, t, &req.ops).await);
     node.env.crash_point().await;
     let reply = |version: u64, committed: bool, replayed: bool, results, appends| {
         let commit_id = committed.then(|| commit_hex(commit_id));
@@ -506,7 +512,7 @@ async fn one_shot(
     Ok(match ran {
         Ran::Read { out, version } => reply(version, false, false, Some(out), None),
         Ran::Committed { mut out, commit } => {
-            ops::fill_appends(&ops, &mut out, &commit.appends);
+            ops::fill_appends(&req.ops, &mut out, &commit.appends);
             reply(commit.version, true, false, Some(out), Some(first_seqs(&commit)))
         }
         Ran::Replayed(c) if c.inserted.is_some() => {
@@ -525,7 +531,6 @@ async fn begin_txn(
     Extension(ctx): Extension<DbCtx>,
     Req(b): Req<api::BeginTxn>,
 ) -> Result<Reply<api::BeginTxn>> {
-    let ops = ops::parse_ops(b.ops)?;
     let user = &ctx.principal.user.id;
     node.txns.admit_begin(user, &ctx.db.id)?;
     let t = match isolation(b.isolation) {
@@ -535,7 +540,7 @@ async fn begin_txn(
     let (rv, cid) = (t.read_version(), t.commit_id);
     let id = node.env.random_hex(16);
     let mut txn = node.txns.open(id.clone(), user, &ctx.rec.id, t, b.encoding)?;
-    let results = exec_ops(&op_ctx(&node, &ctx, b.encoding), txn.txn(), &ops).await;
+    let results = exec_ops(&op_ctx(&node, &ctx, b.encoding), txn.txn(), &b.ops).await;
     let results = txn.finish(results)?;
     Ok(Reply::new(api::Begun {
         txn_id: id,
@@ -558,11 +563,10 @@ async fn txn_ops(
     Req(b): Req<api::TxnOps>,
 ) -> Result<Reply<api::TxnOps>> {
     let id = param(&p, "id")?.to_string();
-    let ops = ops::parse_ops(b.ops)?;
     let open = get_open(&node, &ctx, &id)?;
     node.txns.admit(&open.user_id, &open.db_id)?;
     let mut txn = node.txns.lock(open).await?;
-    let results = exec_ops(&op_ctx(&node, &ctx, txn.encoding()), txn.txn(), &ops).await;
+    let results = exec_ops(&op_ctx(&node, &ctx, txn.encoding()), txn.txn(), &b.ops).await;
     let results = txn.finish(results).map_err(|e| match e.retryable() {
         true => Error::TxnNotFound(format!(
             "transaction was aborted because a request on it failed ({}); retry it",
@@ -580,7 +584,6 @@ async fn commit_txn(
     Req(b): Req<api::CommitTxn>,
 ) -> Result<Reply<api::CommitTxn>> {
     let id = param(&p, "id")?.to_string();
-    let ops = ops::parse_ops(b.ops)?;
     let txn = node.txns.lock(get_open(&node, &ctx, &id)?).await?;
     let enc = txn.encoding();
     let mut open_txn = txn.take_for_commit();
@@ -591,7 +594,7 @@ async fn commit_txn(
         node.txns.forget_started_commit(&id);
         err
     };
-    let mut results = exec_ops(&op_ctx(&node, &ctx, enc), &mut open_txn, &ops).await.map_err(forget_unsent_commit)?;
+    let mut results = exec_ops(&op_ctx(&node, &ctx, enc), &mut open_txn, &b.ops).await.map_err(forget_unsent_commit)?;
     if open_txn.is_read_only() {
         node.txns.forget_started_commit(&id);
     } else {
@@ -614,8 +617,8 @@ async fn commit_txn(
         }
         naming_commit(err, commit_id)
     })?;
-    let own_appends = ops.iter().filter(|op| matches!(op, Op::Append { .. })).count();
-    ops::fill_appends(&ops, &mut results, &c.appends[c.appends.len().saturating_sub(own_appends)..]);
+    let own_appends = b.ops.iter().filter(|op| matches!(op, Op::Append { .. })).count();
+    ops::fill_appends(&b.ops, &mut results, &c.appends[c.appends.len().saturating_sub(own_appends)..]);
     let (commit_id, appends) = (commit_hex(commit_id), first_seqs(&c));
     Ok(Reply::new(api::Committed { version: c.version, committed, commit_id, appends, results }))
 }
@@ -843,15 +846,17 @@ async fn drop_index(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbC
     Ok(axum::Json(out))
 }
 
-/// Maximum rows in an insert request.
+/// Maximum number of rows in an insert request.
 const INSERT_MAX_ROWS: usize = 10_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InsertBody<'a> {
-    #[serde(borrow)]
-    row: Option<&'a RawValue>,
-    rows: Option<&'a RawValue>,
+struct InsertBody {
+    #[serde(default)]
+    row: Option<Box<RawValue>>,
+    /// JSON text of an array of rows.
+    #[serde(default)]
+    rows: Option<Box<RawValue>>,
     #[serde(default)]
     upsert: bool,
     #[serde(default)]
@@ -862,16 +867,14 @@ async fn insert_rows(
     State(node): State<Arc<Node>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
-    req: Request,
+    JsonBody(b): JsonBody<InsertBody>,
 ) -> Result<Response> {
-    let text = super::read_json_text(req, &node).await?;
-    let b: InsertBody = super::deserialize_json(&text)?;
     let name = param(&p, "t")?.to_string();
-    let rows: Vec<&RawValue> = match (b.row, b.rows) {
+    let rows: Vec<&RawValue> = match (&b.row, &b.rows) {
         (Some(row), None) => vec![row],
         (None, Some(rows)) => {
-            let items = array_items(rows, "rows")?;
-            let rows = split_values(items).take(INSERT_MAX_ROWS + 1).collect::<serde_json::Result<_>>();
+            let rows = array_items(rows).ok_or_else(|| Error::invalid("rows must be an array"))?;
+            let rows = split_values(rows).take(INSERT_MAX_ROWS + 1).collect::<serde_json::Result<_>>();
             rows.map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?
         }
         _ => return Err(Error::invalid("provide exactly one of row or rows")),
@@ -942,13 +945,15 @@ fn target<'a>(pk: &'a Option<Json>, selection: &'a Option<Selection>, limit: Opt
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateBody<'a> {
-    #[serde(borrow)]
-    pk: Option<&'a RawValue>,
-    #[serde(rename = "where")]
-    selection: Option<&'a RawValue>,
+struct UpdateBody {
+    #[serde(default)]
+    pk: Option<Box<RawValue>>,
+    #[serde(default, rename = "where")]
+    selection: Option<Box<RawValue>>,
+    #[serde(default)]
     limit: Option<usize>,
-    set: &'a RawValue,
+    set: Box<RawValue>,
+    #[serde(default)]
     ttl_ms: Option<u64>,
 }
 
@@ -956,24 +961,21 @@ async fn update_row(
     State(node): State<Arc<Node>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
-    req: Request,
+    JsonBody(b): JsonBody<UpdateBody>,
 ) -> Result<J> {
-    let text = super::read_json_text(req, &node).await?;
-    let b: UpdateBody = super::deserialize_json(&text)?;
-    let pk = b.pk.map(|pk| super::parse_json(pk.get().as_bytes())).transpose()?;
-    let selection = b.selection.map(|selection| super::parse_json(selection.get().as_bytes())).transpose()?;
     let name = param(&p, "t")?.to_string();
     let db = ctx.db.clone();
+    let (pk, selection) = (ops::parse_option(&b.pk)?, ops::parse_option(&b.selection)?);
     let rows = target(&pk, &selection, b.limit)?;
     let (out, v) = with_txn!(node, ctx, |t| {
         let blobs = BlobResolver { db: &db };
         let e = ops::row_expiry(b.ttl_ms)?;
         match rows {
             Rows::One(pk) => {
-                table::update_expiring(t, &blobs, &name, pk, b.set, e).await.map(|found| json!({"found": found}))
+                table::update_expiring(t, &blobs, &name, pk, &b.set, e).await.map(|found| json!({"found": found}))
             }
             Rows::Where(sel, limit) => {
-                table::update_where(t, &blobs, &name, sel, b.set, e, limit).await.map(|n| json!({"count": n}))
+                table::update_where(t, &blobs, &name, sel, &b.set, e, limit).await.map(|n| json!({"count": n}))
             }
         }
     });

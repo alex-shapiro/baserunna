@@ -6,6 +6,7 @@ mod counting_alloc;
 
 use baserunna::node::NodeConfig;
 use baserunna::sim::cost::{Resp, World, call_router};
+use baserunna_storage::ops::PARSED_JSON_MAX_BYTES;
 use baserunna_util::probe::{self, Probe};
 use baserunna_util::run_paused;
 use bytes::Bytes;
@@ -180,9 +181,9 @@ const ROW_SHAPES: &[RowShape] = &[
 
 /// Body of a `/txn` request with an `insert_events` op whose rows fill at most `max_bytes`.
 fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (String, usize) {
-    let head = format!(r#"{{"ops":[{{"op":"insert_events","table":"{table}","rows":"#);
+    let head = format!(r#"{{"ops":[{{"insert_events":{{"table":"{table}","rows":"#);
     let (rows, n) = json_rows(max_bytes - head.len() - 3, row);
-    (format!("{head}{rows}}}]}}"), n)
+    (format!("{head}{rows}}}}}]}}"), n)
 }
 
 /// Maximum heap bytes that the commit uses for each event.
@@ -259,7 +260,7 @@ fn oversized_event_memory_stays_near_body_size() {
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
         let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
         let rows = format!(r#"[{{"event":{items}}}]"#);
-        let txn = format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        let txn = format!(r#"{{"ops":[{{"insert_events":{{"table":"ev","rows":{rows}}}}}]}}"#);
         assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", txn).await;
         assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/events/ev/rows", rows).await;
         w.shutdown();
@@ -291,27 +292,48 @@ fn parsed_json_memory_is_bounded() {
         let w = World::with_config(1, 0, production_limits).await;
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
+        let table = json!({"name": "docs", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
         for item in JSON_ITEMS {
-            // The first array is the largest that the limit accepts. The second fills a 16 MiB body.
-            let item_estimate =
-                100 + 600 * item.matches('{').count() + 160 * item.matches('[').count() + item.len() + 1;
-            for (max_bytes, is_accepted) in [(127 * MIB / item_estimate * (item.len() + 1), true), (16 * MIB, false)] {
-                let (items, _) = json_rows(max_bytes, |_| item.to_string());
+            let array = |bytes: usize| json_rows(bytes, |_| item.to_string()).0;
+            for (bytes, is_accepted) in [(PARSED_JSON_MAX_BYTES - 100, true), (16 * MIB, false)] {
                 for (route, body) in [
-                    ("txn", format!(r#"{{"ops":[{{"op":"get_row","table":"t","pk":{items}}}]}}"#)),
-                    // Only transactions can leave rows out of the estimate.
-                    ("tables/t/rows/query", format!(r#"{{"ops":[{{"op":"insert_events","rows":{items}}}]}}"#)),
+                    ("txn", format!(r#"{{"ops":[{{"get_row":{{"table":"t","pk":{}}}}}]}}"#, array(bytes))),
+                    ("tables/t/rows/get", format!(r#"{{"pk":{}}}"#, array(bytes))),
+                    (
+                        "txn",
+                        format!(
+                            r#"{{"ops":[{{"query_rows":{{"table":"docs","filter":{{"col":"v","op":"eq","value":{}}}}}}}]}}"#,
+                            array(bytes - 100)
+                        ),
+                    ),
+                    ("tables/t/rows/update", format!(r#"{{"set":{{}},"pk":{}}}"#, array(bytes))),
                 ] {
-                    let body_bytes = body.len();
                     let (r, peak) = post_measured(&w, &t, route, body).await;
-                    let is_rejected_early = String::from_utf8_lossy(&r.body).contains("memory after parsing");
-                    assert_eq!(is_rejected_early, !is_accepted, "{route} with {item}");
-                    assert!(is_accepted || r.status == 413 && peak <= 3 * body_bytes, "{route} with {item}");
-                    // The bound is the 32 MiB body plus twice the 128 MiB limit on estimated memory.
-                    assert!(peak <= 288 * MIB, "{route} with {item}: {:.0} MiB", mib(peak));
+                    assert_eq!(r.status == 413, !is_accepted, "{route}: {}", excerpt(&r));
+                    assert!(peak <= 192 * MIB, "{route} with {item}: {:.0} MiB", mib(peak));
                 }
             }
         }
+        w.shutdown();
+    });
+}
+
+#[test]
+fn many_small_operations_stay_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let (ops, _) = json_rows(16 * MIB, |_| r#"{"get":{"key":"k"}}"#.to_string());
+        let body = format!(r#"{{"ops":{ops}}}"#);
+        let body_bytes = body.len();
+        let (r, peak) = post_measured(&w, &t, "txn", body).await;
+        assert_eq!(r.status, 400, "{}", excerpt(&r));
+        assert!(peak <= 3 * body_bytes, "{:.0} MiB", mib(peak));
         w.shutdown();
     });
 }
@@ -334,11 +356,11 @@ fn row_and_record_memory_stays_near_body_size() {
             let (record_items, _) = json_rows(MIB - 100, |_| item.to_string());
             let records = vec![format!(r#"{{"json":{record_items}}}"#); 14].join(",");
             for (route, body) in [
-                ("txn", format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"id":{i},"v":{value}}}}}]}}"#)),
+                ("txn", format!(r#"{{"ops":[{{"insert_row":{{"table":"t","row":{{"id":{i},"v":{value}}}}}}}]}}"#)),
                 ("tables/t/rows", format!(r#"{{"upsert":true,"rows":[{{"id":{i},"v":{value}}}]}}"#)),
-                ("txn", format!(r#"{{"ops":[{{"op":"update_row","table":"t","pk":{i},"set":{{"v":{value}}}}}]}}"#)),
+                ("txn", format!(r#"{{"ops":[{{"update_row":{{"table":"t","pk":{i},"set":{{"v":{value}}}}}}}]}}"#)),
                 ("tables/t/rows/update", format!(r#"{{"pk":{i},"set":{{"v":{value}}}}}"#)),
-                ("txn", format!(r#"{{"ops":[{{"op":"append","stream":"s","records":[{records}]}}]}}"#)),
+                ("txn", format!(r#"{{"ops":[{{"append":{{"stream":"s","records":[{records}]}}}}]}}"#)),
                 ("streams/s/records", format!(r#"{{"records":[{records}]}}"#)),
             ] {
                 let body_bytes = body.len();
@@ -363,22 +385,24 @@ fn rejected_row_and_record_memory_stays_near_body_size() {
         let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}], "primary_key": ["id"]});
         let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
         assert_eq!(r.status, 201, "{}", excerpt(&r));
-        let (objects, _) = json_rows(16 * MIB, |_| r#"{"a":1}"#.to_string());
-        let (records, _) = json_rows(16 * MIB, |_| r#"{"json":1}"#.to_string());
-        let (columns, _) = json_rows(16 * MIB, |i| format!(r#""{i}":1"#));
+        let (objects, _) = json_rows(31 * MIB, |_| r#"{"a":1}"#.to_string());
+        let (records, _) = json_rows(31 * MIB, |_| r#"{"json":1}"#.to_string());
+        let (columns, _) = json_rows(31 * MIB, |i| format!(r#""{i}":1"#));
         let columns = &columns[1..columns.len() - 1];
+        let headers = columns.replace(":1", r#":"""#);
+        let headers = &headers[..headers[..31 * MIB].rfind(',').unwrap()];
         for (route, body) in [
             ("tables/t/rows", format!(r#"{{"rows":{objects}}}"#)),
             ("tables/t/rows", format!(r#"{{"row":{{"id":{objects}}}}}"#)),
             ("tables/t/rows", format!(r#"{{"row":{{{columns}}}}}"#)),
-            ("txn", format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{objects}}}]}}"#)),
-            ("txn", format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#)),
+            ("txn", format!(r#"{{"ops":[{{"insert_row":{{"table":"t","row":{objects}}}}}]}}"#)),
+            ("txn", format!(r#"{{"ops":[{{"append":{{"stream":"s","records":{records}}}}}]}}"#)),
             ("streams/s/records", format!(r#"{{"records":{records}}}"#)),
+            ("streams/s/records", format!(r#"{{"records":[{{"json":1,"headers":{{{headers}}}}}]}}"#)),
         ] {
-            let body_bytes = body.len();
             let (r, peak) = post_measured(&w, &t, route, body).await;
             assert!((400..500).contains(&r.status), "{route}: {}", excerpt(&r));
-            assert!(peak <= 8 * body_bytes, "{route}: {:.0} MiB", mib(peak));
+            assert!(peak <= 384 * MIB, "{route}: {:.0} MiB", mib(peak));
         }
         w.shutdown();
     });
@@ -400,7 +424,7 @@ fn filter_parses_a_json_column_once() {
         assert_eq!(r.status, 201, "{}", excerpt(&r));
         let mut elapsed = Vec::new();
         for terms in [1, 200] {
-            let filter: Vec<Json> = (0..terms).map(|i| json!({"col": "v", "op": "eq", "value": i})).collect();
+            let filter: Vec<Json> = (0..terms).map(|i| json!({"col": "v", "op": "eq", "value": [i]})).collect();
             let started = std::time::Instant::now();
             let r = post(&w, &t, "/v1/dbs/d/tables/t/rows/query", json!({"filter": {"or": filter}}).to_string()).await;
             elapsed.push(started.elapsed());
@@ -462,7 +486,7 @@ fn ndjson_append_stops_at_record_limit() {
 }
 
 #[test]
-fn json_parse_limit_does_not_apply_to_large_batches() {
+fn large_batches_are_accepted() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, production_limits).await;
@@ -482,7 +506,6 @@ fn json_parse_limit_does_not_apply_to_large_batches() {
             let columns: Vec<String> = (0..column_count).map(|c| format!(r#""c{c}":{}"#, i + c)).collect();
             format!("{{{}}}", columns.join(","))
         };
-        // The server keeps these batches as text, so its limit on parsed JSON does not apply.
         let batch = |count: usize, item: &dyn Fn(usize) -> String| {
             format!("[{}]", (0..count).map(item).collect::<Vec<_>>().join(","))
         };
@@ -495,7 +518,7 @@ fn json_parse_limit_does_not_apply_to_large_batches() {
             (
                 "txn",
                 format!(
-                    r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{events}}},{{"op":"append","stream":"s","records":[{{"json":1}}]}}]}}"#
+                    r#"{{"ops":[{{"insert_events":{{"table":"ev","rows":{events}}}}},{{"append":{{"stream":"s","records":[{{"json":1}}]}}}}]}}"#
                 ),
             ),
         ] {

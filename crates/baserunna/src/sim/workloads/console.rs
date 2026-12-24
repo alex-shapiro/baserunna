@@ -210,7 +210,7 @@ pub async fn run(sim: Arc<Sim>) -> Result<(), String> {
 /// Verifies that the transaction runner renders results directly on the page
 /// rather than redirecting with the transaction or its result in the URL.
 async fn transactions(b: &mut Browser) -> Result<(), String> {
-    let txn = r#"{"ops":[{"op":"increment","key":"hits","by":3}]}"#;
+    let txn = r#"{"ops":[{"increment":{"key":"hits","by":3}}]}"#;
     let r = b.post("/console/dbs/webdb", "/console/dbs/webdb/txn", &[("body", txn)]).await?;
     let page = String::from_utf8_lossy(&r.body);
     expect(r.status == 200, format!("running a transaction returned {}", r.status))?;
@@ -243,7 +243,7 @@ async fn keys(b: &mut Browser, evil: &str) -> Result<(), String> {
 
 /// Verifies pagination across default and custom page sizes.
 async fn pagination(b: &mut Browser) -> Result<(), String> {
-    let ops: Vec<_> = (0..55).map(|i| json!({"op": "put", "key": format!("p/{i:03}"), "value": "v"})).collect();
+    let ops: Vec<_> = (0..55).map(|i| json!({"put": {"key": format!("p/{i:03}"), "value": "v"}})).collect();
     let body = json!({"ops": ops, "idempotency_key": "pagination"});
     let r = b.api("pager").call_settled("POST", "/v1/dbs/webdb/txn", Some(body)).await;
     expect(r.status == 200, format!("writing 55 keys: {} {}", r.status, r.json))?;

@@ -2,8 +2,8 @@
 
 use crate::engine::{Appended, BlobRef, Db, KeyRange, ReadValue, Ttl, Txn, Value, blob};
 use crate::stream::{self, AppendTo, ReadSpec};
-use crate::table::{self, BlobResolver, Expiry, InsertMode, Query, SPACE_KV, Selection};
-use baserunna_api::{self as api, OpResult, b64};
+use crate::table::{self, BlobResolver, Expiry, InsertMode, Query, SPACE_KV};
+use baserunna_api::{self as api, Op, OpResult, b64};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use serde_json::value::RawValue;
@@ -12,8 +12,10 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 pub const MAX_USER_KEY: usize = 4096;
-pub const MAX_TXN_OPS: usize = 10_000;
 pub const MAX_TTL_MS: u64 = 10 * 365 * 24 * 3_600_000;
+/// Maximum size of JSON text that the server parses into a tree of values. The tree can use more than
+/// 100 times the memory of the text.
+pub const PARSED_JSON_MAX_BYTES: usize = 512 << 10;
 
 pub trait EncodingExt {
     fn decode(&self, s: &str, what: &str) -> Result<Vec<u8>>;
@@ -54,146 +56,6 @@ impl EncodingExt for api::Encoding {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum Op {
-    Get {
-        key: String,
-    },
-    Scan {
-        prefix: Option<String>,
-        start: Option<String>,
-        end: Option<String>,
-        limit: Option<usize>,
-        reverse: bool,
-        keys_only: bool,
-        cursor: Option<String>,
-    },
-    Put {
-        key: String,
-        value: Option<String>,
-        blob_id: Option<String>,
-        ttl_ms: Option<u64>,
-    },
-    Delete {
-        key: String,
-    },
-    Copy {
-        from: String,
-        to: String,
-        ttl_ms: Option<u64>,
-    },
-    DeleteRange {
-        prefix: Option<String>,
-        start: Option<String>,
-        end: Option<String>,
-    },
-    Check {
-        key: String,
-        exists: Option<bool>,
-        version: Option<u64>,
-        value: Option<String>,
-    },
-    Increment {
-        key: String,
-        by: i64,
-        ttl_ms: Option<u64>,
-    },
-    GetRow {
-        table: String,
-        pk: Json,
-    },
-    InsertRow {
-        table: String,
-        row: Box<RawValue>,
-        ttl_ms: Option<u64>,
-    },
-    UpsertRow {
-        table: String,
-        row: Box<RawValue>,
-        ttl_ms: Option<u64>,
-    },
-    UpdateRow {
-        table: String,
-        pk: Json,
-        set: Box<RawValue>,
-        ttl_ms: Option<u64>,
-    },
-    DeleteRow {
-        table: String,
-        pk: Json,
-    },
-    UpdateRows {
-        table: String,
-        selection: Selection,
-        set: Box<RawValue>,
-        ttl_ms: Option<u64>,
-        limit: Option<usize>,
-    },
-    DeleteRows {
-        table: String,
-        selection: Selection,
-        limit: Option<usize>,
-    },
-    QueryRows {
-        table: String,
-        index: Option<String>,
-        eq: Vec<Json>,
-        range: Option<api::RangeSpec>,
-        filter: Option<crate::table::Filter>,
-        limit: Option<usize>,
-        reverse: bool,
-        cursor: Option<String>,
-    },
-    Append {
-        stream: String,
-        records: Box<RawValue>,
-        expect_seq: Option<u64>,
-        create: bool,
-    },
-    ReadStream(StreamRead),
-    StreamInfo {
-        stream: String,
-    },
-    TrimStream {
-        stream: String,
-        before_seq: Option<u64>,
-        before_time: Option<u64>,
-    },
-    GetConsumer {
-        stream: String,
-        consumer: String,
-    },
-    SetConsumer {
-        stream: String,
-        consumer: String,
-        seq: u64,
-    },
-    InsertEvents {
-        table: String,
-        rows: Box<RawValue>,
-    },
-    QueryEvents(EventsQuery),
-    DeleteEvents {
-        table: String,
-        from: Option<Json>,
-        to: Option<Json>,
-        filter: crate::events::query::Filter,
-    },
-}
-
-/// Payload of a `query_events` transaction operation.
-#[derive(Debug, Clone)]
-pub struct EventsQuery {
-    pub table: String,
-    pub query: crate::events::query::Query,
-}
-
-#[derive(Debug, Clone)]
-pub struct StreamRead {
-    pub stream: String,
-    pub spec: ReadSpec,
-}
-
 /// Default page size.
 pub const PAGE_DEFAULT: usize = 100;
 
@@ -210,104 +72,18 @@ pub fn limit_error() -> Error {
     Error::invalid(format!("limit must be in 1..={}", api::PAGE_MAX))
 }
 
-/// Deserializes `v` from a JSON request body.
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(v: Json) -> Result<T> {
-    serde_json::from_value(v).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))
-}
-
-impl TryFrom<api::Op> for Op {
-    type Error = Error;
-
-    fn try_from(o: api::Op) -> Result<Op> {
-        use api::Op as A;
-        Ok(match o {
-            A::Get { key } => Op::Get { key },
-            A::Scan { prefix, start, end, limit, reverse, keys_only, cursor } => {
-                Op::Scan { prefix, start, end, limit, reverse, keys_only, cursor }
-            }
-            A::Put { key, value, blob_id, ttl_ms } => Op::Put { key, value, blob_id, ttl_ms },
-            A::Delete { key } => Op::Delete { key },
-            A::Copy { from, to, ttl_ms } => Op::Copy { from, to, ttl_ms },
-            A::DeleteRange { prefix, start, end } => Op::DeleteRange { prefix, start, end },
-            A::Check { key, exists, version, value } => Op::Check { key, exists, version, value },
-            A::Increment { key, by, ttl_ms } => Op::Increment { key, by, ttl_ms },
-            A::GetRow { table, pk } => Op::GetRow { table, pk },
-            A::InsertRow { table, row, ttl_ms } => Op::InsertRow { table, row, ttl_ms },
-            A::UpsertRow { table, row, ttl_ms } => Op::UpsertRow { table, row, ttl_ms },
-            A::UpdateRow { table, pk, set, ttl_ms } => Op::UpdateRow { table, pk, set, ttl_ms },
-            A::DeleteRow { table, pk } => Op::DeleteRow { table, pk },
-            A::UpdateRows { table, selection, set, ttl_ms, limit } => {
-                Op::UpdateRows { table, selection: Selection::try_from(selection)?, set, ttl_ms, limit }
-            }
-            A::DeleteRows { table, selection, limit } => {
-                Op::DeleteRows { table, selection: Selection::try_from(selection)?, limit }
-            }
-            A::QueryRows { table, index, eq, range, filter, limit, reverse, cursor } => Op::QueryRows {
-                table,
-                index,
-                eq,
-                range,
-                filter: filter.map(parse).transpose()?,
-                limit,
-                reverse,
-                cursor,
-            },
-            A::Append { stream, records, expect_seq, create } => Op::Append { stream, records, expect_seq, create },
-            A::ReadStream(mut r) => {
-                let stream = std::mem::take(&mut r.stream);
-                let mut spec = serde_json::to_value(r).expect("a read_stream serializes");
-                spec.as_object_mut().map(|o| o.remove("stream"));
-                Op::ReadStream(StreamRead { stream, spec: parse(spec)? })
-            }
-            A::StreamInfo { stream } => Op::StreamInfo { stream },
-            A::TrimStream { stream, before_seq, before_time } => Op::TrimStream { stream, before_seq, before_time },
-            A::GetConsumer { stream, consumer } => Op::GetConsumer { stream, consumer },
-            A::SetConsumer { stream, consumer, seq } => Op::SetConsumer { stream, consumer, seq },
-            A::InsertEvents { table, rows } => Op::InsertEvents { table, rows },
-            A::QueryEvents(q) => Op::QueryEvents(EventsQuery {
-                table: q.table,
-                query: crate::events::query::Query::parse(Json::Object(q.query))
-                    .map_err(|e| Error::invalid(format!("invalid JSON body: {}", e.message())))?,
-            }),
-            A::DeleteEvents { table, from, to, filter } => Op::DeleteEvents { table, from, to, filter: parse(filter)? },
-        })
+/// Parses the JSON text of a row key, a filter, or a query.
+pub fn parse<T: serde::de::DeserializeOwned>(text: &RawValue) -> Result<T> {
+    if text.get().len() > PARSED_JSON_MAX_BYTES {
+        return Err(Error::TooLarge(format!(
+            "row keys, filters, and queries are limited to {PARSED_JSON_MAX_BYTES} bytes"
+        )));
     }
+    serde_json::from_str(text.get()).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))
 }
 
-pub fn parse_ops(ops: Vec<api::Op>) -> Result<Vec<Op>> {
-    ops.into_iter().map(Op::try_from).collect()
-}
-
-impl Op {
-    pub fn is_write(&self) -> bool {
-        match self {
-            Op::Get { .. }
-            | Op::Scan { .. }
-            | Op::Check { .. }
-            | Op::GetRow { .. }
-            | Op::QueryRows { .. }
-            | Op::ReadStream(_)
-            | Op::StreamInfo { .. }
-            | Op::GetConsumer { .. }
-            | Op::QueryEvents(_) => false,
-            Op::Put { .. }
-            | Op::Delete { .. }
-            | Op::Copy { .. }
-            | Op::DeleteRange { .. }
-            | Op::Increment { .. }
-            | Op::InsertRow { .. }
-            | Op::UpsertRow { .. }
-            | Op::UpdateRow { .. }
-            | Op::DeleteRow { .. }
-            | Op::UpdateRows { .. }
-            | Op::DeleteRows { .. }
-            | Op::Append { .. }
-            | Op::TrimStream { .. }
-            | Op::SetConsumer { .. }
-            | Op::InsertEvents { .. }
-            | Op::DeleteEvents { .. } => true,
-        }
-    }
+pub fn parse_option<T: serde::de::DeserializeOwned>(text: &Option<Box<RawValue>>) -> Result<Option<T>> {
+    text.as_deref().map(parse).transpose()
 }
 
 /// Validates `ttl_ms` and converts it to a [`Ttl`].
@@ -458,9 +234,6 @@ pub async fn value_bytes(db: &Db, v: &Value) -> Result<Bytes> {
 
 /// Executes `ops` sequentially inside `txn`, returning one JSON result per operation.
 pub async fn exec_ops(ctx: &OpCtx<'_>, txn: &mut Txn, ops: &[Op]) -> Result<Vec<OpResult>> {
-    if ops.len() > MAX_TXN_OPS {
-        return Err(Error::invalid(format!("too many ops (max {MAX_TXN_OPS})")));
-    }
     let mut results = Vec::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
         if op.is_write() {
@@ -604,7 +377,7 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             Ok(OpResult::Increment(api::IncrementResult { value: n }))
         }
         Op::GetRow { table, pk } => {
-            let row = table::get_expiring(txn, table, pk).await?;
+            let row = table::get_expiring(txn, table, &parse(pk)?).await?;
             Ok(OpResult::GetRow(match row {
                 Some((r, expires_at)) => api::RowResult { found: true, row: Some(r), expires_at },
                 None => api::RowResult::default(),
@@ -620,28 +393,28 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
         }
         Op::UpdateRow { table, pk, set, ttl_ms } => {
             let e = row_expiry(*ttl_ms)?;
-            let found = table::update_expiring(txn, &blobs, table, pk, set, e).await?;
+            let found = table::update_expiring(txn, &blobs, table, &parse(pk)?, set, e).await?;
             Ok(OpResult::Found(api::FoundResult { found }))
         }
         Op::DeleteRow { table, pk } => {
-            let found = table::delete(txn, table, pk).await?;
+            let found = table::delete(txn, table, &parse(pk)?).await?;
             Ok(OpResult::Found(api::FoundResult { found }))
         }
         Op::UpdateRows { table, selection, set, ttl_ms, limit } => {
             let e = row_expiry(*ttl_ms)?;
-            let n = table::update_where(txn, &blobs, table, selection, set, e, batch_limit(*limit)?).await?;
+            let n = table::update_where(txn, &blobs, table, &parse(selection)?, set, e, batch_limit(*limit)?).await?;
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
         Op::DeleteRows { table, selection, limit } => {
-            let n = table::delete_where(txn, table, selection, batch_limit(*limit)?).await?;
+            let n = table::delete_where(txn, table, &parse(selection)?, batch_limit(*limit)?).await?;
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
         Op::QueryRows { table, index, eq, range, filter, limit, reverse, cursor } => {
             let query = Query {
                 index: index.clone(),
-                eq: eq.clone(),
-                range: range.clone(),
-                filter: filter.clone(),
+                eq: parse_option(eq)?.unwrap_or_default(),
+                range: parse_option(range)?,
+                filter: parse_option(filter)?,
                 limit: *limit,
                 reverse: *reverse,
                 cursor: cursor.clone(),
@@ -662,8 +435,21 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             stream::append(txn, &to, &bodies).await?;
             Ok(OpResult::Append(api::AppendResult { count: bodies.len() as u64, first_seq: None }))
         }
-        Op::ReadStream(StreamRead { stream: name, spec }) => {
-            let out = stream::read(txn, name, spec).await?;
+        Op::ReadStream(read) => {
+            let spec = ReadSpec {
+                from_seq: read.from_seq,
+                from_time: read.from_time,
+                tail: read.tail,
+                consumer: read.consumer.clone(),
+                until_seq: read.until_seq,
+                until_time: read.until_time,
+                reverse: read.reverse,
+                limit: read.limit,
+                max_bytes: read.max_bytes,
+                filter: parse_option(&read.filter)?,
+                scan_limit: read.scan_limit,
+            };
+            let out = stream::read(txn, &read.stream, &spec).await?;
             let records = out.records.iter().map(|(r, b)| stream::record(r, b, enc)).collect();
             Ok(OpResult::ReadStream(api::RecordsResult { records, next_seq: out.next_seq, done: out.done }))
         }
@@ -687,22 +473,27 @@ async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Resu
             let n = crate::events::insert_json(txn, table, rows, ctx.db.shared().time_ms() as i64).await?;
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
-        Op::QueryEvents(EventsQuery { table, query }) => {
-            let s = crate::events::get_schema(txn, table).await?;
+        Op::QueryEvents(query) => {
+            let mut query: serde_json::Map<String, Json> = parse(query)?;
+            let Some(Json::String(table)) = query.remove("table") else {
+                return Err(Error::invalid("query_events needs a table name"));
+            };
+            let query = crate::events::query::Query::parse(Json::Object(query))?;
+            let s = crate::events::get_schema(txn, &table).await?;
             let mut grant = match ctx.txns {
                 Some(txns) => txns.start_query(ctx.user_id).await?,
                 None => crate::queries::QueryGrant::unlimited(),
             };
             let out =
-                crate::events::exec::run(ctx.db.shared(), &ctx.db.id, txn, &s, query, &ctx.query_limits, &mut grant)
+                crate::events::exec::run(ctx.db.shared(), &ctx.db.id, txn, &s, &query, &ctx.query_limits, &mut grant)
                     .await?;
             Ok(OpResult::QueryEvents(
                 json!({"columns": out.columns, "rows": out.rows, "next_cursor": out.next_cursor, "stats": out.stats}),
             ))
         }
         Op::DeleteEvents { table, from, to, filter } => {
-            let (from, to) = crate::events::time_bounds(from, to)?;
-            let n = crate::events::maint::delete(ctx.db, txn, table, from, to, filter).await?;
+            let (from, to) = crate::events::time_bounds(&parse_option(from)?, &parse_option(to)?)?;
+            let n = crate::events::maint::delete(ctx.db, txn, table, from, to, &parse(filter)?).await?;
             Ok(OpResult::DeleteEvents(api::DeletedResult { deleted: n as u64 }))
         }
     }

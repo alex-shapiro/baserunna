@@ -132,7 +132,7 @@ pub async fn run(sim: Arc<Sim>, rounds: usize, chaos: bool) -> Result<(), String
                     Ok((
                         format!("{base}/txn"),
                         // Use a distinct idempotency key per staged blob because a failed bind fences its key.
-                        json!({"ops": [{"op": "put", "key": key, "blob_id": id}], "idempotency_key": format!("bind-{round}-{id}")}),
+                        json!({"ops": [{"put": {"key": key, "blob_id": id}}], "idempotency_key": format!("bind-{round}-{id}")}),
                     ))
                 })
                 .await?;
@@ -184,7 +184,7 @@ pub async fn run(sim: Arc<Sim>, rounds: usize, chaos: bool) -> Result<(), String
     let touch = |n: u64| {
         let c = &c;
         async move {
-            let body = json!({"ops": [{"op": "put", "key": "gc-touch", "value": n.to_string()}], "idempotency_key": format!("touch-{n}")});
+            let body = json!({"ops": [{"put": {"key": "gc-touch", "value": n.to_string()}}], "idempotency_key": format!("touch-{n}")});
             c.call_settled("POST", "/v1/dbs/media/txn", Some(body)).await;
         }
     };

@@ -183,9 +183,25 @@ enum Iso {
     Snapshot,
 }
 
-/// Independent copy of `ops::Op` so default or classification bugs are caught.
+/// Field that the server parses when it runs the operation. `None` if the parser rejects the value.
+#[derive(Clone, Debug)]
+struct Late<T>(Option<T>);
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Late<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Json::deserialize(d).map(|value| Late(serde_json::from_value(value).ok()))
+    }
+}
+
+impl<T> Late<T> {
+    fn get(&self) -> MResult<&T> {
+        self.0.as_ref().ok_or(Fail::Invalid)
+    }
+}
+
+/// Independent copy of `baserunna_api::Op` so default or classification bugs are caught.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Op {
     Get {
         key: String,
@@ -278,7 +294,7 @@ enum Op {
     UpdateRows {
         table: String,
         #[serde(rename = "where")]
-        selection: Selection,
+        selection: Late<Selection>,
         set: Json,
         #[serde(default)]
         ttl_ms: Option<u64>,
@@ -288,7 +304,7 @@ enum Op {
     DeleteRows {
         table: String,
         #[serde(rename = "where")]
-        selection: Selection,
+        selection: Late<Selection>,
         #[serde(default)]
         limit: Option<usize>,
     },
@@ -297,9 +313,9 @@ enum Op {
         #[serde(default)]
         index: Option<String>,
         #[serde(default)]
-        eq: Vec<Json>,
+        eq: Option<Late<Vec<Json>>>,
         #[serde(default)]
-        range: Option<RangeSpec>,
+        range: Option<Late<RangeSpec>>,
         #[serde(default)]
         filter: Option<Json>,
         #[serde(default)]
@@ -311,7 +327,7 @@ enum Op {
     },
     Append {
         stream: String,
-        records: Vec<NewRecord>,
+        records: Late<Vec<NewRecord>>,
         #[serde(default)]
         expect_seq: Option<u64>,
         #[serde(default)]
@@ -413,12 +429,14 @@ impl Op {
     }
 
     /// Returns `true` if the operation contains an invalid filter expression.
-    fn unparseable(&self) -> bool {
+    fn has_invalid_filter(&self) -> bool {
         match self {
             Op::ReadStream { filter: Some(f), .. } => !filter_parses(f, stream_operand),
             Op::QueryRows { filter: Some(f), .. }
-            | Op::UpdateRows { selection: Selection { filter: Some(f), .. }, .. }
-            | Op::DeleteRows { selection: Selection { filter: Some(f), .. }, .. } => !filter_parses(f, table_operand),
+            | Op::UpdateRows { selection: Late(Some(Selection { filter: Some(f), .. })), .. }
+            | Op::DeleteRows { selection: Late(Some(Selection { filter: Some(f), .. })), .. } => {
+                !filter_parses(f, table_operand)
+            }
             _ => false,
         }
     }
@@ -1119,6 +1137,9 @@ impl World {
     }
 
     fn exec(&self, t: &mut TxnView, enc: Encoding, op: &Op) -> MResult<Out> {
+        if op.has_invalid_filter() {
+            return Err(Fail::Invalid);
+        }
         match op {
             Op::Get { key } => {
                 let k = user_key(decode(enc, key)?)?;
@@ -1266,6 +1287,7 @@ impl World {
                 Ok(json!({"found": true}).into())
             }
             Op::UpdateRows { table, selection, set, ttl_ms, limit } => {
+                let selection = selection.get()?;
                 let expiry = ttl(*ttl_ms)?;
                 if *limit == Some(0) {
                     return Err(Fail::Invalid);
@@ -1283,6 +1305,7 @@ impl World {
                 Ok(json!({"count": pks.len()}).into())
             }
             Op::DeleteRows { table, selection, limit } => {
+                let selection = selection.get()?;
                 if *limit == Some(0) {
                     return Err(Fail::Invalid);
                 }
@@ -1303,6 +1326,8 @@ impl World {
                 Ok(json!({"found": true}).into())
             }
             Op::QueryRows { table, index, eq, range, filter, limit, reverse, cursor } => {
+                let eq = eq.as_ref().map(Late::get).transpose()?.map_or(&[][..], |eq| eq);
+                let range = &range.as_ref().map(Late::get).transpose()?.cloned();
                 schema(t, table)?;
                 let q = QueryArgs { index, eq, range, filter, limit: *limit, reverse: *reverse, cursor };
                 let (rows, stop) = self.query(t, &q)?;
@@ -1310,7 +1335,7 @@ impl World {
                 Ok(Out { json: json!({"rows": rows, "next_cursor": next}), cursor: stop.map(|v| (index.clone(), v)) })
             }
             Op::Append { stream, records, expect_seq, create } => {
-                let records = records.iter().map(|r| new_record(enc, r)).collect::<MResult<Vec<_>>>()?;
+                let records = records.get()?.iter().map(|r| new_record(enc, r)).collect::<MResult<Vec<_>>>()?;
                 let sizes: Vec<usize> = records.iter().map(record_size).collect();
                 if sizes.iter().any(|n| *n > self.record_max) {
                     return Err(Fail::TooLarge);
@@ -1938,7 +1963,7 @@ impl Gen<'_, '_> {
     }
 
     fn scan(&mut self, enc: Encoding) -> Json {
-        let mut o = json!({"op": "scan"});
+        let mut o = json!({});
         match self.u.below(5) {
             0 => {}
             1 | 2 => o["prefix"] = json!(self.prefix(enc)),
@@ -1971,13 +1996,13 @@ impl Gen<'_, '_> {
                 _ => json!(self.u.pick(self.scan_cursors)),
             };
         }
-        o
+        json!({"scan": o})
     }
 
     fn check(&mut self, enc: Encoding) -> Json {
         let kb = self.key_bytes(enc);
         let cur = self.w.snap.kv.get(&kb).cloned();
-        let mut o = json!({"op": "check", "key": enc_str(enc, &kb)});
+        let mut o = json!({"key": enc_str(enc, &kb)});
         match self.u.below(10) {
             9 => {}
             1 | 5 => o["exists"] = json!(if self.u.chance(200) { cur.is_some() } else { cur.is_none() }),
@@ -1993,7 +2018,7 @@ impl Gen<'_, '_> {
                 o["version"] = json!(cur.as_ref().map(|c| c.1).unwrap_or(0));
             }
         }
-        o
+        json!({"check": o})
     }
 
     fn pk(&mut self) -> Json {
@@ -2118,7 +2143,7 @@ impl Gen<'_, '_> {
 
     fn query(&mut self) -> Json {
         let index = self.u.pick(&[None, None, None, Some("by_name"), Some("by_grp"), Some("by_grp"), Some("nope")]);
-        let mut o = json!({"op": "query_rows", "table": self.table()});
+        let mut o = json!({"table": self.table()});
         if let Some(i) = index {
             o["index"] = json!(i);
         }
@@ -2161,7 +2186,7 @@ impl Gen<'_, '_> {
                 _ => json!(rand_string(&mut self.u)),
             };
         }
-        o
+        json!({"query_rows": o})
     }
 
     fn stream(&mut self) -> &'static str {
@@ -2209,17 +2234,17 @@ impl Gen<'_, '_> {
             0..=2 => {
                 let n = self.u.below(4).max(if self.u.chance(240) { 1 } else { 0 });
                 let records: Vec<Json> = (0..n).map(|_| self.new_record(enc)).collect();
-                let mut o = json!({"op": "append", "stream": stream, "records": records});
+                let mut o = json!({"stream": stream, "records": records});
                 if self.u.chance(60) {
                     o["expect_seq"] = json!(next + self.u.pick(&[0, 0, 0, 1]));
                 }
                 if self.u.chance(40) {
                     o["create"] = json!(true);
                 }
-                o
+                json!({"append": o})
             }
             3 | 4 => {
-                let mut o = json!({"op": "read_stream", "stream": stream});
+                let mut o = json!({"stream": stream});
                 match self.u.below(8) {
                     0 | 1 => o["from_seq"] = json!(self.u.below(8)),
                     2 => o["tail"] = json!(self.u.below(5)),
@@ -2248,11 +2273,11 @@ impl Gen<'_, '_> {
                 if self.u.chance(40) {
                     o["scan_limit"] = json!(self.u.pick(&[0, 1, 3, 100_001]));
                 }
-                o
+                json!({"read_stream": o})
             }
-            5 => json!({"op": "stream_info", "stream": stream}),
+            5 => json!({"stream_info": {"stream": stream}}),
             6 => {
-                let mut o = json!({"op": "trim_stream", "stream": stream});
+                let mut o = json!({"stream": stream});
                 match self.u.below(8) {
                     0 => {}
                     1 => {
@@ -2261,14 +2286,14 @@ impl Gen<'_, '_> {
                     }
                     _ => o["before_seq"] = json!(next.saturating_sub(self.u.below(4) as u64)),
                 }
-                o
+                json!({"trim_stream": o})
             }
             _ => {
                 let consumer = self.u.pick(&["c1", "c2", "bad/c"]);
                 match self.u.chance(128) {
-                    true => json!({"op": "get_consumer", "stream": stream, "consumer": consumer}),
+                    true => json!({"get_consumer": {"stream": stream, "consumer": consumer}}),
                     false => {
-                        json!({"op": "set_consumer", "stream": stream, "consumer": consumer, "seq": self.u.below(6)})
+                        json!({"set_consumer": {"stream": stream, "consumer": consumer, "seq": self.u.below(6)}})
                     }
                 }
             }
@@ -2277,10 +2302,10 @@ impl Gen<'_, '_> {
 
     fn op(&mut self, enc: Encoding) -> Json {
         let mut o = match self.u.below(24) {
-            0 | 1 => json!({"op": "get", "key": self.key(enc)}),
+            0 | 1 => json!({"get": {"key": self.key(enc)}}),
             2 => self.scan(enc),
             3 | 4 => {
-                let mut o = json!({"op": "put", "key": self.key(enc)});
+                let mut o = json!({"key": self.key(enc)});
                 match self.u.below(24) {
                     23 => {}
                     22 => {
@@ -2299,16 +2324,16 @@ impl Gen<'_, '_> {
                     _ => o["value"] = json!(self.value(enc)),
                 }
                 self.ttl(&mut o);
-                o
+                json!({"put": o})
             }
             5 if self.u.chance(128) => {
-                let mut o = json!({"op": "copy", "from": self.key(enc), "to": self.key(enc)});
+                let mut o = json!({"from": self.key(enc), "to": self.key(enc)});
                 self.ttl(&mut o);
-                o
+                json!({"copy": o})
             }
-            5 => json!({"op": "delete", "key": self.key(enc)}),
+            5 => json!({"delete": {"key": self.key(enc)}}),
             6 => {
-                let mut o = json!({"op": "delete_range"});
+                let mut o = json!({});
                 match self.u.below(8) {
                     7 => {}
                     6 => {
@@ -2317,11 +2342,11 @@ impl Gen<'_, '_> {
                     }
                     _ => o["prefix"] = json!(self.prefix(enc)),
                 }
-                o
+                json!({"delete_range": o})
             }
             7 => self.check(enc),
             8 => {
-                let mut o = json!({"op": "increment", "key": self.key(enc)});
+                let mut o = json!({"key": self.key(enc)});
                 match self.u.below(8) {
                     0 => {}
                     1 => o["by"] = json!(i64::MAX),
@@ -2329,32 +2354,31 @@ impl Gen<'_, '_> {
                     _ => o["by"] = json!(self.u.below(9) as i64 - 4),
                 }
                 self.ttl(&mut o);
-                o
+                json!({"increment": o})
             }
-            9 => json!({"op": "get_row", "table": self.table(), "pk": self.pk()}),
+            9 => json!({"get_row": {"table": self.table(), "pk": self.pk()}}),
             10 | 11 => {
                 let op = if self.u.chance(128) { "insert_row" } else { "upsert_row" };
-                let mut o = json!({"op": op, "table": self.table(), "row": self.row_fields(true)});
+                let mut o = json!({"table": self.table(), "row": self.row_fields(true)});
                 self.ttl(&mut o);
-                o
+                json!({(op): o})
             }
             12 => {
-                let mut o =
-                    json!({"op": "update_row", "table": self.table(), "pk": self.pk(), "set": self.row_fields(false)});
+                let mut o = json!({"table": self.table(), "pk": self.pk(), "set": self.row_fields(false)});
                 self.ttl(&mut o);
-                o
+                json!({"update_row": o})
             }
-            13 => json!({"op": "delete_row", "table": self.table(), "pk": self.pk()}),
+            13 => json!({"delete_row": {"table": self.table(), "pk": self.pk()}}),
             14 => {
-                let mut o = json!({"op": "update_rows", "table": self.table(), "set": self.row_fields(false)});
+                let mut o = json!({"table": self.table(), "set": self.row_fields(false)});
                 self.selection(&mut o);
                 self.ttl(&mut o);
-                o
+                json!({"update_rows": o})
             }
             15 => {
-                let mut o = json!({"op": "delete_rows", "table": self.table()});
+                let mut o = json!({"table": self.table()});
                 self.selection(&mut o);
-                o
+                json!({"delete_rows": o})
             }
             19..=23 => self.stream_op(enc),
             _ => self.query(),
@@ -2554,7 +2578,7 @@ impl<'a> Session<'a> {
     async fn submit_one_shot(&mut self, body: &Json) -> Result<(), String> {
         let bytes = self.body_bytes(body);
         let path = self.path("/txn");
-        let Some(req) = parse_body::<OneShotBody>(&bytes).filter(|r| !r.ops.iter().any(Op::unparseable)) else {
+        let Some(req) = parse_body::<OneShotBody>(&bytes) else {
             self.expect("POST", &path, bytes, &Expect::Any4xx).await?;
             return Ok(());
         };
@@ -2690,7 +2714,7 @@ impl<'a> Session<'a> {
         }
         let bytes = self.body_bytes(&body);
         let path = self.path("/transactions");
-        let Some(b) = parse_body::<BeginBody>(&bytes).filter(|b| !b.ops.iter().any(Op::unparseable)) else {
+        let Some(b) = parse_body::<BeginBody>(&bytes) else {
             self.expect("POST", &path, bytes, &Expect::Any4xx).await?;
             return Ok(());
         };
@@ -2736,7 +2760,7 @@ impl<'a> Session<'a> {
         let bytes = self.body_bytes(&body);
         let id = ti.map(|i| self.txns[i].id.clone()).unwrap_or_else(|| "0123456789abcdef0123456789abcdef".into());
         let path = self.path(&format!("/transactions/{id}/ops"));
-        let Some(req) = parse_body::<OpsBody>(&bytes).filter(|r| !r.ops.iter().any(Op::unparseable)) else {
+        let Some(req) = parse_body::<OpsBody>(&bytes) else {
             self.expect("POST", &path, bytes, &Expect::Any4xx).await?;
             return Ok(());
         };
@@ -2807,7 +2831,7 @@ impl<'a> Session<'a> {
         let bytes = self.body_bytes(&body);
         let parsed =
             if bytes.trim_ascii() == b"null" { Some(CommitBody::default()) } else { parse_body::<CommitBody>(&bytes) };
-        let Some(req) = parsed.filter(|b| !b.ops.iter().any(Op::unparseable)) else {
+        let Some(req) = parsed else {
             self.expect("POST", &path, bytes, &Expect::Any4xx).await?;
             return Ok(());
         };
@@ -2983,7 +3007,7 @@ impl<'a> Session<'a> {
                 let name = if self.u.chance(60) { Json::Null } else { json!(NAMES[id as usize]) };
                 let grp = if self.u.chance(60) { Json::Null } else { json!(self.u.below(3) as i64) };
                 let doc = self.u.pick(&[json!({"k": true}), json!("s"), json!(7), Json::Null]);
-                json!({"op": "insert_row", "table": "t", "row": {"id": id, "name": name, "grp": grp, "doc": doc}})
+                json!({"insert_row": {"table": "t", "row": {"id": id, "name": name, "grp": grp, "doc": doc}}})
             })
             .collect();
         if ops.is_empty() {

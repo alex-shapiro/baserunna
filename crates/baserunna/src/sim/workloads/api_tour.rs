@@ -75,17 +75,17 @@ pub async fn run(sim: Arc<Sim>) -> Result<(), String> {
         .call_retry(
             "POST",
             &format!("{base}/transactions/{id}/ops"),
-            Some(json!({"ops": [{"op": "put", "key": "aborted", "value": "x"}]})),
+            Some(json!({"ops": [{"put": {"key": "aborted", "value": "x"}}]})),
         )
         .await;
     if r.status == 200 {
         let r = c.call_retry("DELETE", &format!("{base}/transactions/{id}"), None).await;
         expect(r.status == 200 || r.status == 404, format!("abort: {}", r.json))?;
     }
-    let r = c.call_retry("POST", &format!("{base}/txn"), Some(json!({"ops": [{"op": "get", "key": "aborted"}]}))).await;
+    let r = c.call_retry("POST", &format!("{base}/txn"), Some(json!({"ops": [{"get": {"key": "aborted"}}]}))).await;
     expect(r.json["results"][0]["found"] == false, "aborted write visible")?;
 
-    let body = json!({"ops": [{"op": "increment", "key": "n", "by": 7}], "idempotency_key": "tour-1"});
+    let body = json!({"ops": [{"increment": {"key": "n", "by": 7}}], "idempotency_key": "tour-1"});
     let r = c.call_settled("POST", &format!("{base}/txn"), Some(body)).await;
     expect(r.status == 200, format!("idempotent txn: {}", r.json))?;
     let st = c.call_retry("GET", &format!("{base}/commits/key:tour-1"), None).await;

@@ -39,15 +39,15 @@ impl Op {
 
     fn json(&self) -> Json {
         match self {
-            Op::Get { key } => json!({"op": "get", "key": name(*key)}),
-            Op::Put { key, value } => json!({"op": "put", "key": name(*key), "value": value}),
-            Op::Delete { key } => json!({"op": "delete", "key": name(*key)}),
-            Op::Increment { key, by } => json!({"op": "increment", "key": name(*key), "by": by}),
+            Op::Get { key } => json!({"get": {"key": name(*key)}}),
+            Op::Put { key, value } => json!({"put": {"key": name(*key), "value": value}}),
+            Op::Delete { key } => json!({"delete": {"key": name(*key)}}),
+            Op::Increment { key, by } => json!({"increment": {"key": name(*key), "by": by}}),
             Op::Scan { start, end, limit, reverse } => {
-                json!({"op": "scan", "start": name(*start), "end": name(*end), "limit": limit, "reverse": reverse})
+                json!({"scan": {"start": name(*start), "end": name(*end), "limit": limit, "reverse": reverse}})
             }
-            Op::DeleteRange { start, end } => json!({"op": "delete_range", "start": name(*start), "end": name(*end)}),
-            Op::Check { key, exists } => json!({"op": "check", "key": name(*key), "exists": exists}),
+            Op::DeleteRange { start, end } => json!({"delete_range": {"start": name(*start), "end": name(*end)}}),
+            Op::Check { key, exists } => json!({"check": {"key": name(*key), "exists": exists}}),
         }
     }
 }
@@ -480,7 +480,7 @@ fn ops_json(ops: &[Op]) -> Json {
 fn request_ops(t: &Txn, ops: &[Op], last: bool) -> Json {
     let mut j = ops_json(ops);
     if last && t.writes() {
-        j.as_array_mut().into_iter().for_each(|a| a.push(json!({"op": "put", "key": t.marker, "value": "1"})));
+        j.as_array_mut().into_iter().for_each(|a| a.push(json!({"put": {"key": t.marker, "value": "1"}})));
     }
     j
 }

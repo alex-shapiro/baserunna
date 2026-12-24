@@ -286,8 +286,8 @@ async fn tx_writer(c: Client, w: Shared, steps: usize) -> Result<(), String> {
     for step in 0..steps {
         let body = json!({
             "ops": [
-                {"op": "increment", "key": "tx/n", "by": 1},
-                {"op": "append", "stream": "tx", "records": [{"json": {"step": step}}]},
+                {"increment": {"key": "tx/n", "by": 1}},
+                {"append": {"stream": "tx", "records": [{"json": {"step": step}}]}},
             ],
             "idempotency_key": format!("tx-{step}"),
         });
@@ -310,7 +310,7 @@ async fn tx_writer(c: Client, w: Shared, steps: usize) -> Result<(), String> {
             Some(_) => {}
             None => w.lock().tx_unknown += 1,
         }
-        let check = json!({"ops": [{"op": "get", "key": "tx/n"}, {"op": "stream_info", "stream": "tx"}]});
+        let check = json!({"ops": [{"get": {"key": "tx/n"}}, {"stream_info": {"stream": "tx"}}]});
         let r = c.call_retry("POST", &format!("{DB}/txn"), Some(check)).await;
         let n: u64 = r.json["results"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
         if r.status != 200 || r.json["results"][1]["next_seq"] != n {
@@ -466,7 +466,7 @@ async fn consumer(c: Client, w: Shared, done: Arc<AtomicBool>) -> Result<(), Str
         };
         let (id, cid) = (r.json["txn_id"].as_str().unwrap_or_default().to_string(), r.json["commit_id"].clone());
         let ops =
-            json!({"ops": [{"op": "read_stream", "stream": "log", "consumer": "proc", "limit": 1 + c.rng().below(6)}]});
+            json!({"ops": [{"read_stream": {"stream": "log", "consumer": "proc", "limit": 1 + c.rng().below(6)}}]});
         let start = c.sim.now_ms();
         let Ok(r) = c.call("POST", &format!("{DB}/transactions/{id}/ops"), Some(ops)).await.filter_status(200) else {
             continue;
@@ -491,8 +491,8 @@ async fn consumer(c: Client, w: Shared, done: Arc<AtomicBool>) -> Result<(), Str
         idle = 0;
         let next = read["next_seq"].clone();
         let ops = json!({"ops": [
-            {"op": "increment", "key": "proc/count", "by": records.len()},
-            {"op": "set_consumer", "stream": "log", "consumer": "proc", "seq": next},
+            {"increment": {"key": "proc/count", "by": records.len()}},
+            {"set_consumer": {"stream": "log", "consumer": "proc", "seq": next}},
         ]});
         if c.call("POST", &format!("{DB}/transactions/{id}/ops"), Some(ops)).await.filter_status(200).is_err() {
             continue;
@@ -991,7 +991,7 @@ pub async fn run(sim: Arc<Sim>, steps: usize, chaos: bool) -> Result<(), String>
         .call_retry(
             "POST",
             &format!("{DB}/txn"),
-            Some(json!({"ops": [{"op": "get", "key": "tx/n"}, {"op": "stream_info", "stream": "tx"}]})),
+            Some(json!({"ops": [{"get": {"key": "tx/n"}}, {"stream_info": {"stream": "tx"}}]})),
         )
         .await;
     let n: u64 = r.json["results"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);

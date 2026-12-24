@@ -11,10 +11,11 @@ use super::build::{Defaults, PartSize, PathPlan, dictionary, plan_paths, write_e
 use super::json::{self, JType};
 use super::part::{self, Caching, ColPlan, ColRef, PartMeta, ReadStats, Reading, SharedPath, Sink, Source};
 use super::query::Filter;
-use super::schema::{EvType, EventSchema, decode_event};
+use super::schema::{EvType, EventSchema};
 use super::vector::{Phys, Strs, Vector};
 use crate::engine::events::{self as ev, EventOp, Mask, PartRef, Pos, Runs, TableState};
 use crate::engine::{Consistency, Db, Isolation, Shared, Txn, Value};
+use crate::table::schema::decode_row;
 use crate::table::tuple::{self, Key};
 use baserunna_util::error::{Error, Result};
 use baserunna_util::probe::{self, Probe};
@@ -94,7 +95,7 @@ pub async fn seal(db: &Arc<Db>, table: u32) -> Result<bool> {
     for it in &items {
         let (_, pos) = ev::parse_row_key(&it.key).ok_or_else(|| Error::internal("bad unsealed row key"))?;
         let Value::Inline(b) = &it.value else { return Err(Error::internal("unsealed row stored out of line")) };
-        let row = decode_event(b).map_err(|_| Error::internal("corrupt unsealed row"))?;
+        let row = decode_row(b).map_err(|_| Error::internal("corrupt unsealed row"))?;
         let partition = ev::partition_key(s.bucket(s.time_of(&row)));
         let old = sizes.get(&partition).copied();
         let new = old.unwrap_or_default() + PartSize::of(&row, b.len(), &defaults);

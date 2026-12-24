@@ -41,9 +41,9 @@ only.
       insert memory to `MemoryGate`.** Reserve memory before the server parses a
       body. These steps use many times the body size without a memory charge:
 
-      - **Keys, filters, and queries:** The parser used up to 264 MiB for one
-        request. The server limits each request but not the total for concurrent
-        requests.
+      - **Keys, filters, and queries:** A text of 512 KiB can use about 130 MiB
+        after parsing. The server limits each value but not the total for
+        concurrent requests.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
         body size. Four concurrent inserts used 2 GiB. The node budget was
         768 MiB.
@@ -52,6 +52,11 @@ only.
 
       Test: `concurrent_bulk_inserts_respect_node_memory_budget` in
       `tests/event_ingest_limits.rs`.
+- [ ] [blocker · Tenant resource exhaustion] **Compare large JSON documents
+      without a tree.** A filter that compares a JSON column with an object or
+      an array, or that uses `contains`, parses the document of each row into a
+      tree of values. A document with 4.5 MiB of small objects uses about
+      390 MiB.
 - [ ] [blocker · Tenant resource exhaustion] **Return stored JSON as text.** The
       server builds a tree of JSON values for each response. A read of one row
       with 15 MiB of small JSON objects used 2,498 MiB. A read of 14 MiB of

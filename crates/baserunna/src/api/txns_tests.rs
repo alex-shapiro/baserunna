@@ -17,11 +17,11 @@ async fn ops(w: &World, token: &str, db: &str, id: &str, ops: Json) -> Json {
 }
 
 fn get_op() -> Json {
-    json!([{"op": "get", "key": "k0"}])
+    json!([{"get": {"key": "k0"}}])
 }
 
 fn big_puts(tag: &str) -> Json {
-    (0..120).map(|i| json!({"op": "put", "key": format!("{tag}{i}"), "value": "v".repeat(20_000)})).collect()
+    (0..120).map(|i| json!({"put": {"key": format!("{tag}{i}"), "value": "v".repeat(20_000)}})).collect()
 }
 
 fn growth_slack(w: &World) -> usize {
@@ -83,7 +83,7 @@ fn retried_interactive_commit_returns_unknown_outcome() {
         world.create_db(0, &token, "a").await;
         let begun = begin(&world, &token, "a").await.json();
         let (txn_id, commit_id) = (begun["txn_id"].as_str().unwrap(), begun["commit_id"].as_str().unwrap());
-        ops(&world, &token, "a", txn_id, json!([{"op": "put", "key": "k", "value": "v"}])).await;
+        ops(&world, &token, "a", txn_id, json!([{"put": {"key": "k", "value": "v"}}])).await;
         let commit = format!("/v1/dbs/a/transactions/{txn_id}/commit");
         assert_eq!(world.call(0, "POST", &commit, &token, Bytes::from("{}")).await.status, 200);
         // A duplicate commit request after a lost response receives 503 with an unknown outcome.
@@ -102,7 +102,7 @@ fn failed_interactive_commit_returns_txn_not_found_on_retry() {
         world.create_db(0, &token, "a").await;
         let txn_id = begin(&world, &token, "a").await.json()["txn_id"].as_str().unwrap().to_string();
         let commit = format!("/v1/dbs/a/transactions/{txn_id}/commit");
-        let bad = Bytes::from(r#"{"ops": [{"op": "check", "key": "missing", "exists": true}]}"#);
+        let bad = Bytes::from(r#"{"ops": [{"check": {"key": "missing", "exists": true}}]}"#);
         assert_eq!(world.call(0, "POST", &commit, &token, bad).await.status, 412);
         let again = world.call(0, "POST", &commit, &token, Bytes::from("{}")).await.json();
         assert_eq!(again["error"]["code"], "txn_not_found", "{again}");
@@ -135,18 +135,16 @@ fn canceled_ops_request_aborts_transaction() {
         let token = w.signup(0, "a@x.io").await;
         w.create_db(0, &token, "a").await;
         let big = "b".repeat(w.node(0).cfg.engine.value_inline_max + 1);
-        let r = w
-            .json(0, "POST", "/v1/dbs/a/txn", &token, json!({"ops": [{"op": "put", "key": "blob", "value": big}]}))
-            .await;
+        let r =
+            w.json(0, "POST", "/v1/dbs/a/txn", &token, json!({"ops": [{"put": {"key": "blob", "value": big}}]})).await;
         assert!(r["error"].is_null(), "{r}");
         let id = begin(&w, &token, "a").await.json()["txn_id"].as_str().unwrap().to_string();
         w.store.set_latency_ms(1_000);
-        let request =
-            ops(&w, &token, "a", &id, json!([{"op": "put", "key": "x", "value": "1"}, {"op": "get", "key": "blob"}]));
+        let request = ops(&w, &token, "a", &id, json!([{"put": {"key": "x", "value": "1"}}, {"get": {"key": "blob"}}]));
         let canceled = tokio::time::timeout(Duration::from_millis(100), request).await;
         assert!(canceled.is_err(), "the request finished before it was canceled: {canceled:?}");
         w.store.set_latency_ms(1);
-        let r = ops(&w, &token, "a", &id, json!([{"op": "get", "key": "x"}])).await;
+        let r = ops(&w, &token, "a", &id, json!([{"get": {"key": "x"}}])).await;
         assert_eq!(r["error"]["code"], "txn_not_found", "a partly applied request left its transaction open: {r}");
         assert!(r["error"]["message"].as_str().unwrap().contains("canceled"), "{r}");
     });
@@ -251,7 +249,7 @@ fn transactions_pinning_stale_versions_count_against_their_user() {
         w.create_db(0, &alice, "a").await;
         w.create_db(0, &bob, "b").await;
         let fill: Vec<_> =
-            (0..110).map(|i| json!({"op": "put", "key": format!("f{i}"), "value": "t".repeat(2_000)})).collect();
+            (0..110).map(|i| json!({"put": {"key": format!("f{i}"), "value": "t".repeat(2_000)}})).collect();
         let r = w.json(0, "POST", "/v1/dbs/a/txn", &alice, json!({"ops": fill})).await;
         assert!(r["error"].is_null(), "{r}");
         let mut pins = 0;
@@ -263,7 +261,7 @@ fn transactions_pinning_stale_versions_count_against_their_user() {
             }
             pins += 1;
             assert!(pins < 100, "transactions pinning versions were never rejected");
-            let put = json!({"ops": [{"op": "put", "key": format!("p{pins}"), "value": "x"}]});
+            let put = json!({"ops": [{"put": {"key": format!("p{pins}"), "value": "x"}}]});
             let r = w.json(0, "POST", "/v1/dbs/a/txn", &alice, put).await;
             assert!(r["error"].is_null(), "{r}");
         }

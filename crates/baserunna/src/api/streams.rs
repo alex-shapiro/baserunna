@@ -20,7 +20,6 @@ use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -170,19 +169,8 @@ async fn append(
         .map_err(|_| Error::TooLarge(format!("appends are limited to {limit} bytes")))?;
     let bodies: Vec<Body> = match ct.as_str() {
         "" | "application/json" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct AppendBody<'a> {
-                #[serde(borrow)]
-                records: &'a RawValue,
-                expect_seq: Option<u64>,
-                #[serde(default)]
-                create: bool,
-                idempotency_key: Option<String>,
-                encoding: Option<api::Encoding>,
-            }
-
-            let b: AppendBody = super::deserialize_json(&data)?;
+            let b: api::AppendRequest =
+                super::parse_json(&data).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?;
             expect = expect.or(b.expect_seq);
             create |= b.create;
             key = one_idempotency_key(key, b.idempotency_key)?;
@@ -190,7 +178,7 @@ async fn append(
                 Some(e) => e,
                 None => encoding_param(&q)?,
             };
-            stream::parse_records(b.records, enc)?
+            stream::parse_records(&b.records, enc)?
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => stream::parse_lines(&data, true)?,
         "text/plain" => stream::parse_lines(&data, false)?,
@@ -700,7 +688,7 @@ mod tests {
             let (_, again) = append(&router, &t, &["a", "b"], Some("k")).await;
             assert_eq!(first["time"], again["time"]);
             assert_eq!((again["replayed"].clone(), again["count"].clone()), (json!(true), json!(1)));
-            let txn = json!({"ops": [{"op": "put", "key": "x", "value": "y"}], "idempotency_key": "t"}).to_string();
+            let txn = json!({"ops": [{"put": {"key": "x", "value": "y"}}], "idempotency_key": "t"}).to_string();
             assert_eq!(send(&router, &t, "POST", "/v1/dbs/logs/txn", &[], &txn).await.0, 200);
             assert_eq!(append(&router, &t, &["c"], Some("t")).await.0, 400, "a key used by another request");
             let ndjson = [("content-type", "application/x-ndjson")];
@@ -723,7 +711,7 @@ mod tests {
             assert_eq!(status, 400);
             let (status, _) = send(&router, &t, "GET", &format!("{S}/records?bogus=1"), &[], "").await;
             assert_eq!(status, 400, "unknown read parameters");
-            let read = json!({"ops": [{"op": "read_stream", "stream": "app", "max_bytes": 1}]}).to_string();
+            let read = json!({"ops": [{"read_stream": {"stream": "app", "max_bytes": 1}}]}).to_string();
             let (_, r) = send(&router, &t, "POST", "/v1/dbs/logs/txn", &[], &read).await;
             assert_eq!(r["results"][0]["records"].as_array().map(Vec::len), Some(1));
             for c in ["c1", "c2", "c3"] {

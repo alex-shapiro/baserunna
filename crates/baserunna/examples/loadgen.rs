@@ -141,9 +141,9 @@ fn build_request(http: &reqwest::Client, cfg: &Config, rng: &mut Rng, op: Op) ->
         Op::Put => http.put(format!("{base}/kv/{}", random_key(rng))).body(val(rng)),
         Op::Scan => http.get(format!("{base}/kv?prefix={}&limit=20", &random_key(rng)[..5])),
         Op::Txn => http.post(format!("{base}/txn")).json(&json!({"ops": [
-            {"op": "get", "key": random_key(rng)},
-            {"op": "increment", "key": "counter", "by": 1},
-            {"op": "put", "key": random_key(rng), "value": val(rng)},
+            {"get": {"key": random_key(rng)}},
+            {"increment": {"key": "counter", "by": 1}},
+            {"put": {"key": random_key(rng), "value": val(rng)}},
         ]})),
         Op::Append => http
             .post(format!("{base}/streams/events/records"))
@@ -283,7 +283,7 @@ async fn setup(http: &reqwest::Client, cfg: &Config) {
         for chunk in (0..cfg.keys_per_db).collect::<Vec<_>>().chunks(500) {
             let ops: Vec<Value> = chunk
                 .iter()
-                .map(|k| json!({"op": "put", "key": format!("k{k:06}"), "value": random_value(&mut rng, cfg.value_bytes)}))
+                .map(|k| json!({"put": {"key": format!("k{k:06}"), "value": random_value(&mut rng, cfg.value_bytes)}}))
                 .collect();
             let txn = http.post(format!("{base}/txn")).json(&json!({ "ops": ops }));
             send_with_retry(cfg, &format!("preload {db}"), txn, &[]).await;

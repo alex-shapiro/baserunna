@@ -24,17 +24,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use baserunna_api::{self as api, Body as _, Endpoint};
 use baserunna_storage::engine::{Committed, Consistency, Db, Txn};
+use baserunna_storage::ops::PARSED_JSON_MAX_BYTES;
 use baserunna_storage::timing;
 use baserunna_util::access::Access;
 use baserunna_util::error::{Error, Result};
-use baserunna_util::json::{parsed_size_estimate, reject_inexact_integers};
 use baserunna_util::log::{self, REQUEST_ID_HEADER};
 use baserunna_util::probe::{self, Probe};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,9 +50,6 @@ const BIND_BODY_MAX: usize = 1 << 30;
 
 /// Maximum request body size in bytes for routes that run metadata commands.
 pub(crate) const META_BODY_MAX: usize = 64 * 1024;
-
-/// Maximum estimated memory of a parsed JSON request body in bytes.
-const PARSED_JSON_MAX_BYTES: usize = 128 << 20;
 
 /// Reconstructs an [`Error`] from a JSON error response, falling back to `status`
 /// if the `error` object is missing.
@@ -149,13 +145,7 @@ where
         if <E::Body as api::Body>::CONTENT_TYPE.is_none() {
             return E::Body::decode(Bytes::new()).map(Req).map_err(Error::invalid);
         }
-        let text = read_json_text(req, state).await?;
-        let mut parsed_size = parsed_size_estimate(&text);
-        if parsed_size > PARSED_JSON_MAX_BYTES {
-            parsed_size -= write_data_size_estimate(&text);
-        }
-        check_parsed_size(parsed_size)?;
-        deserialize_json(&text).map(Req)
+        JsonBody::<E::Body>::from_request(req, state).await.map(|b| Req(b.0))
     }
 }
 
@@ -216,71 +206,19 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     type Rejection = Error;
 
     async fn from_request(req: Request, state: &S) -> Result<Self> {
-        parse_json(&read_json_text(req, state).await?).map(JsonBody)
+        let b = Bytes::from_request(req, state).await.map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("request body too large".into()),
+            _ => Error::invalid(format!("could not read body: {e}")),
+        })?;
+        let b: &[u8] = if b.iter().all(|c| c.is_ascii_whitespace()) { b"{}" } else { &b };
+        parse_json(b).map(JsonBody).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))
     }
 }
 
-/// Reads a request body and returns `{}` if the body is empty.
-async fn read_json_text<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes> {
-    let text = Bytes::from_request(req, state).await.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => Error::TooLarge("request body too large".into()),
-        _ => Error::invalid(format!("could not read body: {e}")),
-    })?;
-    Ok(if text.iter().all(|c| c.is_ascii_whitespace()) { Bytes::from_static(b"{}") } else { text })
-}
-
-/// Returns the part of [`parsed_size_estimate`] for the rows, records, and events that a
-/// transaction writes. The server keeps these fields as text.
-fn write_data_size_estimate(text: &[u8]) -> usize {
-    #[derive(Deserialize)]
-    struct OpsBody<'a> {
-        #[serde(borrow)]
-        ops: Vec<OpData<'a>>,
-    }
-
-    #[derive(Deserialize)]
-    struct OpData<'a> {
-        op: &'a str,
-        #[serde(alias = "row", alias = "rows", alias = "set", alias = "records")]
-        data: Option<&'a RawValue>,
-    }
-
-    let ops = serde_json::from_slice::<OpsBody>(text).map(|body| body.ops).unwrap_or_default();
-    let data = ops
-        .iter()
-        .filter(|op| {
-            matches!(op.op, "insert_row" | "upsert_row" | "update_row" | "update_rows" | "append" | "insert_events")
-        })
-        .filter_map(|op| op.data);
-    data.map(|data| parsed_size_estimate(data.get().as_bytes())).sum()
-}
-
-fn check_parsed_size(parsed_size: usize) -> Result<()> {
-    if parsed_size > PARSED_JSON_MAX_BYTES {
-        return Err(Error::TooLarge(format!(
-            "the JSON body needs about {} MiB of memory after parsing, more than the limit of {} MiB; \
-             split it into smaller requests",
-            parsed_size.div_ceil(1 << 20),
-            PARSED_JSON_MAX_BYTES >> 20
-        )));
-    }
-    Ok(())
-}
-
-/// Deserializes `text` as JSON. Rejects out-of-range integer literals and text that needs too
-/// much memory.
-pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> Result<T> {
-    check_parsed_size(parsed_size_estimate(text))?;
-    deserialize_json(text)
-}
-
-/// Deserializes `text` as JSON and rejects out-of-range integer literals.
-///
-/// Use [`parse_json`] if `T` contains JSON values, because this function does not limit memory.
-fn deserialize_json<'a, T: Deserialize<'a>>(text: &'a [u8]) -> Result<T> {
-    reject_inexact_integers(text)
-        .and_then(|()| serde_json::from_slice(text).map_err(|e| e.to_string()))
-        .map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))
+/// Deserializes `text` as JSON after rejecting out-of-range integer literals.
+pub(crate) fn parse_json<T: DeserializeOwned>(text: &[u8]) -> std::result::Result<T, String> {
+    baserunna_util::json::reject_inexact_integers(text)?;
+    serde_json::from_slice(text).map_err(|e| e.to_string())
 }
 
 /// Extracts a bearer token or session cookie from `headers`.
@@ -1155,7 +1093,7 @@ async fn healthz(State(node): State<Arc<Node>>) -> Response {
 async fn limits(State(node): State<Arc<Node>>, _: Req<api::GetLimits>) -> Result<Reply<api::GetLimits>> {
     let engine_cfg = &node.engine.shared.cfg;
     Ok(Reply::new(api::Limits {
-        txn_max_ops: baserunna_storage::ops::MAX_TXN_OPS as u64,
+        txn_max_ops: api::TXN_MAX_OPS as u64,
         txn_max_write_bytes: engine_cfg.txn_max_write_bytes as u64,
         txn_max_read_bytes: engine_cfg.txn_max_read_bytes as u64,
         txn_max_open_per_user: node.cfg.txns_per_user as u64,
@@ -1182,6 +1120,8 @@ pub fn router(node: Arc<Node>) -> Router {
     let db_routes = data::routes()
         .merge(streams::routes())
         .merge(events::routes())
+        .layer(DefaultBodyLimit::max(PARSED_JSON_MAX_BYTES))
+        .merge(data::write_routes())
         .route_layer(middleware::from_fn_with_state(node.clone(), db_routing));
     let internal = Router::new()
         .route("/internal/v1/meta", post(account::internal_meta).layer(DefaultBodyLimit::max(META_BODY_MAX)))
@@ -1199,7 +1139,7 @@ pub fn router(node: Arc<Node>) -> Router {
         .merge(meta_routes)
         .merge(db_routes)
         .merge(internal)
-        .merge(crate::console::routes())
+        .merge(crate::console::routes().layer(DefaultBodyLimit::max(PARSED_JSON_MAX_BYTES)))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(node.clone(), dedup_forwarded))
         .layer(middleware::from_fn_with_state(node.clone(), tag_client))

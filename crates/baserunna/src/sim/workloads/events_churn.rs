@@ -247,7 +247,7 @@ async fn inserter(c: Client, w: Shared, base: i64, steps: usize, transactional: 
         let uids: Vec<String> = evs.iter().map(|e| e.0.clone()).collect();
         w.lock().evs.extend(evs);
         let (path, body, ndjson) = if transactional {
-            (format!("{DB}/txn"), json!({"ops": [{"op": "insert_events", "table": "churn", "rows": rows}]}), false)
+            (format!("{DB}/txn"), json!({"ops": [{"insert_events": {"table": "churn", "rows": rows}}]}), false)
         } else {
             let nd = c.rng().chance(0.5);
             (format!("{TABLE}/rows"), if nd { json!(rows) } else { json!({"rows": rows}) }, nd)
@@ -288,8 +288,8 @@ async fn deleter(c: Client, w: Shared, steps: usize) -> Result<(), String> {
                 false => (0..1 + r.usize(4)).map(|_| acked[r.usize(acked.len())].clone()).collect(),
             }
         };
-        let body = json!({"ops": [{"op": "delete_events", "table": "churn",
-            "where": {"col": "uid", "op": "in", "value": victims}}]});
+        let body = json!({"ops": [{"delete_events": {"table": "churn",
+            "where": {"col": "uid", "op": "in", "value": victims}}}]});
         let d = match settle(&c, &format!("{DB}/txn"), false, &body, &format!("{}-{step}", c.name)).await? {
             Settled::Done(j) => {
                 w.lock().observe(&j);

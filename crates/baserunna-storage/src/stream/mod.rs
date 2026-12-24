@@ -9,13 +9,14 @@ use crate::catalog::names_page;
 use crate::engine::stream::{self as es, StreamIter};
 use crate::engine::{KeyRange, Record, Retention, Seek, StreamOp, StreamState, Txn, Value};
 use crate::ops::EncodingExt;
+use baserunna_api::json::{array_items, split_values};
 use baserunna_api::{self as api, b64};
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
-use baserunna_util::json;
+use baserunna_util::json::{compact, reject_inexact_integers};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -119,7 +120,7 @@ impl Body {
 
     /// Validates JSON `text` and stores it without whitespace.
     pub fn json(text: &str) -> Result<Body> {
-        let data = json::compact(text).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+        let data = compact(text).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
         Ok(Body { json: true, headers: Vec::new(), data: Bytes::from(data) })
     }
 
@@ -164,17 +165,15 @@ impl Body {
     }
 }
 
-/// Parses a JSON array of [`api::NewRecord`] one record at a time.
+/// Parses the JSON text of an array of [`api::NewRecord`], one record at a time.
 pub fn parse_records(records: &RawValue, enc: api::Encoding) -> Result<Vec<Body>> {
-    let items = json::array_items(records, "records")?;
+    let records = array_items(records).ok_or_else(|| Error::invalid("records must be an array"))?;
     let mut out = Vec::new();
-    for (i, record) in json::split_values(items).enumerate() {
+    for (i, record) in split_values(records).enumerate() {
         check_record_count(i + 1)?;
-        let body = record.map_err(|e| Error::invalid(e.to_string())).and_then(|text| record_body(text.get(), enc));
-        out.push(body.map_err(|e| match e {
-            Error::InvalidArgument(m) => Error::invalid(format!("record {i}: {m}")),
-            e => e,
-        })?);
+        let record = record.and_then(|text| serde_json::from_str(text.get()));
+        let body = record.map_err(|e| Error::invalid(e.to_string())).and_then(|r| record_body(r, enc));
+        out.push(body.map_err(|e| Error::invalid(format!("record {i}: {}", e.message())))?);
     }
     Ok(out)
 }
@@ -186,24 +185,8 @@ fn check_record_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-/// Validates and encodes the JSON text of an [`api::NewRecord`] into a stored [`Body`].
-fn record_body(text: &str, enc: api::Encoding) -> Result<Body> {
-    /// Reads JSON `null` as a value instead of an absent field.
-    fn present<'a, D: Deserializer<'a>>(field: D) -> std::result::Result<Option<&'a RawValue>, D::Error> {
-        <&RawValue>::deserialize(field).map(Some)
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct RecordFields<'a> {
-        value: Option<String>,
-        #[serde(borrow, default, deserialize_with = "present")]
-        json: Option<&'a RawValue>,
-        #[serde(default)]
-        headers: BTreeMap<String, String>,
-    }
-
-    let r: RecordFields = serde_json::from_str(text).map_err(|e| Error::invalid(e.to_string()))?;
+/// Validates and encodes [`api::NewRecord`] into a stored [`Body`].
+fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
     let mut b = match (r.value, r.json) {
         (Some(v), None) => Body::text(enc.decode(&v, "value")?),
         (None, Some(j)) => Body::json(j.get())?,
@@ -237,14 +220,13 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
             continue;
         }
         check_record_count(out.len() + 1)?;
-        let slice = data.slice(at..at + line.len());
         if json {
             let invalid = |e: String| Error::invalid(format!("line {}: {e}", i + 1));
-            json::reject_inexact_integers(line).map_err(invalid)?;
+            reject_inexact_integers(line).map_err(invalid)?;
             let text = std::str::from_utf8(line).map_err(|e| invalid(e.to_string()))?;
             out.push(Body::json(text).map_err(|e| invalid(e.message()))?);
         } else {
-            out.push(Body::text(slice));
+            out.push(Body::text(data.slice(at..at + line.len())));
         }
     }
     Ok(out)

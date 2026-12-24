@@ -124,7 +124,7 @@ async fn read_once(c: &Client, db: &str, key: usize, kind: ReadKind) -> Option<(
             }
         }
         ReadKind::Interactive { write } => {
-            let get = serde_json::json!({"op": "get", "key": format!("r{key}")});
+            let get = serde_json::json!({"get": {"key": format!("r{key}")}});
             let r = c
                 .call("POST", &format!("/v1/dbs/{db}/transactions"), Some(serde_json::json!({"ops": [get]})))
                 .await
@@ -134,7 +134,7 @@ async fn read_once(c: &Client, db: &str, key: usize, kind: ReadKind) -> Option<(
             }
             let id = r.json["txn_id"].as_str()?;
             let ops = if write {
-                vec![serde_json::json!({"op": "put", "key": format!("scratch-{}", c.name), "value": "x"})]
+                vec![serde_json::json!({"put": {"key": format!("scratch-{}", c.name), "value": "x"}})]
             } else {
                 vec![]
             };
@@ -150,9 +150,9 @@ async fn read_once(c: &Client, db: &str, key: usize, kind: ReadKind) -> Option<(
             }
         }
         ReadKind::ReadOnlyTxn | ReadKind::ReadWriteTxn => {
-            let mut ops = vec![serde_json::json!({"op": "get", "key": format!("r{key}")})];
+            let mut ops = vec![serde_json::json!({"get": {"key": format!("r{key}")}})];
             if matches!(kind, ReadKind::ReadWriteTxn) {
-                ops.push(serde_json::json!({"op": "put", "key": format!("scratch-{}", c.name), "value": "x"}));
+                ops.push(serde_json::json!({"put": {"key": format!("scratch-{}", c.name), "value": "x"}}));
             }
             let r = c.call("POST", &format!("/v1/dbs/{db}/txn"), Some(serde_json::json!({ "ops": ops }))).await.ok()?;
             if r.status != 200 {

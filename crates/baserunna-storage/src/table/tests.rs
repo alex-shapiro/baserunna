@@ -8,18 +8,6 @@ use baserunna_util::rng::Rng;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-async fn update_where(
-    txn: &mut Txn,
-    blobs: &BlobResolver<'_>,
-    table: &str,
-    sel: &Selection,
-    set: &Json,
-    expiry: Expiry,
-    limit: Option<usize>,
-) -> Result<usize> {
-    super::update_where(txn, blobs, table, sel, &raw_json(set), expiry, limit).await
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct MRow {
     name: Option<String>,
@@ -227,7 +215,7 @@ async fn run(seed: u64, ops: &[Op]) -> Result<(), String> {
                         Ok(score) => json!({"score": score}),
                         Err(n) => json!({"name": n}),
                     };
-                    let r = update_where(&mut t, &blobs, "t", &sel, &set_json, Expiry::Keep, *limit).await;
+                    let r = update_where(&mut t, &blobs, "t", &sel, &raw_json(&set_json), Expiry::Keep, *limit).await;
                     let mut chosen: Vec<(i64, i64)> = work
                         .iter()
                         .filter(|(_, m)| m.tag == *g && m.score >= *min)
@@ -1423,7 +1411,9 @@ fn rows_expire_with_their_index_entries() {
             .unwrap();
         let all = Selection::default();
         assert_eq!(
-            update_where(&mut t, &blobs, "people", &all, &json!({"age": 9}), Expiry::Keep, None).await.unwrap(),
+            update_where(&mut t, &blobs, "people", &all, &raw_json(&json!({"age": 9})), Expiry::Keep, None)
+                .await
+                .unwrap(),
             2
         );
         db.commit(t.into_request()).await.unwrap();
@@ -1459,20 +1449,33 @@ fn batch_row_operations() {
         let sel = |v: Json| -> Selection { serde_json::from_value(v).unwrap() };
         let mut t = begin(&db).await;
         for set in [json!({"id": 1}), json!({"nope": 1}), json!({"age": "x"}), json!([1])] {
-            let r = update_where(&mut t, &blobs, "people", &sel(json!({"eq": [-1]})), &set, Expiry::Keep, None).await;
+            let r =
+                update_where(&mut t, &blobs, "people", &sel(json!({"eq": [-1]})), &raw_json(&set), Expiry::Keep, None)
+                    .await;
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
         }
-        let r = update_where(&mut t, &blobs, "people", &sel(json!({"index": "nope"})), &json!({}), Expiry::Keep, None)
-            .await;
+        let r = update_where(
+            &mut t,
+            &blobs,
+            "people",
+            &sel(json!({"index": "nope"})),
+            &raw_json(&json!({})),
+            Expiry::Keep,
+            None,
+        )
+        .await;
         assert!(matches!(r, Err(Error::NotFound(_))), "{r:?}");
         let by_age = sel(json!({"index": "by_age", "range": {"gte": 1}}));
-        let n =
-            update_where(&mut t, &blobs, "people", &by_age, &json!({"age": 7}), Expiry::Keep, Some(6)).await.unwrap();
+        let n = update_where(&mut t, &blobs, "people", &by_age, &raw_json(&json!({"age": 7})), Expiry::Keep, Some(6))
+            .await
+            .unwrap();
         assert_eq!(n, 6);
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         assert_eq!(
-            update_where(&mut t, &blobs, "people", &by_age, &json!({"age": 8}), Expiry::Keep, Some(3)).await.unwrap(),
+            update_where(&mut t, &blobs, "people", &by_age, &raw_json(&json!({"age": 8})), Expiry::Keep, Some(3))
+                .await
+                .unwrap(),
             3
         );
         db.commit(t.into_request()).await.unwrap();
@@ -1491,15 +1494,23 @@ fn batch_row_operations() {
             &blobs,
             "people",
             &sel(json!({"range": {"lt": 2}})),
-            &json!({"email": "same"}),
+            &raw_json(&json!({"email": "same"})),
             Expiry::Keep,
             None,
         )
         .await;
         assert!(matches!(dup, Err(Error::AlreadyExists(_))), "{dup:?}");
         let mut t = begin(&db).await;
-        let big =
-            update_where(&mut t, &blobs, "people", &Selection::default(), &json!({"age": 1}), Expiry::Keep, None).await;
+        let big = update_where(
+            &mut t,
+            &blobs,
+            "people",
+            &Selection::default(),
+            &raw_json(&json!({"age": 1})),
+            Expiry::Keep,
+            None,
+        )
+        .await;
         assert!(matches!(big, Err(Error::TooLarge(_))), "{big:?}");
         let mut t = begin(&db).await;
         assert_eq!(

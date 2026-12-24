@@ -61,22 +61,21 @@ async fn writer(c: Client, log: Log, steps: usize) -> Result<(), String> {
             0..=4 => {
                 let value = format!("v{step}");
                 let ttl = c.rng().chance(0.3);
-                let mut op = json!({"op": "put", "key": k, "value": value});
+                let mut op = json!({"put": {"key": k, "value": value}});
                 if ttl {
-                    op["ttl_ms"] = json!(500 + c.rng().below(3_000));
+                    op["put"]["ttl_ms"] = json!(500 + c.rng().below(3_000));
                 }
                 (json!([op]), vec![Write::Put { key: k, value, ttl }])
             }
-            5 | 6 => (json!([{"op": "delete", "key": k}]), vec![Write::Delete(k)]),
+            5 | 6 => (json!([{"delete": {"key": k}}]), vec![Write::Delete(k)]),
             7 | 8 => {
-                let ops: Vec<Json> = (0..8)
-                    .map(|i| json!({"op": "put", "key": format!("r/{i}"), "value": format!("r{step}")}))
-                    .collect();
+                let ops: Vec<Json> =
+                    (0..8).map(|i| json!({"put": {"key": format!("r/{i}"), "value": format!("r{step}")}})).collect();
                 let writes =
                     (0..8).map(|i| Write::Put { key: format!("r/{i}"), value: format!("r{step}"), ttl: false });
                 (Json::Array(ops), writes.collect())
             }
-            _ => (json!([{"op": "delete_range", "prefix": "r/"}]), vec![Write::DeleteRange("r/".into())]),
+            _ => (json!([{"delete_range": {"prefix": "r/"}}]), vec![Write::DeleteRange("r/".into())]),
         };
         let (v, maybe_twice) = commit(&c, ops, &format!("w{step}")).await?;
         // Because there is a single writer, any earlier application of this step
@@ -266,7 +265,7 @@ pub async fn run(sim: Arc<Sim>, steps: usize, chaos: bool) -> Result<(), String>
         watcher.c.pause(100).await;
     }
     let last = Write::Put { key: "last".into(), value: "last".into(), ttl: false };
-    let (last_version, _) = commit(&watcher.c, json!([{"op": "put", "key": "last", "value": "last"}]), "last").await?;
+    let (last_version, _) = commit(&watcher.c, json!([{"put": {"key": "last", "value": "last"}}]), "last").await?;
     log.lock().insert(last_version, vec![last]);
     // Wait for all TTL entries to expire before comparing state.
     watcher.c.pause(4_000 + eps).await;

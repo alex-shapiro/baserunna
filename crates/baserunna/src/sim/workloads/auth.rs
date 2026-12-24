@@ -91,9 +91,8 @@ pub async fn run(sim: Arc<Sim>) -> Result<(), String> {
     let ro_id = r.json["api_key"]["id"].as_str().unwrap_or_default().to_string();
     expect(ro.call_retry("GET", "/v1/dbs/private/kv/secret", None).await.status == 200, "ro key read")?;
     expect(ro.call_retry("PUT", "/v1/dbs/private/kv/x", None).await.status == 403, "ro key wrote")?;
-    let r = ro
-        .call_retry("POST", "/v1/dbs/private/txn", Some(json!({"ops": [{"op": "put", "key": "k", "value": "v"}]})))
-        .await;
+    let r =
+        ro.call_retry("POST", "/v1/dbs/private/txn", Some(json!({"ops": [{"put": {"key": "k", "value": "v"}}]}))).await;
     expect(r.status == 403, "ro key txn write")?;
     expect(ro.call_retry("GET", "/v1/dbs/shared/kv/x", None).await.status == 403, "scoped key reached other db")?;
     let l = ro.call_retry("GET", "/v1/dbs", None).await;

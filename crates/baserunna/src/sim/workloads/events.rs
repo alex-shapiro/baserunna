@@ -169,8 +169,8 @@ async fn inserter(c: Client, w: Shared, base: i64, steps: usize, transactional: 
             Some((d, p)) => (
                 format!("{DB}/txn"),
                 json!({"ops": [
-                    {"op": "insert_events", "table": "e", "rows": rows},
-                    {"op": "upsert_row", "table": "persons", "row": {"distinct_id": d, "person_id": p}},
+                    {"insert_events": {"table": "e", "rows": rows}},
+                    {"upsert_row": {"table": "persons", "row": {"distinct_id": d, "person_id": p}}},
                 ]}),
                 false,
             ),
@@ -222,7 +222,7 @@ async fn filter_delete(c: &Client, w: &Shared, base: i64, step: usize) -> Result
         };
         (from, to, filter)
     };
-    let body = json!({"ops": [{"op": "delete_events", "table": "e", "from": from, "to": to, "where": filter}]});
+    let body = json!({"ops": [{"delete_events": {"table": "e", "from": from, "to": to, "where": filter}}]});
     let write = Write::DeleteWhere(from, to, filter);
     match settle(c, &format!("{DB}/txn"), false, &body, &format!("{}-w{step}", c.name)).await? {
         Settled::Done(j) => {
@@ -264,7 +264,8 @@ async fn deleter(c: Client, w: Shared, base: i64, steps: usize, filters: bool) -
         if victims.is_empty() {
             continue;
         }
-        let body = json!({"ops": [{"op": "delete_events", "table": "e", "where": {"col": "uid", "op": "in", "value": victims}}]});
+        let body =
+            json!({"ops": [{"delete_events": {"table": "e", "where": {"col": "uid", "op": "in", "value": victims}}}]});
         match settle(&c, &format!("{DB}/txn"), false, &body, &format!("{}-{step}", c.name)).await? {
             Settled::Done(j) => {
                 let v = j["version"].as_u64().ok_or(format!("{}: missing version in {j}", c.name))?;
@@ -841,7 +842,7 @@ async fn tour(c: &Client) -> Result<(), String> {
     if r.status != 201 && r.status != 200 {
         return Err(format!("tour insert: {} {}", r.status, r.json));
     }
-    let del = json!({"ops": [{"op": "delete_events", "table": "tour", "where": {"col": "n", "op": "ge", "value": 2}}],
+    let del = json!({"ops": [{"delete_events": {"table": "tour", "where": {"col": "n", "op": "ge", "value": 2}}}],
         "idempotency_key": "tour-delete"});
     let r = c.call_settled("POST", &format!("{DB}/txn"), Some(del)).await;
     expect(&r, 200, "delete in transaction")?;

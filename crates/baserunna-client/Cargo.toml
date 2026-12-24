@@ -14,7 +14,7 @@ baserunna-api.workspace = true
 bytes.workspace = true
 http.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 reqwest = { workspace = true, features = ["rustls"], optional = true }
 

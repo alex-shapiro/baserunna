@@ -66,7 +66,7 @@ async fn requests_include_endpoint_route_method_token_and_body() {
     assert_eq!(r.headers()["authorization"], "Bearer t");
     assert_eq!(r.headers()["content-type"], "application/json");
     let body: serde_json::Value = serde_json::from_slice(r.body()).unwrap();
-    let want = serde_json::json!({"ops": [{"op": "put", "key": "aw==", "value": "dg=="}], "encoding": "base64", "idempotency_key": "key-1"});
+    let want = serde_json::json!({"ops": [{"put": {"key": "aw==", "value": "dg=="}}], "encoding": "base64", "idempotency_key": "key-1"});
     assert_eq!(body, want);
 }
 
@@ -471,34 +471,34 @@ fn row_and_stream_ops_match_wire_format() {
     let cases = [
         (
             Op::insert_expiring(&row, Duration::from_millis(1500)),
-            json!({"op": "insert_row", "table": "things", "row": {"id": "a", "n": 1}, "ttl_ms": 1500}),
+            json!({"insert_row": {"table": "things", "row": {"id": "a", "n": 1}, "ttl_ms": 1500}}),
         ),
         (
             Op::insert_expiring(&row, Duration::ZERO),
-            json!({"op": "insert_row", "table": "things", "row": {"id": "a", "n": 1}, "ttl_ms": 1}),
+            json!({"insert_row": {"table": "things", "row": {"id": "a", "n": 1}, "ttl_ms": 1}}),
         ),
-        (Op::get_row::<Thing>("a"), json!({"op": "get_row", "table": "things", "pk": "a"})),
-        (Op::get_row::<Thing>(["a", "b"]), json!({"op": "get_row", "table": "things", "pk": ["a", "b"]})),
+        (Op::get_row::<Thing>("a"), json!({"get_row": {"table": "things", "pk": "a"}})),
+        (Op::get_row::<Thing>(["a", "b"]), json!({"get_row": {"table": "things", "pk": ["a", "b"]}})),
         (
             Op::update::<Thing>("a", &json!({"n": 2})),
-            json!({"op": "update_row", "table": "things", "pk": "a", "set": {"n": 2}}),
+            json!({"update_row": {"table": "things", "pk": "a", "set": {"n": 2}}}),
         ),
-        (Op::delete_rows::<Thing>(["a"]), json!({"op": "delete_rows", "table": "things", "where": {"eq": ["a"]}})),
-        (Op::delete_rows::<Thing>("a"), json!({"op": "delete_rows", "table": "things", "where": {"eq": ["a"]}})),
-        (Op::query_all::<Thing>(), json!({"op": "query_rows", "table": "things", "limit": 1000})),
-        (Op::query::<Thing>(None::<&str>), json!({"op": "query_rows", "table": "things", "eq": [null], "limit": 1000})),
+        (Op::delete_rows::<Thing>(["a"]), json!({"delete_rows": {"table": "things", "where": {"eq": ["a"]}}})),
+        (Op::delete_rows::<Thing>("a"), json!({"delete_rows": {"table": "things", "where": {"eq": ["a"]}}})),
+        (Op::query_all::<Thing>(), json!({"query_rows": {"table": "things", "limit": 1000}})),
+        (Op::query::<Thing>(None::<&str>), json!({"query_rows": {"table": "things", "eq": [null], "limit": 1000}})),
         (
             Op::append("s", &[&row]),
-            json!({"op": "append", "stream": "s", "records": [{"json": {"id": "a", "n": 1}}], "create": true}),
+            json!({"append": {"stream": "s", "records": [{"json": {"id": "a", "n": 1}}], "create": true}}),
         ),
-        (Op::read_stream("s", 7), json!({"op": "read_stream", "stream": "s", "from_seq": 7, "limit": 1000})),
-        (Op::increment("k", -2), json!({"op": "increment", "key": "aw==", "by": -2})),
-        (Op::scan("a/"), json!({"op": "scan", "prefix": "YS8=", "limit": 1000})),
+        (Op::read_stream("s", 7), json!({"read_stream": {"stream": "s", "from_seq": 7, "limit": 1000}})),
+        (Op::increment("k", -2), json!({"increment": {"key": "aw==", "by": -2}})),
+        (Op::scan("a/"), json!({"scan": {"prefix": "YS8=", "limit": 1000}})),
     ];
     for (op, want) in cases {
         assert_eq!(wire(&op), want);
-        let back: api::TxnRequest = serde_json::from_str(&json!({"ops": [want]}).to_string()).unwrap();
-        assert_eq!(json!(back.ops), json!([op.to_api()]), "the server parses what the client sends");
+        let back: api::Op = serde_json::from_value(want).unwrap();
+        assert_eq!(json!(back), json!(op.to_api()), "the server parses what the client sends");
     }
     let writes = |op: Op| op.to_api().is_write();
     assert!(writes(Op::upsert(&row)) && !writes(Op::query_all::<Thing>()) && !writes(Op::read_stream("s", 0)));
@@ -510,26 +510,30 @@ fn next_page_follows_cursors_and_stream_positions() {
         OpResult::QueryRows(RowPage { table: "things".into(), rows: vec![], cursor: cursor.map(Into::into) })
     };
     let q = Op::query::<Thing>(["a"]);
-    assert_eq!(wire(&q.next_page(&rows(Some("c1"))).unwrap())["cursor"], "c1");
-    assert_eq!(q.next_page(&rows(None)), None);
+    assert_eq!(wire(&q.next_page(&rows(Some("c1"))).unwrap())["query_rows"]["cursor"], "c1");
+    assert!(q.next_page(&rows(None)).is_none());
     let scan = Op::scan("p");
     let page = OpResult::Scan(ScanPage { entries: vec![], cursor: Some("k".into()) });
-    assert_eq!(wire(&scan.next_page(&page).unwrap())["cursor"], "k");
+    assert_eq!(wire(&scan.next_page(&page).unwrap())["scan"]["cursor"], "k");
 
     let records = |next_seq, done| OpResult::ReadStream(RecordPage { records: vec![], next_seq, done });
     let s = Op::read_stream("s", 0);
-    assert_eq!(wire(&s.next_page(&records(7, false)).unwrap())["from_seq"], 7);
-    assert_eq!(s.next_page(&records(7, true)), None);
+    assert_eq!(wire(&s.next_page(&records(7, false)).unwrap())["read_stream"]["from_seq"], 7);
+    assert!(s.next_page(&records(7, true)).is_none());
     let tail = Op::ReadStream(api::ReadStream { stream: "s".into(), tail: Some(3), ..api::ReadStream::default() });
-    let next = wire(&tail.next_page(&records(9, false)).unwrap());
+    let next = wire(&tail.next_page(&records(9, false)).unwrap())["read_stream"].take();
     assert_eq!(
         (next["from_seq"].clone(), next.get("tail")),
         (serde_json::json!(9), None),
         "later pages start at a seq"
     );
     let back = Op::ReadStream(api::ReadStream { stream: "s".into(), reverse: true, ..api::ReadStream::default() });
-    assert_eq!(wire(&back.next_page(&records(4, false)).unwrap())["until_seq"], 4, "reverse reads page backward");
-    assert_eq!(Op::get("k").next_page(&rows(Some("c"))), None, "a non-paginated operation returns None");
+    assert_eq!(
+        wire(&back.next_page(&records(4, false)).unwrap())["read_stream"]["until_seq"],
+        4,
+        "reverse reads page backward"
+    );
+    assert!(Op::get("k").next_page(&rows(Some("c"))).is_none(), "a non-paginated operation returns None");
 }
 
 #[tokio::test(start_paused = true)]
@@ -574,11 +578,11 @@ async fn transaction_is_begun_on_first_run_and_committed_with_queued_writes() {
     assert_eq!((done.version, done.commit_id.as_str()), (2, "00000000000000c1"));
     let r = requests(&s);
     assert_eq!((r[0].0.as_str(), r[0].1.as_str()), ("POST", "/v1/dbs/s/transactions"));
-    assert_eq!(r[0].2["ops"][0]["op"], "get_row");
+    assert_eq!(r[0].2["ops"][0]["get_row"]["table"], "things");
     assert_eq!(r[0].2["encoding"], "base64");
     assert_eq!(r[1].1, "/v1/dbs/s/transactions/t1/ops");
     assert_eq!(r[2].1, "/v1/dbs/s/transactions/t1/commit");
-    assert_eq!(r[2].2["ops"][0]["op"], "delete_row", "queued writes are sent with the commit");
+    assert_eq!(r[2].2["ops"][0]["delete_row"]["table"], "things", "queued writes are sent with the commit");
     let routes: Vec<_> = s.requests.lock().iter().map(|r| r.extensions().get::<Route>().unwrap().0).collect();
     assert_eq!(routes, [api::BeginTxn::ROUTE, api::TxnOps::ROUTE, api::CommitTxn::ROUTE]);
 }

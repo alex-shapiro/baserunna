@@ -925,6 +925,17 @@ may have expired.
 
 ### 6.3 Ops
 
+An operation is a JSON object with one key, which is the name of the operation. The value contains the
+fields of the operation:
+
+```json
+{ "ops": [{ "get": { "key": "a" } }, { "insert_row": { "table": "t", "row": { "id": 1 } } }] }
+```
+
+The node keeps the JSON values of rows, records, events, row keys, and filters as text until it runs the
+operation. If one of these values is not valid, the operation fails. In an interactive transaction, the
+failure discards the uncommitted writes.
+
 Key operations:
 
 - `get`: key → `{found, value? | blob?, version?, expires_at?}`
@@ -1330,7 +1341,10 @@ Responses include the `x-request-id` header (§7).
 
 If a request JSON body contains an integer outside of the signed and unsigned 64-bit ranges, the request is rejected with `400`.
 
-If a JSON body needs more than an estimated 128 MiB of memory after parsing, the request is rejected with `413`. The estimate does not include the data that a request writes to rows, streams, and event tables, because the node keeps this JSON as text.
+A parsed JSON value can use more than 100 times the memory of its text. The node therefore limits the text of
+each row key, `where`, `eq`, `range`, `filter`, and event query to 512 KiB (`PARSED_JSON_MAX_BYTES`). It returns
+`413 too_large` for longer text. The same limit applies to the complete JSON body of a request that does not
+write rows, records, or events and does not run a transaction, and to a console form.
 
 Errors are returned as
 `{"error": {"code", "message", "retryable", "details"?}}`:

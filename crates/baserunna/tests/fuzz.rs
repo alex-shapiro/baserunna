@@ -120,17 +120,17 @@ fn seeds() -> Vec<(&'static str, &'static str, Value)> {
         (
             "POST",
             "/v1/dbs/fz/txn",
-            json!({"ops": [{"op": "put", "key": "a", "value": "1"}, {"op": "get", "key": "a"},
-            {"op": "scan", "prefix": "", "limit": 3}, {"op": "increment", "key": "n", "by": 2},
-            {"op": "check", "key": "a", "exists": true}, {"op": "delete_range", "prefix": "zz"},
-            {"op": "copy", "from": "a", "to": "b", "ttl_ms": 1000}]}),
+            json!({"ops": [{"put": {"key": "a", "value": "1"}}, {"get": {"key": "a"}},
+            {"scan": {"prefix": "", "limit": 3}}, {"increment": {"key": "n", "by": 2}},
+            {"check": {"key": "a", "exists": true}}, {"delete_range": {"prefix": "zz"}},
+            {"copy": {"from": "a", "to": "b", "ttl_ms": 1000}}]}),
         ),
-        ("POST", "/v1/dbs/fz/txn", json!({"ops": [{"op": "copy", "from": "missing", "to": "c"}]})),
+        ("POST", "/v1/dbs/fz/txn", json!({"ops": [{"copy": {"from": "missing", "to": "c"}}]})),
         (
             "POST",
             "/v1/dbs/fz/txn",
-            json!({"ops": [{"op": "query_rows", "table": "t", "index": "by_name", "eq": ["x"],
-            "range": {"gte": 1}, "filter": {"col": "n", "op": "gt", "value": 1}, "limit": 5}], "encoding": "base64"}),
+            json!({"ops": [{"query_rows": {"table": "t", "index": "by_name", "eq": ["x"],
+            "range": {"gte": 1}, "filter": {"col": "n", "op": "gt", "value": 1}, "limit": 5}}], "encoding": "base64"}),
         ),
         (
             "POST",
@@ -151,10 +151,10 @@ fn seeds() -> Vec<(&'static str, &'static str, Value)> {
         (
             "POST",
             "/v1/dbs/fz/txn",
-            json!({"ops": [{"op": "put", "key": "e", "value": "1", "ttl_ms": 1000},
-            {"op": "upsert_row", "table": "t", "row": {"id": 9, "name": "z"}, "ttl_ms": 5000},
-            {"op": "update_rows", "table": "t", "where": {"index": "by_name", "range": {"gte": "a"}}, "set": {"n": 1}},
-            {"op": "delete_rows", "table": "t", "where": {"filter": {"not": {"col": "n", "op": "exists"}}}, "limit": 3}]}),
+            json!({"ops": [{"put": {"key": "e", "value": "1", "ttl_ms": 1000}},
+            {"upsert_row": {"table": "t", "row": {"id": 9, "name": "z"}, "ttl_ms": 5000}},
+            {"update_rows": {"table": "t", "where": {"index": "by_name", "range": {"gte": "a"}}, "set": {"n": 1}}},
+            {"delete_rows": {"table": "t", "where": {"filter": {"not": {"col": "n", "op": "exists"}}}, "limit": 3}}]}),
         ),
         ("POST", "/v1/dbs/fz/tables/t/rows/get", json!({"pk": [1]})),
         ("POST", "/v1/dbs/fz/transactions", json!({"isolation": "snapshot"})),
@@ -166,7 +166,7 @@ fn seeds() -> Vec<(&'static str, &'static str, Value)> {
         ("POST", "/v1/orgs/fz-org/members", json!({"email": "nobody@z.io", "role": "writer"})),
         ("POST", "/v1/orgs/fz-org/members/nobody", json!({"role": "admin"})),
         ("POST", "/v1/dbs", json!({"name": "d2", "org": "fz-org"})),
-        ("POST", "/v1/dbs/fz-org.d/txn", json!({"ops": [{"op": "put", "key": "a", "value": "1"}]})),
+        ("POST", "/v1/dbs/fz-org.d/txn", json!({"ops": [{"put": {"key": "a", "value": "1"}}]})),
         ("POST", "/v1/me/password", json!({"current_password": "not-the-password", "new_password": "password-new"})),
         ("POST", "/v1/auth/password-reset", json!({"email": "f@z.io"})),
         ("POST", "/v1/auth/password-reset/confirm", json!({"token": "AAAA", "password": "password-new"})),
@@ -225,18 +225,18 @@ fn seeds() -> Vec<(&'static str, &'static str, Value)> {
         (
             "POST",
             "/v1/dbs/fz/txn",
-            json!({"ops": [{"op": "insert_events", "table": "e", "rows": [{"kind": "c", "n": 3}]},
-            {"op": "query_events", "table": "e", "from": 0, "to": 9_000_000_000_000i64, "aggregates": {"n": {"fn": "count"}}},
-            {"op": "delete_events", "table": "e", "where": {"col": "kind", "op": "eq", "value": "zz"}}]}),
+            json!({"ops": [{"insert_events": {"table": "e", "rows": [{"kind": "c", "n": 3}]}},
+            {"query_events": {"table": "e", "from": 0, "to": 9_000_000_000_000i64, "aggregates": {"n": {"fn": "count"}}}},
+            {"delete_events": {"table": "e", "where": {"col": "kind", "op": "eq", "value": "zz"}}}]}),
         ),
         (
             "POST",
             "/v1/dbs/fz/txn",
-            json!({"ops": [{"op": "append", "stream": "s", "records": [{"value": "y"}], "expect_seq": 1},
-            {"op": "read_stream", "stream": "s", "tail": 3, "filter": {"field": "n", "op": "gt", "value": 1}},
-            {"op": "stream_info", "stream": "s"}, {"op": "trim_stream", "stream": "s", "before_seq": 1},
-            {"op": "set_consumer", "stream": "s", "consumer": "c", "seq": 1},
-            {"op": "get_consumer", "stream": "s", "consumer": "c"}]}),
+            json!({"ops": [{"append": {"stream": "s", "records": [{"value": "y"}], "expect_seq": 1}},
+            {"read_stream": {"stream": "s", "tail": 3, "filter": {"field": "n", "op": "gt", "value": 1}}},
+            {"stream_info": {"stream": "s"}}, {"trim_stream": {"stream": "s", "before_seq": 1}},
+            {"set_consumer": {"stream": "s", "consumer": "c", "seq": 1}},
+            {"get_consumer": {"stream": "s", "consumer": "c"}}]}),
         ),
     ]
 }
@@ -423,7 +423,7 @@ fn fuzz_http_api() {
         if ok * 10 < iters {
             return Err(format!("too few successful fuzz requests: {hist:?}"));
         }
-        let r = c.call_retry("POST", "/v1/dbs/fz/txn", Some(json!({"ops": [{"op": "get", "key": "a"}]}))).await;
+        let r = c.call_retry("POST", "/v1/dbs/fz/txn", Some(json!({"ops": [{"get": {"key": "a"}}]}))).await;
         if r.status != 200 {
             return Err(format!("service broken after fuzzing: {}", r.json));
         }

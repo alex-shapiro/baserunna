@@ -631,7 +631,7 @@ async fn events(w: &mut World, out: &mut Vec<Measurement>) {
     };
     let txn = |i: usize| {
         let rows: Vec<Json> = (0..10).map(|j| event(i * 10 + j)).collect();
-        Bytes::from(json!({"ops": [{"op": "insert_events", "table": "e", "rows": rows}]}).to_string())
+        Bytes::from(json!({"ops": [{"insert_events": {"table": "e", "rows": rows}}]}).to_string())
     };
     assert_eq!(w.call(0, "POST", "/v1/dbs/analytics/txn", &t, txn(0)).await.status, 200);
     let r = Recorder::start(s, &id);

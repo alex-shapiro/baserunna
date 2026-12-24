@@ -121,7 +121,7 @@ async fn writer(c: Client, rounds: usize, written: Arc<Mutex<Written>>) -> Resul
 
 async fn copy(c: &Client, from: u64, to: u64, written: &Mutex<Written>) -> Result<(), String> {
     written.lock().copied_from.entry(to).or_default().insert(from);
-    let body = json!({"ops": [{"op": "copy", "from": key_name(from), "to": key_name(to)}]});
+    let body = json!({"ops": [{"copy": {"from": key_name(from), "to": key_name(to)}}]});
     let r = c.call_settled("POST", &format!("{BASE}/txn"), Some(body)).await;
     match r.status {
         200 | 412 => Ok(()),
@@ -219,7 +219,7 @@ async fn reader(
 
 async fn small_read(c: &Client, k: u64, written: &Mutex<Written>, stats: &Stats) -> Result<(), String> {
     let key = key_name(k);
-    let body = json!({"ops": [{"op": "get", "key": b64::encode(key.as_bytes())}], "encoding": "base64"});
+    let body = json!({"ops": [{"get": {"key": b64::encode(key.as_bytes())}}], "encoding": "base64"});
     let Ok(r) = c.post(&format!("{BASE}/txn"), body).await else { return Ok(()) };
     match r.status {
         200 => {
@@ -289,7 +289,7 @@ pub async fn run(sim: Arc<Sim>, writers: usize, readers: usize, rounds: usize, c
     super::settle(&sim, phase).await;
     let e = &sim.cfg.engine;
     sim.sleep(e.orphan_grace_ms + e.gc_grace_ms + 2 * e.sweep_interval_ms).await;
-    let body = json!({"ops": [{"op": "put", "key": "touch", "value": "1"}], "idempotency_key": "gc-touch"});
+    let body = json!({"ops": [{"put": {"key": "touch", "value": "1"}}], "idempotency_key": "gc-touch"});
     owner.call_settled("POST", &format!("{BASE}/txn"), Some(body)).await;
     sim.sleep(e.gc_grace_ms + 5_000).await;
     for k in 0..2 * KEYS {

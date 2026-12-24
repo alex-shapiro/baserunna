@@ -83,13 +83,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_messages("bob receives ", &waiter.await??)?;
 
     step(3, "Post only if you have seen the latest message (expect_seq)");
-    let record = |m: Message| api::NewRecord { json: Some(json!(m)), ..Default::default() };
-    let reply =
-        api::AppendRequest { records: vec![record(Message::new("cyd", "replying to #2"))], ..Default::default() };
+    let records = |m: Message| api::raw_json(&json!([{"json": m}]));
+    let reply = api::AppendRequest { records: records(Message::new("cyd", "replying to #2")), ..Default::default() };
     let r = db.append_records("room:general", &reply).await?;
     println!("    cyd posted #{}", r.first_seq);
     let stale = api::AppendRequest {
-        records: vec![record(Message::new("bob", "replying to #3"))],
+        records: records(Message::new("bob", "replying to #3")),
         expect_seq: Some(4),
         ..Default::default()
     };

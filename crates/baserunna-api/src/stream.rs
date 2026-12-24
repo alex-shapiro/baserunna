@@ -1,13 +1,14 @@
 //! Stream endpoints and types.
 
 use crate::{
-    Body, Consistency, Encoding, Endpoint, NewRecord, NoBody, StreamRecord, StreamState, fill_route, is_false,
-    json_body, with_query,
+    Body, Consistency, Encoding, Endpoint, NoBody, StreamRecord, StreamState, fill_route, is_false, json_body,
+    with_query,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 /// `GET /v1/dbs/{db}/streams`.
 #[derive(Clone, Debug)]
@@ -246,10 +247,11 @@ pub struct Consumer {
     pub updated_at: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppendRequest {
-    pub records: Vec<NewRecord>,
+    /// JSON text of an array of [`NewRecord`](crate::NewRecord).
+    pub records: Box<RawValue>,
     /// Expected sequence number of the first appended record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_seq: Option<u64>,

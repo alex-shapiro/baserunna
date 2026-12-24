@@ -223,7 +223,7 @@ impl KvModel {
                         true => bulk_key(&mut self.rng),
                         false => pick_key(&mut self.rng, &["a", "b", "c"]),
                     };
-                    ops.push(json!({"op": "get", "key": s(&k)}));
+                    ops.push(json!({"get": {"key": s(&k)}}));
                     let want = sim.get(&k);
                     expect.push(Box::new(move |g| {
                         match &want {
@@ -243,13 +243,13 @@ impl KvModel {
                 2 | 3 => {
                     let k = pick_key(&mut self.rng, &["a", "b"]);
                     let v = gen_value(&mut self.rng);
-                    ops.push(json!({"op": "put", "key": s(&k), "value": s(&v)}));
+                    ops.push(json!({"put": {"key": s(&k), "value": s(&v)}}));
                     sim.put(k, v);
                     expect.push(Box::new(|_| Ok(())));
                 }
                 4 => {
                     let k = pick_key(&mut self.rng, &["a", "b", "c"]);
-                    ops.push(json!({"op": "delete", "key": s(&k)}));
+                    ops.push(json!({"delete": {"key": s(&k)}}));
                     sim.delete(k);
                     expect.push(Box::new(|_| Ok(())));
                 }
@@ -257,7 +257,7 @@ impl KvModel {
                     let p = ["a/x", "b/", "c/", "a/", "b/y", "d/", "d/q"][self.rng.usize(7)];
                     let reverse = self.rng.chance(0.3);
                     let limit = 1 + self.rng.usize(5);
-                    ops.push(json!({"op": "scan", "prefix": p, "limit": limit, "reverse": reverse}));
+                    ops.push(json!({"scan": {"prefix": p, "limit": limit, "reverse": reverse}}));
                     let all = sim.scan(&prefix_range(p.as_bytes()), reverse);
                     expect.push(Box::new(move |g| {
                         let items = g["items"].as_array().ok_or(format!("{ctx}: missing items"))?;
@@ -284,7 +284,7 @@ impl KvModel {
                 }
                 6 => {
                     let p = ["a/x", "b/", "c/z", "a/y"][self.rng.usize(4)];
-                    ops.push(json!({"op": "delete_range", "prefix": p}));
+                    ops.push(json!({"delete_range": {"prefix": p}}));
                     sim.delete_range(prefix_range(p.as_bytes()));
                     expect.push(Box::new(|_| Ok(())));
                 }
@@ -294,21 +294,21 @@ impl KvModel {
                         let k = bulk_key(&mut self.rng);
                         let v: Vec<u8> =
                             (0..40 + self.rng.usize(160)).map(|_| b'a' + self.rng.below(26) as u8).collect();
-                        ops.push(json!({"op": "put", "key": s(&k), "value": s(&v)}));
+                        ops.push(json!({"put": {"key": s(&k), "value": s(&v)}}));
                         sim.put(k, v);
                         expect.push(Box::new(|_| Ok(())));
                     }
                 }
                 10 => {
                     let p = ["d/", "d/p", "d/q", "d/r", "d/q1"][self.rng.usize(5)];
-                    ops.push(json!({"op": "delete_range", "prefix": p}));
+                    ops.push(json!({"delete_range": {"prefix": p}}));
                     sim.delete_range(prefix_range(p.as_bytes()));
                     expect.push(Box::new(|_| Ok(())));
                 }
                 7 => {
                     let k = gen_key(&mut self.rng, "c");
                     let by = self.rng.range(0, 20) as i64 - 5;
-                    ops.push(json!({"op": "increment", "key": s(&k), "by": by}));
+                    ops.push(json!({"increment": {"key": s(&k), "by": by}}));
                     let cur: i64 = sim.get(&k).map(|(v, _)| s(&v).parse().unwrap_or(0)).unwrap_or(0);
                     let n = cur + by;
                     sim.put(k, n.to_string().into_bytes());
@@ -326,18 +326,18 @@ impl KvModel {
                     let (op, holds) = match self.rng.below(3) {
                         0 => {
                             let e = if truthful { cur.is_some() } else { cur.is_none() };
-                            (json!({"op": "check", "key": s(&k), "exists": e}), truthful)
+                            (json!({"check": {"key": s(&k), "exists": e}}), truthful)
                         }
                         1 => match &cur {
                             Some((_, Some(ver))) => {
                                 let v = if truthful { *ver } else { *ver + 1000 };
-                                (json!({"op": "check", "key": s(&k), "version": v}), truthful)
+                                (json!({"check": {"key": s(&k), "version": v}}), truthful)
                             }
-                            _ => (json!({"op": "check", "key": s(&k), "version": 1_000_000}), false),
+                            _ => (json!({"check": {"key": s(&k), "version": 1_000_000}}), false),
                         },
                         _ => match &cur {
-                            Some((v, _)) if truthful => (json!({"op": "check", "key": s(&k), "value": s(v)}), true),
-                            _ => (json!({"op": "check", "key": s(&k), "value": "not-the-value"}), false),
+                            Some((v, _)) if truthful => (json!({"check": {"key": s(&k), "value": s(v)}}), true),
+                            _ => (json!({"check": {"key": s(&k), "value": "not-the-value"}}), false),
                         },
                     };
                     ops.push(op);
@@ -501,8 +501,8 @@ impl KvModel {
             let k2 = pick_key(&mut self.rng, &["a", "b"]);
             let want = sim.get(&k2);
             let ops = json!({"ops": [
-                {"op": "put", "key": s(&k), "value": s(&v)},
-                {"op": "get", "key": s(&k2)},
+                {"put": {"key": s(&k), "value": s(&v)}},
+                {"get": {"key": s(&k2)}},
             ]});
             sim.put(k.clone(), v.clone());
             let want = if k2 == k { Some((v.clone(), None)) } else { want };

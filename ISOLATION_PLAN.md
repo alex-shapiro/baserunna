@@ -85,7 +85,7 @@ Each PR adds a test to check that a request of size `N` uses at most
       copies in `memory_bound.rs`, `event_ingest_limits.rs`, and
       `event_query_limits.rs`.
 - [x] Keep rows and records as JSON text until the node writes them. Limit the
-      estimated memory of other parsed JSON request bodies. This PR covers part
+      size of the row keys and filters that the node parses. This PR covers part
       of the `TODO.md` item "Charge request parsing and bulk insert memory to
       `MemoryGate`".
 - [x] Stream-parse JSON request bodies for event rows. This PR covers another

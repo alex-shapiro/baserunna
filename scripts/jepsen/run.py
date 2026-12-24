@@ -297,12 +297,12 @@ def is_stream_key(key):
 
 def build_read_op(key):
     if is_stream_key(key):
-        return {"op": "read_stream", "stream": f"s{key}", "from_seq": 0, "limit": 1000}
-    return {"op": "get", "key": f"k{key}"}
+        return {"read_stream": {"stream": f"s{key}", "from_seq": 0, "limit": 1000}}
+    return {"get": {"key": f"k{key}"}}
 
 
 def build_append_op(key, value):
-    return {"op": "append", "stream": f"s{key}", "records": [{"value": str(value)}]}
+    return {"append": {"stream": f"s{key}", "records": [{"value": str(value)}]}}
 
 
 def parse_list(key, result):
@@ -393,7 +393,7 @@ def run_interactive_txn(port, token, ops):
             api_ops.append(build_append_op(op[1], op[2]))
         else:
             current_lists[op[1]].append(op[2])
-            api_ops.append({"op": "put", "key": f"k{op[1]}", "value": ",".join(map(str, current_lists[op[1]]))})
+            api_ops.append({"put": {"key": f"k{op[1]}", "value": ",".join(map(str, current_lists[op[1]]))}})
     try:
         status, body = send_http_request(port, "POST", f"{base}/{txn_id}/ops", {"ops": api_ops}, token)
     except UnknownOutcomeError as e:

@@ -457,7 +457,7 @@ async fn tables_section(s: &Session, db: &str, info: &DbInfo, q: &Fields, def: O
 }
 
 fn txn_section(s: &Session, db: &str, txn: Option<&str>, result: Option<&str>) -> String {
-    let txn = txn.unwrap_or(r#"{"ops": [{"op": "scan", "prefix": "", "limit": 10}]}"#);
+    let txn = txn.unwrap_or(r#"{"ops": [{"scan": {"prefix": "", "limit": 10}}]}"#);
     let result = result.map(|r| format!(r#"<h2>Result</h2><pre>{}</pre>"#, esc(r))).unwrap_or_default();
     format!(
         r#"<h2>Transaction</h2><div class="card"><form method="post" action="{dp}/txn">{csrf}<textarea name="body">{t}</textarea><p><button>Run transaction</button></p></form>{result}</div>"#,
@@ -468,7 +468,7 @@ fn txn_section(s: &Session, db: &str, txn: Option<&str>, result: Option<&str>) -
 }
 
 async fn put_kv(Path(db): Path<String>, Posted { s, f }: Posted) -> Page {
-    let body = json!({"ops": [{"op": "put", "key": field(&f, "key"), "value": field(&f, "value")}]});
+    let body = json!({"ops": [{"put": {"key": field(&f, "key"), "value": field(&f, "value")}}]});
     let dp = db_path(&db);
     s.act("POST", &format!("{}/txn", api_db(&db)), Some(body), &dp, |j| {
         (dp.clone(), format!("Saved at version {}.", j["version"]))

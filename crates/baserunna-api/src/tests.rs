@@ -1,11 +1,6 @@
 use super::*;
-use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
-
-fn raw_json(value: &impl Serialize) -> Box<RawValue> {
-    serde_json::value::to_raw_value(value).unwrap()
-}
 
 struct Rng(u64);
 
@@ -152,38 +147,36 @@ fn random_op(r: &mut Rng) -> Op {
             until_time: n(r),
             reverse: r.below(2) == 0,
             limit: r.maybe(|r| r.below(PAGE_MAX)),
-            filter: r.maybe(Rng::value),
+            filter: r.maybe(|r| raw_json(&r.value())),
             ..ReadStream::default()
         }),
-        8 => Op::GetRow { table: r.text(), pk: r.json() },
+        8 => Op::GetRow { table: r.text(), pk: raw_json(&r.json()) },
         9 => Op::InsertRow { table: r.text(), row: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
         10 => Op::UpsertRow { table: r.text(), row: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
-        11 => Op::UpdateRow { table: r.text(), pk: r.json(), set: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
-        12 => Op::DeleteRow { table: r.text(), pk: r.json() },
+        11 => Op::UpdateRow { table: r.text(), pk: raw_json(&r.json()), set: raw_json(&r.json()), ttl_ms: ttl_ms(r) },
+        12 => Op::DeleteRow { table: r.text(), pk: raw_json(&r.json()) },
         13 => Op::UpdateRows {
             table: r.text(),
-            selection: r.selection(),
+            selection: raw_json(&r.selection()),
             set: raw_json(&r.json()),
             ttl_ms: ttl_ms(r),
             limit: r.maybe(|r| r.below(9)),
         },
-        14 => Op::DeleteRows { table: r.text(), selection: r.selection(), limit: r.maybe(|r| r.below(9)) },
+        14 => Op::DeleteRows { table: r.text(), selection: raw_json(&r.selection()), limit: r.maybe(|r| r.below(9)) },
         15 => {
             let Selection { index, eq, range, filter } = r.selection();
+            let (eq, range) = (Some(raw_json(&eq)), range.map(|r| raw_json(&r)));
+            let filter = filter.map(|f| raw_json(&f));
             let (limit, reverse, cursor) = (r.maybe(|r| r.below(9)), r.below(2) == 0, r.opt());
             Op::QueryRows { table: r.text(), index, eq, range, filter, limit, reverse, cursor }
         }
         16 => Op::Append {
             stream: r.text(),
-            records: raw_json(
-                &(0..r.below(3))
-                    .map(|_| NewRecord {
-                        value: r.opt(),
-                        json: r.maybe(Rng::json),
-                        headers: (0..r.below(2)).map(|_| (r.text(), r.text())).collect(),
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+            records: raw_json(&Vec::from_iter((0..r.below(3)).map(|_| NewRecord {
+                value: r.opt(),
+                json: r.maybe(|r| raw_json(&r.json())),
+                headers: (0..r.below(2)).map(|_| (r.text(), r.text())).collect(),
+            }))),
             expect_seq: n(r),
             create: r.below(2) == 0,
         },
@@ -230,11 +223,12 @@ fn transaction_bodies_round_trip_through_json() {
 
 #[test]
 fn null_record_bodies_are_distinguished_from_absent_fields() {
-    let null: NewRecord = serde_json::from_value(json!({"json": null})).unwrap();
-    assert_eq!(null.json, Some(Json::Null));
+    let null: NewRecord = serde_json::from_str(r#"{"json": null}"#).unwrap();
+    assert_eq!(null.json.as_ref().map(|j| j.get()), Some("null"));
     assert_eq!(serde_json::to_value(&null).unwrap(), json!({"json": null}));
-    let text: NewRecord = serde_json::from_value(json!({"value": "v"})).unwrap();
-    assert_eq!((text.json, text.value.as_deref()), (None, Some("v")));
+    let text: NewRecord = serde_json::from_str(r#"{"value": "v"}"#).unwrap();
+    assert!(text.json.is_none());
+    assert_eq!(text.value.as_deref(), Some("v"));
     let rec: StreamRecord = serde_json::from_value(json!({"seq": 1, "time": 2, "json": null})).unwrap();
     assert_eq!(rec.json, Some(Json::Null));
 }
@@ -339,7 +333,7 @@ fn metrics_omit_quantiles_of_empty_histograms() {
 #[test]
 fn ops_omit_default_fields() {
     let check = Op::Check { key: "aw==".into(), exists: Some(false), version: None, value: None };
-    assert_eq!(serde_json::to_value(&check).unwrap(), json!({"op": "check", "key": "aw==", "exists": false}));
+    assert_eq!(serde_json::to_value(&check).unwrap(), json!({"check": {"key": "aw==", "exists": false}}));
     let scan = Op::Scan {
         prefix: None,
         start: Some("YQ==".into()),
@@ -349,7 +343,7 @@ fn ops_omit_default_fields() {
         keys_only: true,
         cursor: None,
     };
-    let want = json!({"op": "scan", "start": "YQ==", "end": "Yg==", "limit": 10, "keys_only": true});
+    let want = json!({"scan": {"start": "YQ==", "end": "Yg==", "limit": 10, "keys_only": true}});
     assert_eq!(serde_json::to_value(&scan).unwrap(), want);
     assert_eq!(serde_json::to_value(TxnRequest::default()).unwrap(), json!({"ops": []}));
 }
@@ -357,7 +351,7 @@ fn ops_omit_default_fields() {
 #[test]
 fn requests_reject_unknown_fields_and_responses_ignore_them() {
     assert!(TxnRequest::decode(r#"{"ops":[],"nope":1}"#.into()).is_err());
-    assert!(TxnRequest::decode(r#"{"ops":[{"op":"get","key":"k","nope":1}]}"#.into()).is_err());
+    assert!(TxnRequest::decode(r#"{"ops":[{"get":{"key":"k","nope":1}}]}"#.into()).is_err());
     assert!(NewDb::decode(r#"{"name":"a","nope":1}"#.into()).is_err());
     let db = Db::decode(r#"{"id":"i","name":"a","org":null,"created_at":1,"new":true}"#.into()).unwrap();
     assert_eq!(db.org, None);
@@ -448,7 +442,7 @@ fn new_columns_reject_unknown_fields_while_columns_ignore_them() {
 
 #[test]
 fn insert_events_keeps_rows_as_json_text() {
-    let body = r#"{"ops":[{"op":"insert_events","table":"ev","rows":[{"n": 1.50}, {}]}]}"#;
+    let body = r#"{"ops":[{"insert_events":{"table":"ev","rows":[{"n": 1.50}, {}]}}]}"#;
     let req = OpsRequest::decode(body.into()).unwrap();
     assert!(matches!(&req.ops[0], Op::InsertEvents { rows, .. } if rows.get() == r#"[{"n": 1.50}, {}]"#));
     assert_eq!(req.encode(), body);
@@ -457,11 +451,11 @@ fn insert_events_keeps_rows_as_json_text() {
 #[test]
 fn malformed_op_errors_identify_the_op() {
     for (op, message) in [
-        (r#"{"op":"insert_events","table":"t"}"#, "op 1: missing field `rows`"),
-        (r#"{"op":"insert_events","table":"t","rows":[],"x":1}"#, "op 1: unknown field `x`"),
-        (r#"{"op":"get","x":1}"#, "op 1: unknown field `x`"),
+        (r#"{"insert_events":{"table":"t"}}"#, "op 1: missing field `rows`"),
+        (r#"{"insert_events":{"table":"t","rows":[],"x":1}}"#, "op 1: unknown field `x`"),
+        (r#"{"get":{"x":1}}"#, "op 1: unknown field `x`"),
     ] {
-        let err = OpsRequest::decode(format!(r#"{{"ops":[{{"op":"get","key":"k"}},{op}]}}"#).into()).unwrap_err();
+        let err = OpsRequest::decode(format!(r#"{{"ops":[{{"get":{{"key":"k"}}}},{op}]}}"#).into()).unwrap_err();
         assert!(err.starts_with(message), "{op}: {err}");
     }
 }

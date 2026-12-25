@@ -1,0 +1,57 @@
+# Brief: Route database requests to in-process owner workers
+
+## 1. Decision
+
+### Problem
+
+Operators who run multi-tenant Baserunna clusters cannot isolate one database owner from another on the same node. Today, every owner on a node shares one `Engine`, one memory budget, one cache, one transaction table, one query slot pool, one event maintenance queue, and one lease identity. Because all tenant work runs in shared node state, moving owners into separate OS processes and Linux cgroups is impossible without first separating per-owner execution behind an HTTP boundary.
+
+### Necessity
+
+If we do nothing, Milestone 3 and Milestone 4 of `ISOLATION_PLAN.md` stay blocked. Every subsequent isolation step depends on this split: idle worker shutdown, server store guards, the system database worker, the server/worker crate split, and per-owner OS processes with cgroups.
+
+### Request
+
+The request is a milestone step toward tenant isolation, not a standalone user feature. It establishes the worker boundary inside each node so later milestones can enforce kernel memory and CPU limits without rewriting request handling or storage code.
+
+### Precedent
+
+Multi-tenant database hosts isolate tenants by placing request parsing, authentication, and routing in a front-end server while running tenant storage and background jobs in per-tenant workers behind an RPC or HTTP boundary. Keeping the boundary on the existing `Transport` trait with streamed HTTP bodies matches how Baserunna already forwards requests between nodes and avoids inventing a second protocol.
+
+### Cost
+
+- **New concepts for users:** None. The HTTP API, error codes, and operational behavior do not change.
+- **New options:** None. Workers inherit the node's existing `NodeConfig` and `EngineConfig`.
+- **New failure modes:** Two new internal failure cases exist: a worker failing to start after `Node::stop`, and a peer failing to map a worker lease identity back to its node address. Extracting the node ID prefix in `cluster::node_id_of` and guarding worker creation on `stopped` prevent both.
+- **Weaker guarantees:** None. Each worker gets a unique lease identity (`{node_id}/{suffix}`), which satisfies invariant 1 of `ISOLATION_PLAN.md`.
+- **Code to maintain:** One new module (`worker.rs`) and changes across `node.rs`, `api/`, `cluster.rs`, `env.rs`, and `sim/`.
+
+### Size
+
+The smallest change that solves the problem adds `Worker` and `WorkerTransport`, moves database routes and per-owner state (`Engine`, `OpenTxns`, `Queries`, `Buffers`, `Maintainer`, commit notices, housekeeping) into `Worker`, and updates peer routing, the simulator, and direct-engine tests. Estimated size: roughly 700–1,000 net lines changed across ~12 files.
+
+### Verdict
+
+**Build it.** This is the core architectural step of Milestone 3 and unblocks all remaining isolation milestones with zero user-facing changes.
+
+## 2. Design
+
+### Candidates Considered
+
+1. **Do less (share one `Engine`, separate only caches or routers):** Rejected. Shared `Engine` state keeps one lease identity, one memory gate, one compaction pool, and one event maintainer across owners. That cannot move into per-owner processes in Milestone 4.
+2. **Pass requests through Rust method calls instead of `Transport`:** Rejected. Bypassing `Transport` hides body streaming and header serialization bugs until Milestone 4 when workers cross process boundaries.
+3. **Standard design (in-process `Worker` per owner behind `Transport` with HTTP context headers and streamed bodies):** Chosen.
+
+### Chosen Architecture
+
+- **Lease identity:** `Node::start` rejects `/` in `cfg.name`. Each worker generates a unique lease identity `format!("{}/{}", node.id, worker_env.random_hex(6))` on startup. `cluster::node_id_of(holder)` returns the prefix before `/`. Peer routing, suspect tracking, `addr_of`, `FORWARD_TO_HEADER`, and simulator oracles all map worker lease identities back to their node ID via `node_id_of`.
+- **Child execution environment:** `Env::child(&self)` creates a per-worker `Env` that shares the node's virtual clock offset, pause gate, tracer, and crash hook while owning its own task `JoinSet` and deterministically forked RNG. Calling `worker.stop()` aborts only that worker's background tasks; `node.stop()` stops every worker and the node.
+- **Per-owner `Worker` (`crates/baserunna/src/worker.rs`):** Each worker owns its own `Engine`, `OpenTxns`, `Queries`, `Buffers`, `Maintainer`, `pending_notices`, background housekeeping loop (idle DB eviction, clock refresh, open transaction expiry), and HTTP `Router<Arc<Worker>>`. It holds only a `Weak<Node>` to avoid reference cycles.
+- **HTTP boundary via `Transport`:** `WorkerTransport` implements `crate::cluster::Transport`. `Node` authenticates the caller, applies rate limits, resolves `(DbRecord, Access)`, overwrites the internal `x-baserunna-worker-context` header (base64-encoded JSON carrying `WorkerPrincipal`, `DbRecord`, `Access`, and optional `org_name`), and forwards the `Request<Body>` to `rec.owner_id`'s worker via `WorkerTransport::call` without buffering the request or response body.
+- **Peer forwarding and DB lifecycle:**
+  - Inside the worker router, middleware decodes `WorkerContext`, strips `x-baserunna-worker-context` before any peer forward, forwards to the peer node if another node holds the lease or is the rendezvous home, and otherwise opens the DB in the worker's `Engine` and runs the handler.
+  - The worker sets internal response headers (`x-baserunna-route`, `x-baserunna-forwarded-to`, `x-baserunna-db-gone`) which the server strips before returning the response to the client. This keeps per-route latency metrics, request logging, deletion repair (`MetaCmd::DeleteDb`), and stale-name re-resolution working on the server without duplicating route tables.
+  - `DELETE /v1/dbs/{db}` verifies admin access strongly on the server before forwarding to the worker; the worker marks the manifest deleted and forgets the handle, and the server deletes the metadata record if the request ran locally.
+  - `POST /internal/v1/notice` and `POST /internal/v1/events/bind` route from the node server to the matching owner's worker via `WorkerTransport`.
+  - `create_db` interrupted-deletion checks and `delete_account` manifest deletion route through the owner's worker via internal worker routes so the server's `Engine` never opens tenant databases.
+- **Simulated nodes:** `SimNode` uses `Node` directly, so every simulated node runs owner workers automatically. `Sim::check_oracles` inspects open databases across both the system engine and all workers, and `Sim::stop` checks released leases using `node_id_of`.

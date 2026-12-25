@@ -433,7 +433,7 @@ pub async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> 
             Ok(OpResult::QueryRows(api::RowsResult { rows: r.rows, next_cursor: r.next_cursor }))
         }
         Op::Append { stream: name, records, expect_seq, create } => {
-            let bodies = stream::parse_records(records, enc)?;
+            let payloads = stream::parse_records(records, enc)?;
             let shared = ctx.db.shared();
             let to = AppendTo {
                 name,
@@ -442,8 +442,8 @@ pub async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> 
                 op_index: Some(index),
                 record_max: shared.cfg.stream_record_max,
             };
-            stream::append(txn, &to, &bodies).await?;
-            Ok(OpResult::Append(api::AppendResult { count: bodies.len() as u64, first_seq: None }))
+            stream::append(txn, &to, &payloads).await?;
+            Ok(OpResult::Append(api::AppendResult { count: payloads.len() as u64, first_seq: None }))
         }
         Op::ReadStream(read) => {
             let spec = ReadSpec {

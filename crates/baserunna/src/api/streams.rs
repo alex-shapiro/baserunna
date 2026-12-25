@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use baserunna_api::{self as api, Encoding, Endpoint as _};
 use baserunna_storage::engine::{Committed, Consistency, Db, Isolation, Retention, StreamState};
-use baserunna_storage::stream::{self, AppendTo, Body, ReadOut, ReadSpec};
+use baserunna_storage::stream::{self, AppendTo, ReadOut, ReadSpec};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
@@ -167,7 +167,7 @@ async fn append(
     let data = axum::body::to_bytes(req.into_body(), limit)
         .await
         .map_err(|_| Error::TooLarge(format!("appends are limited to {limit} bytes")))?;
-    let bodies: Vec<Body> = match ct.as_str() {
+    let payloads: Vec<Bytes> = match ct.as_str() {
         "" | "application/json" => {
             let b: api::AppendRequest =
                 super::parse_json(&data).map_err(|e| Error::invalid(format!("invalid JSON body: {e}")))?;
@@ -198,7 +198,7 @@ async fn append(
             op_index: None,
             record_max,
         };
-        stream::append(t, &to, &bodies).await
+        stream::append(t, &to, &payloads).await
     });
     match ran {
         Ran::Committed { commit, .. } => appended(&commit, false, commit_id),

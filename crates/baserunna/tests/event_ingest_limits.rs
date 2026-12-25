@@ -427,6 +427,23 @@ fn rejected_row_and_record_memory_stays_near_body_size() {
             assert!((400..500).contains(&r.status), "{route}: {}", excerpt(&r));
             assert!(peak <= 384 * MIB, "{route}: {:.0} MiB", mib(peak));
         }
+        let headed_body = {
+            let short_headers = (0..32).map(|i| format!(r#""{i}":"0""#)).collect::<Vec<_>>().join(",");
+            let record = format!(r#"{{"json":1,"headers":{{{short_headers}}}}}"#);
+            let mut body = String::with_capacity(100_000 * (record.len() + 1) + 128);
+            body.push_str(r#"{"ops":[{"append":{"stream":"s","create":true,"records":["#);
+            for i in 0..100_000 {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&record);
+            }
+            body.push_str("]}}]}");
+            body
+        };
+        let (r, peak) = post_measured(&w, &t, "txn", headed_body).await;
+        assert_eq!(r.status, 413, "txn headed append: {}", excerpt(&r));
+        assert!(peak <= 128 * MIB, "txn headed append: {:.0} MiB", mib(peak));
         w.shutdown();
     });
 }

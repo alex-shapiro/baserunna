@@ -108,7 +108,7 @@ struct Column {
     #[serde(rename = "type")]
     ty: ColType,
     nullable: bool,
-    default: Option<Json>,
+    default: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -139,18 +139,7 @@ struct Rows {
     next_cursor: Option<String>,
 }
 
-fn cell(db: &str, v: &Json) -> String {
-    match v {
-        Json::Null => r#"<span class="muted">null</span>"#.into(),
-        Json::String(s) => esc(s),
-        v => match BlobMeta::deserialize(v) {
-            Ok(b) => blob_cell(db, &b),
-            Err(_) => format!("<code>{}</code>", esc(&v.to_string())),
-        },
-    }
-}
-
-fn raw_cell(db: &str, ty: ColType, v: Option<&RawValue>) -> String {
+fn cell(db: &str, ty: ColType, v: Option<&RawValue>) -> String {
     let Some(raw) = v.map(RawValue::get).filter(|s| *s != "null") else {
         return r#"<span class="muted">null</span>"#.into();
     };
@@ -647,7 +636,7 @@ async fn table_page(Path((db, t)): Path<(String, String)>, s: Session, q: Params
                 esc(&c.name),
                 c.ty.name(),
                 if c.nullable { "yes" } else { "no" },
-                c.default.as_ref().map(|d| cell(&db, d)).unwrap_or_default()
+                c.default.as_deref().map(|d| cell(&db, c.ty, Some(d))).unwrap_or_default()
             )
         })
         .collect();
@@ -677,7 +666,7 @@ async fn table_page(Path((db, t)): Path<(String, String)>, s: Session, q: Params
             let cells: String = schema
                 .columns
                 .iter()
-                .map(|c| format!("<td>{}</td>", raw_cell(&db, c.ty, r.get(&c.name).map(Box::as_ref))))
+                .map(|c| format!("<td>{}</td>", cell(&db, c.ty, r.get(&c.name).map(Box::as_ref))))
                 .collect();
             format!("<tr>{cells}</tr>")
         })
@@ -789,24 +778,31 @@ mod tests {
     }
 
     #[test]
-    fn raw_cells_match_json_cells() {
+    fn cells_render_each_column_type() {
         let cases = [
-            (ColType::String, r#""<b>hi</b>""#),
-            (ColType::Bytes, r#""AQID""#),
-            (ColType::Int, "42"),
-            (ColType::Float, "1.5"),
-            (ColType::Bool, "true"),
-            (ColType::Json, "null"),
-            (ColType::Json, r#""scalar""#),
-            (ColType::Json, r#"{"a":1,"b":"<x>"}"#),
-            (ColType::Blob, r#"{"blob_id":"b1","size":2048,"content_type":"text/plain"}"#),
+            (ColType::String, r#""<b>hi</b>""#, "&lt;b&gt;hi&lt;/b&gt;"),
+            (ColType::Bytes, r#""AQID""#, "AQID"),
+            (ColType::Int, "42", "<code>42</code>"),
+            (ColType::Float, "1.5", "<code>1.5</code>"),
+            (ColType::Bool, "true", "<code>true</code>"),
+            (ColType::Json, "null", r#"<span class="muted">null</span>"#),
+            (ColType::Json, r#""scalar""#, "scalar"),
+            (
+                ColType::Json,
+                r#"{"a":1,"b":"<x>"}"#,
+                r#"<code>{&quot;a&quot;:1,&quot;b&quot;:&quot;&lt;x&gt;&quot;}</code>"#,
+            ),
+            (
+                ColType::Blob,
+                r#"{"blob_id":"b1","size":2048,"content_type":"text/plain"}"#,
+                r#"<a href="/console/dbs/d/blobs/b1">blob</a> text/plain · 2.0 KiB"#,
+            ),
         ];
-        for (ty, raw) in cases {
+        for (ty, raw, want) in cases {
             let rv = RawValue::from_string(raw.to_string()).unwrap();
-            let j: Json = serde_json::from_str(raw).unwrap();
-            assert_eq!(raw_cell("d", ty, Some(&rv)), cell("d", &j), "{ty:?} {raw}");
+            assert_eq!(cell("d", ty, Some(&rv)), want, "{ty:?} {raw}");
         }
-        assert_eq!(raw_cell("d", ColType::Json, None), cell("d", &Json::Null));
+        assert_eq!(cell("d", ColType::Json, None), r#"<span class="muted">null</span>"#);
     }
 
     #[test]

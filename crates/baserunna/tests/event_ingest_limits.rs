@@ -283,6 +283,56 @@ async fn post_measured(w: &World, token: &str, route: &str, body: String) -> (Re
     (r, peak)
 }
 
+/// Sends a GET request to a database `route` and returns the response and the peak heap growth.
+async fn get_measured(w: &World, token: &str, route: &str) -> (Resp, usize) {
+    let before = reset_peak_bytes();
+    let r =
+        call_router(&w.node(0).router().expect("router"), "GET", &format!("/v1/dbs/d/{route}"), token, Bytes::new())
+            .await;
+    let peak = peak_growth_bytes(before);
+    eprintln!(
+        "GET {route}: status {}, {:.1} MiB response, heap peak +{:.0} MiB",
+        r.status,
+        mib(r.body.len()),
+        mib(peak),
+    );
+    (r, peak)
+}
+
+/// Sends a console request with a session cookie.
+async fn console(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> Resp {
+    let mut b = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("cookie", format!("{}={token}", baserunna::api::SESSION_COOKIE));
+    let body = match form {
+        Some(f) => {
+            b = b.header("content-type", "application/x-www-form-urlencoded");
+            Bytes::from(f)
+        }
+        None => Bytes::new(),
+    };
+    let req = b.body(axum::body::Body::from(body)).expect("request");
+    let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let body = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
+    Resp { status: parts.status.as_u16(), headers: parts.headers, body }
+}
+
+/// Sends a console request with a session cookie and returns the response and the peak heap growth.
+async fn console_measured(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> (Resp, usize) {
+    let before = reset_peak_bytes();
+    let r = console(w, token, method, path, form).await;
+    let peak = peak_growth_bytes(before);
+    eprintln!(
+        "{method} {path}: status {}, {:.1} MiB response, heap peak +{:.0} MiB",
+        r.status,
+        mib(r.body.len()),
+        mib(peak)
+    );
+    (r, peak)
+}
+
 const JSON_ITEMS: [&str; 5] = [r#"{"a":1}"#, "{}", "[1]", "1", r#""a""#];
 
 #[test]
@@ -485,7 +535,6 @@ fn filtered_write_frees_parsed_documents() {
 }
 
 #[test]
-#[ignore = "TODO blocker: return stored JSON as text"]
 fn stored_json_read_memory_stays_near_response_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
@@ -496,12 +545,159 @@ fn stored_json_read_memory_stays_near_response_size() {
             "primary_key": ["id"]});
         let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
         assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+
         let (value, _) = json_rows(15 * MIB, |_| r#"{"a":1}"#.to_string());
         let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", format!(r#"{{"row":{{"id":1,"v":{value}}}}}"#)).await;
         assert_eq!(r.status, 201, "{}", excerpt(&r));
-        let (r, peak) = post_measured(&w, &t, "tables/t/rows/get", r#"{"pk":1}"#.into()).await;
+
+        let (record_items, _) = json_rows(MIB - 100, |_| r#"{"a":1}"#.to_string());
+        let records = vec![format!(r#"{{"json":{record_items}}}"#); 14].join(",");
+        let r = post(&w, &t, "/v1/dbs/d/streams/s/records", format!(r#"{{"records":[{records}]}}"#)).await;
         assert_eq!(r.status, 200, "{}", excerpt(&r));
-        assert!(peak <= 10 * r.body.len(), "{:.0} MiB", mib(peak));
+
+        for (route, body) in [
+            ("tables/t/rows/get", r#"{"pk":1}"#),
+            ("tables/t/rows/query", "{}"),
+            ("txn", r#"{"ops":[{"get_row":{"table":"t","pk":1}}]}"#),
+            ("txn", r#"{"ops":[{"query_rows":{"table":"t"}}]}"#),
+            ("streams/s/records/query", r#"{"max_bytes":16777216}"#),
+            ("txn", r#"{"ops":[{"read_stream":{"stream":"s","max_bytes":16777216}}]}"#),
+        ] {
+            let (r, peak) = post_measured(&w, &t, route, body.into()).await;
+            assert_eq!(r.status, 200, "{route}: {}", excerpt(&r));
+            assert!(r.body.len() >= 13 * MIB, "{route}: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "{route}: {:.0} MiB", mib(peak));
+        }
+        for route in [
+            "tables/t/changes?after=0",
+            "streams/s/records?max_bytes=16777216",
+            "streams/s/records?format=ndjson&max_bytes=16777216",
+        ] {
+            let (r, peak) = get_measured(&w, &t, route).await;
+            assert_eq!(r.status, 200, "{route}: {}", excerpt(&r));
+            assert!(r.body.len() >= 13 * MIB, "{route}: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "{route}: {:.0} MiB", mib(peak));
+        }
+
+        let csrf = {
+            let (r, peak) = console_measured(&w, &t, "GET", "/console/dbs/d/tables/t", None).await;
+            assert_eq!(r.status, 200, "console table: {}", excerpt(&r));
+            assert!(r.body.len() >= 15 * MIB, "console table: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "console table: {:.0} MiB", mib(peak));
+            let html = std::str::from_utf8(&r.body).expect("utf-8");
+            let rest = html.split_once(r#"name="csrf" value=""#).expect("csrf token").1;
+            rest.split_once('"').expect("csrf end").0.to_string()
+        };
+        {
+            let (r, peak) = console_measured(&w, &t, "GET", "/console/dbs/d/streams/s", None).await;
+            assert_eq!(r.status, 200, "console stream: {}", excerpt(&r));
+            assert!(r.body.len() >= 3 * MIB, "console stream: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "console stream: {:.0} MiB", mib(peak));
+        }
+        {
+            let form = format!(
+                "csrf={csrf}&body=%7B%22ops%22%3A%5B%7B%22get_row%22%3A%7B%22table%22%3A%22t%22%2C%22pk%22%3A1%7D%7D%5D%7D"
+            );
+            let (r, peak) = console_measured(&w, &t, "POST", "/console/dbs/d/txn", Some(form)).await;
+            assert_eq!(r.status, 200, "console txn: {}", excerpt(&r));
+            assert!(r.body.len() >= 15 * MIB, "console txn: short response {}", r.body.len());
+            assert!(std::str::from_utf8(&r.body).expect("utf-8").contains("<h2>Result</h2><pre>"));
+            assert!(peak <= 10 * r.body.len(), "console txn: {:.0} MiB", mib(peak));
+        }
+
+        // Check write memory for a large flat object with unique keys.
+        let mut flat = String::with_capacity(15 * MIB);
+        flat.push('{');
+        for i in 0.. {
+            let entry = if i == 0 { format!(r#""k{i}":0"#) } else { format!(r#","k{i}":0"#) };
+            if flat.len() + entry.len() + 1 > 15 * MIB {
+                break;
+            }
+            flat.push_str(&entry);
+        }
+        flat.push('}');
+        let write_body = format!(r#"{{"row":{{"id":2,"v":{flat}}}}}"#);
+        let write_bytes = write_body.len();
+        let (r, peak) = post_measured(&w, &t, "tables/t/rows", write_body).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        assert!(peak <= 15 * write_bytes, "flat object write: {:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+fn stored_json_preserves_key_order_and_rejects_duplicate_keys() {
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        assert_eq!(post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await.status, 201);
+        assert_eq!(post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await.status, 201);
+
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", r#"{"row":{"id":1,"v":{"b":1,"a":2}}}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows/get", r#"{"pk":1}"#).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
+
+        let r = post(&w, &t, "/v1/dbs/d/streams/s/records", r#"{"records":[{"json":{"b":1,"a":2}}]}"#).await;
+        assert_eq!(r.status, 200, "{}", excerpt(&r));
+        let r = w.call(0, "GET", "/v1/dbs/d/streams/s/records", &t, Bytes::new()).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
+
+        for (route, body) in [
+            ("tables/t/rows", r#"{"row":{"id":2,"v":{"a":1,"a":2}}}"#),
+            ("streams/s/records", r#"{"records":[{"json":{"a":1,"a":2}}]}"#),
+        ] {
+            let r = post(&w, &t, &format!("/v1/dbs/d/{route}"), body).await;
+            assert_eq!(r.status, 400, "{route}: {}", excerpt(&r));
+        }
+        let ndjson = http::Request::post("/v1/dbs/d/streams/s/records")
+            .header("authorization", format!("Bearer {t}"))
+            .header("content-type", "application/x-ndjson")
+            .body(axum::body::Body::from("{\"a\":1,\"a\":2}\n"))
+            .unwrap();
+        let r = tower::ServiceExt::oneshot(w.node(0).router().unwrap(), ndjson).await.unwrap();
+        assert_eq!(r.status(), 400);
+
+        let page = console(&w, &t, "GET", "/console/dbs/d/streams/s", None).await;
+        assert_eq!(page.status, 200, "{}", excerpt(&page));
+        let html = std::str::from_utf8(&page.body).expect("utf-8");
+        let csrf =
+            html.split_once(r#"name="csrf" value=""#).expect("csrf token").1.split_once('"').expect("csrf end").0;
+
+        let dup = console(
+            &w,
+            &t,
+            "POST",
+            "/console/dbs/d/streams/s/records",
+            Some(format!("csrf={csrf}&json=1&value=%7B%22a%22%3A1%2C%22a%22%3A2%7D")),
+        )
+        .await;
+        let dup_loc = dup.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(dup.status, 303, "{dup_loc}");
+        assert!(dup_loc.contains("err="), "expected error redirect, got {dup_loc}");
+
+        let ok = console(
+            &w,
+            &t,
+            "POST",
+            "/console/dbs/d/streams/s/records",
+            Some(format!("csrf={csrf}&json=1&value=%7B%22b%22%3A1%2C%22a%22%3A2%7D")),
+        )
+        .await;
+        let ok_loc = ok.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(ok.status, 303, "{ok_loc}");
+        assert!(ok_loc.contains("ok="), "expected ok redirect, got {ok_loc}");
+
+        let r = w.call(0, "GET", "/v1/dbs/d/streams/s/records?from_seq=1", &t, Bytes::new()).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
         w.shutdown();
     });
 }

@@ -1032,7 +1032,9 @@ fn bodies_and_lines() {
     assert!(valid_name("app.api:prod-1") && !valid_name("a/b") && !valid_name("") && !valid_name(&"x".repeat(129)));
     let rec = Record { seq: 4, time_ms: 9, pos: 0, payload: Bytes::new() };
     let raw = Body::text(Bytes::from_static(b"\xff"));
-    assert_eq!(record_json(&rec, &raw, api::Encoding::Utf8)["value_b64"], "/w==");
+    let rec_json: Json =
+        serde_json::from_str(&serde_json::to_string(&record(&rec, &raw, api::Encoding::Utf8)).unwrap()).unwrap();
+    assert_eq!(rec_json["value_b64"], "/w==");
 }
 
 #[test]

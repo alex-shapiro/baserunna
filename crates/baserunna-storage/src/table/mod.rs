@@ -14,7 +14,7 @@ use schema::{
     ColType, Column, Datum, IndexDef, IndexState, MAX_COLUMNS, Row, TableSchema, datum_from_json, datum_from_text,
     key_from_json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -801,19 +801,28 @@ async fn select(
     Ok(out)
 }
 
-pub fn row_to_json(s: &TableSchema, row: &Row) -> Json {
-    let mut m = Map::new();
-    for c in &s.columns {
-        m.insert(c.name.clone(), row.get(&c.id).map(|d| d.to_json()).unwrap_or(Json::Null));
+struct RowObject<'a>(&'a TableSchema, &'a Row);
+
+impl Serialize for RowObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.columns.len()))?;
+        for c in &self.0.columns {
+            map.serialize_entry(&c.name, self.1.get(&c.id).unwrap_or(&Datum::Null))?;
+        }
+        map.end()
     }
-    Json::Object(m)
 }
 
-pub async fn get(txn: &mut Txn, table: &str, pk: &Json) -> Result<Option<Json>> {
+pub fn row_to_json(s: &TableSchema, row: &Row) -> Box<RawValue> {
+    raw_json(&RowObject(s, row))
+}
+
+pub async fn get(txn: &mut Txn, table: &str, pk: &Json) -> Result<Option<Box<RawValue>>> {
     Ok(get_expiring(txn, table, pk).await?.map(|(r, _)| r))
 }
 
-pub async fn get_expiring(txn: &mut Txn, table: &str, pk: &Json) -> Result<Option<(Json, Option<u64>)>> {
+pub async fn get_expiring(txn: &mut Txn, table: &str, pk: &Json) -> Result<Option<(Box<RawValue>, Option<u64>)>> {
     let s = get_schema(txn, table).await?;
     let pk = parse_pk(&s, pk)?;
     Ok(load_row(txn, &s, &pk).await?.map(|(r, t)| {
@@ -923,7 +932,7 @@ pub struct Query {
 }
 
 pub struct QueryResult {
-    pub rows: Vec<Json>,
+    pub rows: Vec<Box<RawValue>>,
     pub next_cursor: Option<String>,
 }
 
@@ -1182,8 +1191,23 @@ pub async fn query(txn: &mut Txn, table: &str, q: &Query) -> Result<QueryResult>
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RowChange {
+    pub version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pk: Option<Vec<Json>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleted_range: bool,
+}
+
 pub struct RowChanges {
-    pub changes: Vec<Json>,
+    pub changes: Vec<RowChange>,
     pub more: bool,
     pub next: ChangeCursor,
 }
@@ -1200,25 +1224,46 @@ pub async fn row_changes(txn: &mut Txn, table: &str, after: &ChangeCursor, limit
             Change::Entry(e) => (e.seq, e.clone().at(txn.read_time)),
             // Rows are only ever deleted one by one while their table exists.
             Change::DeleteRange(t) => {
-                changes.push(serde_json::json!({"version": t.seq, "deleted_range": true}));
+                changes.push(RowChange {
+                    version: t.seq,
+                    pk: None,
+                    row: None,
+                    expires_at: None,
+                    deleted: false,
+                    deleted_range: true,
+                });
                 continue;
             }
         };
         let pk = tuple::decode_all(&e.key[prefix.len()..])?;
-        let pk_json = Json::Array(pk.iter().cloned().map(|k| Datum::from_key(k).to_json()).collect());
+        let pk_json: Vec<Json> = pk
+            .iter()
+            .cloned()
+            .map(|k| serde_json::to_value(Datum::from_key(k)).expect("key datum serializes"))
+            .collect();
         if e.value.is_tombstone() {
-            changes.push(serde_json::json!({"version": version, "pk": pk_json, "deleted": true}));
+            changes.push(RowChange {
+                version,
+                pk: Some(pk_json),
+                row: None,
+                expires_at: None,
+                deleted: true,
+                deleted_range: false,
+            });
             continue;
         }
         let rv =
             ReadValue { key: e.key.clone(), value: e.value.clone(), seq: Some(e.seq), ttl: e.expires.map(Ttl::Until) };
         let (_, mut row) = decode_stored_row(&s, &prefix, &rv)?;
         load_blob_columns(txn, &s, &pk, &mut row).await?;
-        let mut j = serde_json::json!({"version": version, "pk": pk_json, "row": row_to_json(&s, &row)});
-        if let Some(x) = e.expires {
-            j["expires_at"] = serde_json::json!(x);
-        }
-        changes.push(j);
+        changes.push(RowChange {
+            version,
+            pk: Some(pk_json),
+            row: Some(row_to_json(&s, &row)),
+            expires_at: e.expires,
+            deleted: false,
+            deleted_range: false,
+        });
     }
     Ok(RowChanges { changes, more: page.more, next: page.next })
 }

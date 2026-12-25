@@ -682,10 +682,18 @@ fn wait_error() -> Error {
     Error::invalid(format!("wait_ms must be in 0..={LONG_POLL_MAX_MS}"))
 }
 
-impl Found for (Vec<Json>, bool, ChangeCursor) {
+impl Found for (Vec<table::RowChange>, bool, ChangeCursor) {
     fn found(&self) -> bool {
         !self.0.is_empty()
     }
+}
+
+#[derive(Serialize)]
+struct RowChangesResponse {
+    changes: Vec<table::RowChange>,
+    more: bool,
+    next_cursor: String,
+    version: u64,
 }
 
 impl Found for (Vec<api::Change>, bool, ChangeCursor) {
@@ -751,15 +759,15 @@ async fn row_changes(
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     q: Params,
-) -> Result<J> {
+) -> Result<axum::Json<RowChangesResponse>> {
     let name = param(&p, "t")?.to_string();
     let (after, limit, wait) = feed_params(&q)?;
     let c = consistency_of(&q)?;
-    let ((changes, more, next), v) = watch!(node, ctx.db, c, wait, |t| {
+    let ((changes, more, next), version) = watch!(node, ctx.db, c, wait, |t| {
         let r = table::row_changes(t, &name, &after, limit).await?;
         Ok::<_, Error>((r.changes, r.more, r.next))
     });
-    Ok(axum::Json(json!({"changes": changes, "more": more, "next_cursor": next.encode(), "version": v})))
+    Ok(axum::Json(RowChangesResponse { changes, more, next_cursor: next.encode(), version }))
 }
 
 async fn list_tables(
@@ -914,16 +922,30 @@ pub(super) fn split_consistency(mut body: Json) -> Result<(Json, Consistency)> {
     Ok((body, consistency_of(&q)?))
 }
 
-async fn get_row(Extension(ctx): Extension<DbCtx>, Path(p): PathMap, JsonBody(b): JsonBody<Json>) -> Result<J> {
+#[derive(Serialize)]
+struct GetRowResponse {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    version: u64,
+}
+
+async fn get_row(
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+    JsonBody(b): JsonBody<Json>,
+) -> Result<axum::Json<GetRowResponse>> {
     let name = param(&p, "t")?.to_string();
     let (b, c) = split_consistency(b)?;
     let pk = b.get("pk").cloned().ok_or_else(|| Error::invalid("missing pk"))?;
-    let (row, v) = with_read!(ctx.db, c, |t| table::get_expiring(t, &name, &pk).await);
-    Ok(axum::Json(match row {
-        Some((r, Some(e))) => json!({"found": true, "row": r, "expires_at": e, "version": v}),
-        Some((r, None)) => json!({"found": true, "row": r, "version": v}),
-        None => json!({"found": false, "version": v}),
-    }))
+    let (row, version) = with_read!(ctx.db, c, |t| table::get_expiring(t, &name, &pk).await);
+    let (found, row, expires_at) = match row {
+        Some((r, e)) => (true, Some(r), e),
+        None => (false, None, None),
+    };
+    Ok(axum::Json(GetRowResponse { found, row, expires_at, version }))
 }
 
 enum Rows<'a> {
@@ -1011,10 +1033,21 @@ fn with_version(mut out: Json, v: u64) -> Json {
     out
 }
 
-async fn query_rows(Extension(ctx): Extension<DbCtx>, Path(p): PathMap, JsonBody(b): JsonBody<Json>) -> Result<J> {
+#[derive(Serialize)]
+struct QueryRowsResponse {
+    rows: Vec<Box<RawValue>>,
+    next_cursor: Option<String>,
+    version: u64,
+}
+
+async fn query_rows(
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+    JsonBody(b): JsonBody<Json>,
+) -> Result<axum::Json<QueryRowsResponse>> {
     let name = param(&p, "t")?.to_string();
     let (b, c) = split_consistency(b)?;
     let q: Query = serde_json::from_value(b).map_err(|e| Error::invalid(format!("invalid query: {e}")))?;
-    let (r, v) = with_read!(ctx.db, c, |t| table::query(t, &name, &q).await);
-    Ok(axum::Json(json!({"rows": r.rows, "next_cursor": r.next_cursor, "version": v})))
+    let (r, version) = with_read!(ctx.db, c, |t| table::query(t, &name, &q).await);
+    Ok(axum::Json(QueryRowsResponse { rows: r.rows, next_cursor: r.next_cursor, version }))
 }

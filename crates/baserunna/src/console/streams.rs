@@ -3,15 +3,18 @@
 
 use super::db::{api_db, db_path};
 use super::{
-    Fields, Flash, Page, Pager, Params, Posted, Session, back, esc, field, format_bytes, page, stay, table, url_seg,
-    when,
+    Fields, Flash, Page, Pager, Params, Posted, Reply, Session, back, esc, field, format_bytes, page, stay, table,
+    url_seg, when,
 };
 use axum::Router;
 use axum::extract::Path;
 use axum::routing::{get, post};
+use baserunna_api::{AppendRequest, Body as _, NewRecord, RecordPage, StreamRecord, raw_json};
 use baserunna_util::access::Role;
 use serde::Deserialize;
-use serde_json::{Value as Json, json};
+use serde_json::json;
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const RECORDS_PAGE: u64 = 50;
@@ -59,13 +62,6 @@ struct Stream {
 struct StreamList {
     streams: Vec<Stream>,
     next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Records {
-    records: Vec<Json>,
-    next_seq: u64,
-    done: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,20 +115,18 @@ pub(super) async fn streams_section(s: &Session, db: &str, can_write: bool, q: &
     ))
 }
 
-fn record_cell(r: &Json) -> String {
-    let body = match (&r["json"], &r["value"], &r["value_b64"]) {
-        (Json::Null, Json::String(v), _) => esc(v),
-        (Json::Null, _, Json::String(b)) => format!(r#"<span class="muted">base64</span> {}"#, esc(b)),
-        (j, _, _) if r.get("json").is_some() => format!("<code>{}</code>", esc(&j.to_string())),
-        _ => String::new(),
+fn record_cell(r: &StreamRecord<Box<RawValue>>) -> String {
+    let body = match (&r.json, &r.value, &r.value_b64) {
+        (Some(j), _, _) => format!("<code>{}</code>", esc(j.get())),
+        (None, Some(v), _) => esc(v),
+        (None, None, Some(b)) => format!(r#"<span class="muted">base64</span> {}"#, esc(b)),
+        (None, None, None) => String::new(),
     };
-    let headers = match r["headers"].as_object() {
-        Some(h) => {
-            let hs: Vec<String> =
-                h.iter().map(|(k, v)| format!("{}: {}", esc(k), esc(v.as_str().unwrap_or("")))).collect();
-            format!(r#"<div class="muted">{}</div>"#, hs.join(" · "))
-        }
-        None => String::new(),
+    let headers = if r.headers.is_empty() {
+        String::new()
+    } else {
+        let hs: Vec<String> = r.headers.iter().map(|(k, v)| format!("{}: {}", esc(k), esc(v))).collect();
+        format!(r#"<div class="muted">{}</div>"#, hs.join(" · "))
     };
     format!("{body}{headers}")
 }
@@ -145,20 +139,13 @@ async fn stream_page(Path((db, name)): Path<(String, String)>, s: Session, q: Pa
         Some(u) => format!("reverse=true&limit={RECORDS_PAGE}&until_seq={u}"),
         None => format!("reverse=true&limit={RECORDS_PAGE}"),
     };
-    let records: Records =
+    let records: RecordPage<Box<RawValue>> =
         s.get(&format!("{}/records?{read}", api_stream(&db, &name))).await.map_err(|e| s.fail(&name, &e))?;
     let sp = stream_path(&db, &name);
     let rows: Vec<String> = records
         .records
         .iter()
-        .map(|r| {
-            format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                r["seq"],
-                when(r["time"].as_u64().unwrap_or(0)),
-                record_cell(r)
-            )
-        })
+        .map(|r| format!("<tr><td>{}</td><td>{}</td><td>{}</td></tr>", r.seq, when(r.time), record_cell(r)))
         .collect();
     let mut pager = Vec::new();
     if until.is_some() {
@@ -252,17 +239,19 @@ async fn append(Path((db, name)): Path<(String, String)>, Posted { s, f }: Poste
     let sp = stream_path(&db, &name);
     let value = field(&f, "value");
     let record = match f.contains_key("json") {
-        true => match crate::api::parse_json::<Json>(value.as_bytes()) {
-            Ok(j) => json!({"json": j}),
+        true => match crate::api::parse_json::<Box<RawValue>>(value.as_bytes()) {
+            Ok(j) => NewRecord { value: None, json: Some(j), headers: BTreeMap::new() },
             Err(e) => return Ok(back(&sp, &format!("The record is not JSON: {e}"), false)),
         },
-        false => json!({"value": value}),
+        false => NewRecord { value: Some(value.to_string()), json: None, headers: BTreeMap::new() },
     };
-    let body = json!({"records": [record]});
-    s.act("POST", &format!("{}/records", api_stream(&db, &name)), Some(body), &sp, |j| {
-        (sp.clone(), format!("Appended as record {}.", j["first_seq"]))
+    let body = AppendRequest { records: raw_json(&[record]), ..AppendRequest::default() }.encode();
+    let path = format!("{}/records", api_stream(&db, &name));
+    let reply = Reply::of(s.raw("POST", &path, Some("application/json"), body).await).await;
+    Ok(match reply.into_result() {
+        Ok(j) => back(&sp, &format!("Appended as record {}.", j["first_seq"]), true),
+        Err(e) => back(&sp, &e, false),
     })
-    .await
 }
 
 async fn retention(Path((db, name)): Path<(String, String)>, Posted { s, f }: Posted) -> Page {

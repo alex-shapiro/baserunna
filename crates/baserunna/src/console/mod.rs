@@ -173,6 +173,16 @@ fn table(headers: &[&str], rows: &[String], empty: &str) -> String {
     format!("<table><tr>{head}</tr>{body}</table>")
 }
 
+async fn collect_response(resp: Response) -> (StatusCode, Bytes) {
+    let status = resp.status();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
+    (status, bytes)
+}
+
+fn error_message(status: StatusCode, body: &Json) -> String {
+    body["error"]["message"].as_str().map_or_else(|| format!("request failed ({status})"), |m| m.to_string())
+}
+
 struct Reply {
     status: StatusCode,
     body: Json,
@@ -180,19 +190,12 @@ struct Reply {
 
 impl Reply {
     async fn of(resp: Response) -> Reply {
-        let status = resp.status();
-        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
+        let (status, bytes) = collect_response(resp).await;
         Reply { status, body: serde_json::from_slice(&bytes).unwrap_or(Json::Null) }
     }
 
     fn into_result(self) -> Result<Json, String> {
-        if self.status.is_success() {
-            Ok(self.body)
-        } else {
-            Err(self.body["error"]["message"]
-                .as_str()
-                .map_or_else(|| format!("request failed ({})", self.status), |m| m.to_string()))
-        }
+        if self.status.is_success() { Ok(self.body) } else { Err(error_message(self.status, &self.body)) }
     }
 }
 
@@ -313,21 +316,35 @@ impl Session {
         }
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Json>) -> Reply {
+    async fn send_json(&self, method: &str, path: &str, body: Option<Json>) -> (StatusCode, Bytes) {
         let (ct, body) = match body {
             Some(j) => (Some("application/json"), Bytes::from(j.to_string())),
             None => (None, Bytes::new()),
         };
-        Reply::of(self.raw(method, path, ct, body).await).await
+        collect_response(self.raw(method, path, ct, body).await).await
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Json>) -> Reply {
+        let (status, bytes) = self.send_json(method, path, body).await;
+        Reply { status, body: serde_json::from_slice(&bytes).unwrap_or(Json::Null) }
     }
 
     async fn api(&self, method: &str, path: &str, body: Option<Json>) -> Result<Json, String> {
         self.call(method, path, body).await.into_result()
     }
 
+    /// Calls the public API and deserializes a 2xx response directly into `T`.
+    async fn fetch<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Json>) -> Result<T, String> {
+        let (status, bytes) = self.send_json(method, path, body).await;
+        if !status.is_success() {
+            let err = serde_json::from_slice(&bytes).unwrap_or(Json::Null);
+            return Err(error_message(status, &err));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| format!("unexpected answer from {path}: {e}"))
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        let j = self.api("GET", path, None).await?;
-        serde_json::from_value(j).map_err(|e| format!("unexpected answer from {path}: {e}"))
+        self.fetch("GET", path, None).await
     }
 
     fn fail(&self, title: &str, msg: &str) -> Response {

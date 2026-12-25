@@ -1342,7 +1342,8 @@ limit:
 - `parsed_json_max`, default 512 KiB: limit for keys, filters, queries, and all other JSON bodies.
 
 The server returns `400` if a request contains an integer outside the 64-bit signed or unsigned
-range.
+range. It returns `400` if a table `json` column value or a JSON stream record contains duplicate
+object keys.
 
 Errors are returned as
 `{"error": {"code", "message", "retryable", "details"?}}`:

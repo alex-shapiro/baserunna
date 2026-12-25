@@ -57,14 +57,6 @@ only.
       an array, or that uses `contains`, parses the document of each row into a
       tree of values. A document with 4.5 MiB of small objects uses about
       415 MiB. Three such columns in one row use about 1,190 MiB.
-- [ ] [blocker · Tenant resource exhaustion] **Return stored JSON as text.** The
-      server builds a tree of JSON values for each response. Reading a 15 MiB
-      row of small JSON objects used 2,498 MiB. Reading 14 MiB of stream records
-      used 1,194 MiB. Copy the stored text into the response instead. Responses
-      then preserve client key order and duplicate keys. First decide if the
-      server keeps or rejects duplicate keys.
-      Test: `stored_json_read_memory_stays_near_response_size` in
-      `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request
       bodies.** Enforce a read timeout while receiving request bodies. The
       request deadline pauses while a body arrives, and the server does not set
@@ -697,3 +689,17 @@ only.
       measured window. The cause is unknown. In a probe test, new file
       timestamps were at most 0.3 ms behind the system clock. That delay does
       not explain the failure.
+- [ ] [untriaged · Tenant resource exhaustion] **Limit response bytes for table
+      queries and row change feeds.** `table::query` and `table::row_changes`
+      limit only the row count, up to 1,000 rows per page. By contrast,
+      `stream::read` limits each page to 4 MiB by default and 16 MiB at most.
+      A tenant can insert 100 rows that each hold a 15 MiB compressible JSON
+      value. A single query or change-feed request then reads all 100 rows at
+      once and allocates gigabytes of heap against a 768 MiB node budget.
+- [ ] [untriaged · Tenant resource exhaustion] **Truncate large cell and
+      transaction result previews in the web console.** The console renders
+      full multi-megabyte cells and transaction results inside HTML pages.
+      HTML escaping expands `&`, `'`, and `"` up to 6x, and page rendering
+      copies the full HTML string several times. A single 15.5 MiB string of
+      `"` peaked at 589 MiB on the table page and 713 MiB on the transaction
+      runner inside `baserunna-server`.

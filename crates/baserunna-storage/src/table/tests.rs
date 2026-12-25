@@ -64,7 +64,12 @@ fn row_json(id: i64, m: &MRow) -> Json {
     json!({"id": id, "name": m.name, "score": m.score, "tag": m.tag})
 }
 
-fn strip(v: &Json) -> Json {
+fn as_json(v: &RawValue) -> Json {
+    serde_json::from_str(v.get()).unwrap()
+}
+
+fn strip(v: &Box<RawValue>) -> Json {
+    let v = as_json(v);
     json!({"id": v["id"], "name": v["name"], "score": v["score"], "tag": v["tag"]})
 }
 
@@ -338,7 +343,7 @@ fn schema_changes_and_blobs() {
         db.commit(t.into_request()).await.unwrap();
 
         let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await.unwrap();
-        let row = get(&mut t, "docs", &json!(["a", 0])).await.unwrap().unwrap();
+        let row = as_json(&get(&mut t, "docs", &json!(["a", 0])).await.unwrap().unwrap());
         assert_eq!(row["body"]["size"], json!(10));
         assert!(get(&mut t, "docs", &json!(0)).await.is_err());
         add_column(&mut t, "docs", &serde_json::from_value(json!({"name": "rank", "type": "int", "nullable": false, "default": 5})).unwrap()).await.unwrap();
@@ -358,7 +363,7 @@ fn schema_changes_and_blobs() {
         drop_index(&mut t, "docs", "by_rank").await.unwrap();
         drop_column(&mut t, "docs", "rank").await.unwrap();
         drop_column(&mut t, "docs", "body").await.unwrap();
-        let row = get(&mut t, "docs", &json!(["a", 0])).await.unwrap().unwrap();
+        let row = as_json(&get(&mut t, "docs", &json!(["a", 0])).await.unwrap().unwrap());
         assert!(row.get("body").is_none() && row.get("rank").is_none());
         db.commit(t.into_request()).await.unwrap();
 
@@ -642,7 +647,7 @@ fn filters_match_oracle() {
             let f = gen_filter(&mut r, 0);
             let q: Query = serde_json::from_value(json!({"filter": f.json(), "limit": 1000})).unwrap();
             let got: Vec<i64> =
-                query(&mut t, "f", &q).await.unwrap().rows.iter().map(|v| v["id"].as_i64().unwrap()).collect();
+                query(&mut t, "f", &q).await.unwrap().rows.iter().map(|v| as_json(v)["id"].as_i64().unwrap()).collect();
             let want: Vec<i64> =
                 rows.iter().enumerate().filter(|(_, row)| oracle(&f, row)).map(|(id, _)| id as i64).collect();
             assert_eq!(got, want, "filter {}", f.json());
@@ -780,7 +785,7 @@ fn nullability_and_defaults() {
         }));
         create_table(&mut t, &def).await.unwrap();
         insert(&mut t, &blobs, "n", &json!({"id": 1, "req": "x", "doc": {"a": 1}}), InsertMode::Insert).await.unwrap();
-        assert_eq!(get(&mut t, "n", &json!(1)).await.unwrap().unwrap()["score"], json!(7));
+        assert_eq!(as_json(&get(&mut t, "n", &json!(1)).await.unwrap().unwrap())["score"], json!(7));
         for row in [
             json!({"id": 2, "req": null, "doc": 1}),
             json!({"id": 2, "req": "x", "doc": null}),
@@ -818,7 +823,7 @@ fn columns_come_and_go() {
         update(&mut t, &blobs, "c", &json!(1), &json!({"p": 20})).await.unwrap();
         drop_column(&mut t, "c", "a").await.unwrap();
         add_column(&mut t, "c", &column(json!({"name": "r", "type": "int"}))).await.unwrap();
-        let row = get(&mut t, "c", &json!(1)).await.unwrap().unwrap();
+        let row = as_json(&get(&mut t, "c", &json!(1)).await.unwrap().unwrap());
         assert_eq!(row, json!({"id": 1, "x": 1, "p": 20, "q": "d", "r": null}));
 
         update(&mut t, &blobs, "c", &json!(1), &json!({"r": 30})).await.unwrap();
@@ -848,7 +853,7 @@ fn explicit_null_does_not_become_the_default() {
         create_table(&mut t, &def).await.unwrap();
         insert(&mut t, &blobs, "t", &json!({"id": 1, "v": null}), InsertMode::Insert).await.unwrap();
         insert(&mut t, &blobs, "t", &json!({"id": 2, "v": "x"}), InsertMode::Insert).await.unwrap();
-        let null_row = get(&mut t, "t", &json!(1)).await.unwrap();
+        let null_row = get(&mut t, "t", &json!(1)).await.unwrap().map(|r| as_json(&r));
         update(&mut t, &blobs, "t", &json!(1), &json!({"v": "y"})).await.unwrap();
         let duplicate = insert(&mut t, &blobs, "t", &json!({"id": 3, "v": "x"}), InsertMode::Insert).await;
         assert!(duplicate.is_err(), "the unique index accepted a second row with the value of row 2");
@@ -895,7 +900,7 @@ fn dropping_blob_columns() {
 
         drop_column(&mut t, "d", "x").await.unwrap();
         check_no_orphans(&mut t).await.unwrap();
-        assert_eq!(get(&mut t, "d", &json!(0)).await.unwrap().unwrap()["y"]["size"], json!(7));
+        assert_eq!(as_json(&get(&mut t, "d", &json!(0)).await.unwrap().unwrap())["y"]["size"], json!(7));
     });
 }
 
@@ -1341,7 +1346,7 @@ fn rows_expire_with_their_index_entries() {
         let expires = c.time_ms + 10_000;
         let mut t = begin(&db).await;
         assert_eq!(
-            get_expiring(&mut t, "people", &json!(2)).await.unwrap().map(|(r, e)| (r["age"].clone(), e)),
+            get_expiring(&mut t, "people", &json!(2)).await.unwrap().map(|(r, e)| (as_json(&r)["age"].clone(), e)),
             Some((json!(4), Some(expires)))
         );
         check_indexes(&mut t, "people").await.unwrap();
@@ -1360,11 +1365,11 @@ fn rows_expire_with_their_index_entries() {
         assert!(matches!(dup, Err(Error::AlreadyExists(_))));
         tokio::time::sleep(std::time::Duration::from_millis(10_001)).await;
         let mut t = begin(&db).await;
-        assert_eq!(get(&mut t, "people", &json!(1)).await.unwrap(), None);
+        assert!(get(&mut t, "people", &json!(1)).await.unwrap().is_none());
         assert!(get(&mut t, "people", &json!(2)).await.unwrap().is_some());
         let q: Query = serde_json::from_value(json!({"index": "by_email"})).unwrap();
         let rows = query(&mut t, "people", &q).await.unwrap().rows;
-        assert_eq!(rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), vec![json!(2)]);
+        assert_eq!(rows.iter().map(|r| as_json(r)["id"].clone()).collect::<Vec<_>>(), vec![json!(2)]);
         check_indexes(&mut t, "people").await.unwrap();
         insert(&mut t, &blobs, "people", &json!({"id": 3, "email": "a@x", "age": 1}), InsertMode::Insert)
             .await
@@ -1445,7 +1450,7 @@ fn batch_row_operations() {
             .unwrap()
             .rows
             .iter()
-            .map(|r| r["age"].as_i64().unwrap())
+            .map(|r| as_json(r)["age"].as_i64().unwrap())
             .collect();
         assert_eq!(ages.iter().filter(|a| **a == 7).count(), 6, "{ages:?}");
         assert_eq!(ages.iter().filter(|a| **a == 8).count(), 3, "{ages:?}");
@@ -1525,14 +1530,18 @@ fn row_changes_follow_writes() {
                 break;
             }
         }
-        let summary: Vec<(u64, Json, bool)> =
-            got.iter().map(|c| (c["version"].as_u64().unwrap(), c["pk"].clone(), c["deleted"] == true)).collect();
+        let summary: Vec<(u64, Option<Vec<Json>>, bool)> =
+            got.iter().map(|c| (c.version, c.pk.clone(), c.deleted)).collect();
         assert_eq!(
             summary,
-            vec![(first, json!([0]), false), (second, json!([1]), true), (second, json!([2]), false)],
+            vec![
+                (first, Some(vec![json!(0)]), false),
+                (second, Some(vec![json!(1)]), true),
+                (second, Some(vec![json!(2)]), false)
+            ],
             "{got:?}"
         );
-        assert_eq!(got[2]["row"]["age"], json!(5));
+        assert_eq!(as_json(got[2].row.as_ref().unwrap())["age"], json!(5));
         assert_eq!(after, ChangeCursor::after_version(second));
         let page = row_changes(&mut t, "people", &after, 10).await.unwrap();
         assert!(page.changes.is_empty() && !page.more && page.next == after);

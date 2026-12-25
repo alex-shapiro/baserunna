@@ -3,7 +3,7 @@
 use crate::table::schema::{Datum, Row, valid_ident};
 use baserunna_util::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Value as Json, json};
 
 pub const COLUMNS_MAX: usize = 256;
 pub const ROW_MAX_BYTES: usize = 1 << 20;
@@ -438,14 +438,6 @@ pub fn datum(c: &EvColumn, v: &Json) -> Result<Datum> {
             _ => return Err(Error::invalid(format!("column {:?} expects a JSON object, got {v}", c.name))),
         },
     })
-}
-
-pub fn row_json(s: &EventSchema, row: &Row) -> Map<String, Json> {
-    let mut o = Map::new();
-    for c in &s.columns {
-        o.insert(c.name.clone(), row.get(&c.id).map_or(Json::Null, Datum::to_json));
-    }
-    o
 }
 
 #[cfg(test)]

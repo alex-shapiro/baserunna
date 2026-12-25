@@ -72,13 +72,18 @@ pub fn limit_error() -> Error {
     Error::invalid(format!("limit must be in 1..={}", api::PAGE_MAX))
 }
 
-/// Parses the JSON text of a row key, a filter, or a query.
-pub fn parse<T: serde::de::DeserializeOwned>(text: &RawValue) -> Result<T> {
-    if text.get().len() > PARSED_JSON_MAX_BYTES {
+fn check_parsed_json_len(len: usize) -> Result<()> {
+    if len > PARSED_JSON_MAX_BYTES {
         return Err(Error::TooLarge(format!(
             "row keys, filters, and queries are limited to {PARSED_JSON_MAX_BYTES} bytes"
         )));
     }
+    Ok(())
+}
+
+/// Parses the JSON text of a row key, a filter, or a query.
+pub fn parse<T: serde::de::DeserializeOwned>(text: &RawValue) -> Result<T> {
+    check_parsed_json_len(text.get().len())?;
     serde_json::from_str(text.get()).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))
 }
 
@@ -412,6 +417,9 @@ pub async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> 
             Ok(OpResult::Count(api::CountResult { count: n as u64 }))
         }
         Op::QueryRows { table, index, eq, range, filter, limit, reverse, cursor } => {
+            let total =
+                [eq, range, filter].into_iter().flatten().fold(0usize, |acc, v| acc.saturating_add(v.get().len()));
+            check_parsed_json_len(total)?;
             let query = Query {
                 index: index.clone(),
                 eq: parse_option(eq)?.unwrap_or_default(),

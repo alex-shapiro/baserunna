@@ -763,7 +763,7 @@ async fn select(
     sel: &Selection,
     limit: Option<usize>,
 ) -> Result<Vec<(Vec<Key>, Stored)>> {
-    let path = access_path(s, sel)?;
+    let path = access_path(s, sel.index.as_deref(), &sel.eq, sel.range.as_ref(), sel.filter.as_ref())?;
     let mut out = Vec::new();
     let Some(range) = path.range.clone() else { return Ok(out) };
     if limit == Some(0) {
@@ -1063,9 +1063,14 @@ impl AccessPath {
     }
 }
 
-fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
-    let filter = sel.filter.as_ref().map(|f| bind_filter(s, f)).transpose()?;
-    let (base, cols, index): (Vec<u8>, Vec<String>, Option<IndexDef>) = match &sel.index {
+fn access_path(
+    s: &TableSchema,
+    index: Option<&str>,
+    eq: &[Json],
+    range: Option<&api::RangeSpec>,
+    filter: Option<&Filter>,
+) -> Result<AccessPath> {
+    let (base, cols, index): (Vec<u8>, Vec<String>, Option<IndexDef>) = match index {
         None => (table_prefix(SPACE_ROWS, s.id), s.primary_key.clone(), None),
         Some(name) => {
             let idx = s.index(name).cloned().ok_or_else(|| Error::not_found(format!("index {name:?} not found")))?;
@@ -1079,11 +1084,11 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
             (index_prefix(s.id, idx.id), idx.columns.clone(), Some(idx))
         }
     };
-    if sel.eq.len() > cols.len() {
+    if eq.len() > cols.len() {
         return Err(Error::invalid("more equality values than key columns"));
     }
     let mut prefix = base.clone();
-    for (v, c) in sel.eq.iter().zip(&cols) {
+    for (v, c) in eq.iter().zip(&cols) {
         let col = s.column(c).ok_or_else(|| Error::internal("column missing"))?;
         let k = if v.is_null() { Key::Null } else { key_from_json(col.ty, v, c)? };
         tuple::encode_one(&mut prefix, &k);
@@ -1091,10 +1096,10 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
     let pfx_end = baserunna_util::prefix_end(&prefix).map(Bytes::from);
     let mut start = Bound::Included(Bytes::from(prefix.clone()));
     let mut end = pfx_end.clone().map(Bound::Excluded).unwrap_or(Bound::Unbounded);
-    if let Some(r) = &sel.range {
-        let c = cols
-            .get(sel.eq.len())
-            .ok_or_else(|| Error::invalid("range needs a key column after the equality values"))?;
+    let mut empty = false;
+    if let Some(r) = range {
+        let c =
+            cols.get(eq.len()).ok_or_else(|| Error::invalid("range needs a key column after the equality values"))?;
         let col = s.column(c).ok_or_else(|| Error::internal("column missing"))?;
         let enc = |v: &Json| -> Result<Vec<u8>> {
             let mut p = prefix.clone();
@@ -1108,10 +1113,10 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
             start = Bound::Included(Bytes::from(enc(v)?));
         }
         if let Some(v) = &r.gt {
-            start = match baserunna_util::prefix_end(&enc(v)?) {
-                Some(x) => Bound::Included(Bytes::from(x)),
-                None => return Ok(AccessPath { base, index, range: None, filter }),
-            };
+            match baserunna_util::prefix_end(&enc(v)?) {
+                Some(x) => start = Bound::Included(Bytes::from(x)),
+                None => empty = true,
+            }
         }
         if let Some(v) = &r.lt {
             end = Bound::Excluded(Bytes::from(enc(v)?));
@@ -1120,14 +1125,15 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
             end = baserunna_util::prefix_end(&enc(v)?).map(|x| Bound::Excluded(Bytes::from(x))).unwrap_or(end);
         }
     }
-    Ok(AccessPath { base, index, range: Some(KeyRange::new(start, end)), filter })
+    let filter = filter.map(|f| bind_filter(s, f)).transpose()?;
+    let range = (!empty).then(|| KeyRange::new(start, end));
+    Ok(AccessPath { base, index, range, filter })
 }
 
 pub async fn query(txn: &mut Txn, table: &str, q: &Query) -> Result<QueryResult> {
     let s = get_schema(txn, table).await?;
     let limit = crate::ops::page_limit(q.limit)?;
-    let sel = Selection { index: q.index.clone(), eq: q.eq.clone(), range: q.range.clone(), filter: q.filter.clone() };
-    let path = access_path(&s, &sel)?;
+    let path = access_path(&s, q.index.as_deref(), &q.eq, q.range.as_ref(), q.filter.as_ref())?;
     let Some(mut range) = path.range.clone() else {
         return Ok(QueryResult { rows: vec![], next_cursor: None });
     };

@@ -1342,9 +1342,10 @@ Responses include the `x-request-id` header (§7).
 If a request JSON body contains an integer outside of the signed and unsigned 64-bit ranges, the request is rejected with `400`.
 
 A parsed JSON value can use more than 100 times the memory of its text. The node therefore limits the text of
-each row key, `where`, `eq`, `range`, `filter`, and event query to 512 KiB (`PARSED_JSON_MAX_BYTES`). It returns
-`413 too_large` for longer text. The same limit applies to the complete JSON body of a request that does not
-write rows, records, or events and does not run a transaction, and to a console form.
+each row key, `where`, `filter`, and event query to 512 KiB (`PARSED_JSON_MAX_BYTES`). For a row query, the
+node applies this 512 KiB limit to the combined text of `eq`, `range`, and `filter`. It returns `413 too_large`
+for longer text. The same limit applies to the complete JSON body of a request that does not write rows,
+records, or events and does not run a transaction, and to a console form.
 
 Errors are returned as
 `{"error": {"code", "message", "retryable", "details"?}}`:

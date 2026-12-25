@@ -322,6 +322,29 @@ fn parsed_json_memory_is_bounded() {
 }
 
 #[test]
+fn query_rows_combined_json_is_bounded() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "docs", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+
+        let field = json_rows(PARSED_JSON_MAX_BYTES - 100, |_| r#"{"a":1}"#.to_string()).0;
+        let body = format!(
+            r#"{{"ops":[{{"query_rows":{{"table":"docs","eq":{field},"range":{{"gt":{field}}},"filter":{{"col":"v","op":"eq","value":{field}}}}}}}]}}"#
+        );
+        let (r, peak) = post_measured(&w, &t, "txn", body).await;
+        assert_eq!(r.status, 413, "{}", excerpt(&r));
+        assert!(peak <= 32 * MIB, "{:.1} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
 fn many_small_operations_stay_near_body_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {

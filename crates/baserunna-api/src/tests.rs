@@ -459,3 +459,10 @@ fn malformed_op_errors_identify_the_op() {
         assert!(err.starts_with(message), "{op}: {err}");
     }
 }
+
+#[test]
+fn append_request_defaults_to_empty_records() {
+    let req = AppendRequest::default();
+    assert_eq!(req.records.get(), "[]");
+    assert_eq!(serde_json::to_value(&req).unwrap(), json!({"records": []}));
+}

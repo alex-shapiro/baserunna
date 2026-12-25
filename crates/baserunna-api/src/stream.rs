@@ -247,7 +247,7 @@ pub struct Consumer {
     pub updated_at: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppendRequest {
     /// JSON text of an array of [`NewRecord`](crate::NewRecord).
@@ -263,6 +263,18 @@ pub struct AppendRequest {
     /// Encoding of record `value` fields, defaulting to `utf8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<Encoding>,
+}
+
+impl Default for AppendRequest {
+    fn default() -> Self {
+        Self {
+            records: crate::raw_json(&[(); 0]),
+            expect_seq: None,
+            create: false,
+            idempotency_key: None,
+            encoding: None,
+        }
+    }
 }
 
 /// Newline-delimited JSON request body with content type `application/x-ndjson`.

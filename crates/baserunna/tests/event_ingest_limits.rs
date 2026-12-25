@@ -614,7 +614,7 @@ fn stored_json_read_memory_stays_near_response_size() {
             assert!(peak <= 10 * r.body.len(), "console txn: {:.0} MiB", mib(peak));
         }
 
-        // A large flat object with unique keys exercises the streaming duplicate-key hash table.
+        // Check write memory for a large flat object with unique keys.
         let mut flat = String::with_capacity(15 * MIB);
         flat.push('{');
         for i in 0.. {

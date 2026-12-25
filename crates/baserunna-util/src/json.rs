@@ -27,8 +27,9 @@ pub fn reject_reserved_key(value: &serde_json::Value) -> serde_json::Result<()> 
     }
 }
 
-/// Validates `text` as a JSON value, removes whitespace between tokens, and rejects duplicate
-/// object keys and the object key reserved by `serde_json`.
+/// Validates `text` as JSON and removes whitespace between tokens.
+///
+/// Rejects duplicate object keys and the key reserved by `serde_json`.
 pub fn compact(text: &str) -> serde_json::Result<String> {
     let mut out = Vec::with_capacity(text.len());
     let mut parser = serde_json::Deserializer::from_str(text);
@@ -135,7 +136,7 @@ impl<'de> DeserializeSeed<'de> for SeqItem<'_> {
 #[derive(Deserialize)]
 struct KeyStr<'a>(#[serde(borrow)] Cow<'a, str>);
 
-/// Tracks seen keys for one JSON object without heap allocation up to `SMALL_OBJECT_KEYS`.
+/// Tracks seen keys for a JSON object. Stores up to `SMALL_OBJECT_KEYS` keys inline.
 enum SeenKeys<'de> {
     Small { keys: [Cow<'de, str>; SMALL_OBJECT_KEYS], len: usize },
     Large(HashSet<Cow<'de, str>>),

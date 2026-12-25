@@ -691,16 +691,15 @@ only.
       not explain the failure.
 - [ ] [untriaged · Tenant resource exhaustion] **Limit response bytes for table
       queries and row change feeds.** `table::query` and `table::row_changes`
-      cap only row count (`limit`, default 100, maximum 1,000), unlike
-      `stream::read` (`max_bytes`, default 4 MiB, maximum 16 MiB). A tenant can
-      insert 100 rows that each hold a 15 MiB compressible JSON value and read
-      all 100 rows in a single response, allocating gigabytes of heap against a
-      768 MiB node budget.
+      limit only the row count, up to 1,000 rows per page. By contrast,
+      `stream::read` limits each page to 4 MiB by default and 16 MiB at most.
+      A tenant can insert 100 rows that each hold a 15 MiB compressible JSON
+      value. A single query or change-feed request then reads all 100 rows at
+      once and allocates gigabytes of heap against a 768 MiB node budget.
 - [ ] [untriaged · Tenant resource exhaustion] **Truncate large cell and
-      transaction result previews in the web console.** The console escapes
-      every `&`, `'`, and `"` in full multi-megabyte cells and transaction
-      results (expanding them up to 6x) and copies the full HTML string several
-      times. A single 15.5 MiB string of `"` peaked at 589 MiB on the table
-      page and 713 MiB on the transaction runner inside `baserunna-server`.
-
-
+      transaction result previews in the web console.** The console renders
+      full multi-megabyte cells and transaction results inside HTML pages.
+      HTML escaping expands `&`, `'`, and `"` up to 6x, and page rendering
+      copies the full HTML string several times. A single 15.5 MiB string of
+      `"` peaked at 589 MiB on the table page and 713 MiB on the transaction
+      runner inside `baserunna-server`.

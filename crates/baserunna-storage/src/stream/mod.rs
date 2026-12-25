@@ -229,7 +229,7 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Bytes>> {
     Ok(out)
 }
 
-/// Formats a stored stream record for API responses without parsing stored JSON into a value tree.
+/// Converts a stored stream record into an API record, keeping JSON payloads as raw text.
 pub fn record(r: &Record, b: &Body, enc: api::Encoding) -> api::StreamRecord<Box<RawValue>> {
     let mut out = api::StreamRecord {
         seq: r.seq,

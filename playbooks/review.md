@@ -2,7 +2,7 @@
 
 Use a review to decide whether the branch improves the product. Apply only the few changes that matter most. A review requires judgment. It is not a search for defects. A long list of findings shows a poor review.
 
-You own every subsystem that the branch touches. Reviewers give advice. You make the decisions.
+You are the gatekeeper, not a reviewer or a fixer. You own every subsystem that the branch touches. Run every reviewer and every fixer in a sub-agent. Do not edit repository code yourself. Reviewers give advice. Fixers apply approved edits. You guard the scope of the branch.
 
 ## Priorities
 
@@ -20,7 +20,7 @@ Start the review from `BRIEF.md`, created during the [feature playbook](feature.
 
 ## Reviewers
 
-Run each reviewer in a sub-agent to keep the reviewer independent from the fixer. Each reviewer has a specific job and prompt below. Use each prompt exactly as written, and add these items:
+Run each reviewer in a sub-agent so it stays independent from triage and from the fixers. Each reviewer has a specific job and prompt below. Use each prompt exactly as written, and add these items:
 
 - the base branch
 - the list of findings that you rejected in earlier rounds, with the reason for each rejection
@@ -109,19 +109,41 @@ End with the most important problem outside these instructions.
 
 ## Triage
 
-Treat every finding as a claim that requires proof. Reject findings by default. Accept a finding only if all of these conditions are true:
+Treat every finding as a claim that requires proof. Reject findings by default. Split each bundled finding into separate atomic changes before deciding. Each sub-part, including extra instances of a cause and secondary refactors, must pass on its own. Accept an atomic change only if all of these conditions are true:
 
 1. **It is real.** For a bug, you reproduced it with a realistic test from the feature playbook. For a design finding, you checked the argument against the code.
 2. **It matters.** A user or operator notices the problem in normal use, or it breaks a goal in section 1 of `SPEC.md`. A finding also matters if its fix simplifies the system.
 3. **The fix is in proportion.** The fix costs less than the problem. Prefer fixes that delete code. If the fix adds a mechanism to repair a different mechanism, ask whether the first mechanism should exist.
 
+Do not plan an implementation before deciding. Finish all triage decisions and record them in `BRIEF.md` before you launch any fixer.
+
 A "redesign" or "do not merge" verdict has the highest priority. If you agree, stop all fixes. Return to step 2 of the feature playbook and add the new design as a candidate. If you disagree, write your reason in `BRIEF.md`.
 
-Record each decision on a single line in `BRIEF.md`. Include the finding, whether you accepted or rejected it, and your reason. If you reject a significant finding because it is outside the scope of the branch, add it to `TODO.md`. Do not record other rejected findings in `TODO.md`.
+Record each decision on a single line in `BRIEF.md`. Include the atomic change, whether you accepted or rejected it, and your reason. If you reject a significant finding because it is outside the scope of the branch, add it to `TODO.md`. Do not record other rejected findings in `TODO.md`.
 
 ## Fixing
 
-Commit each fix separately. In each commit message, state the problem, the fix, and the test or measurement results.
+Run a separate fixer sub-agent for each accepted change. Run fixers sequentially to avoid merge conflicts and keep each commit isolated. Give each fixer only the approved scope and the exact problem to solve. Do not let a fixer widen scope or fix rejected parts of a finding.
+
+After each fixer finishes, inspect its diff and commit message. Verify that the diff matches the approved scope, stays in proportion, and adds only tests that provide independent protection. If the diff exceeds the approved scope or adds unnecessary code, revert the commit and run the fixer again with tighter bounds.
+
+### Fixer Prompt
+
+```
+Implement one approved review fix on this branch. Read AGENTS.md and
+SPEC.md. Do not change anything outside the approved scope below. Do not
+edit BRIEF.md, and do not push.
+
+Approved scope: <the single atomic change and what is out of scope>
+
+Prefer the smallest fix that solves the problem, and delete code where
+possible. Add a test only if existing tests do not already cover the
+behavior. Run formatting and the relevant tests, then commit only the
+files for this fix. In the commit message, state the problem, the fix,
+and the test or measurement results.
+
+Report the commit hash, `git diff --stat`, and the test results.
+```
 
 ## Tradeoffs
 
@@ -148,7 +170,7 @@ Work autonomously until the task is complete.
 
 Claude Opus 5.5 is the strongest model for reasoning and coding. Gemini Argon 4 is the strongest model for writing. After you finish the review loop, use Gemini to copy-edit the branch and create the PR.
 
-Check whether the environment provides the Antigravity CLI `agy`. The CLI is available only on a local machine. If `agy` is not available, tell the user and skip this step.
+If you are already running in Antigravity, run `playbooks/copyedit.md` directly instead of calling `agy`. Otherwise, check whether the environment provides the Antigravity CLI `agy`. The CLI is available only on a local machine. If `agy` is not available, tell the user and skip this step.
 
 Run Gemini with this exact command:
 

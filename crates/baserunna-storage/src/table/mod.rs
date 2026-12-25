@@ -11,7 +11,8 @@ use baserunna_api::{self as api, b64, raw_json};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use schema::{
-    ColType, Column, Datum, IndexDef, IndexState, Row, TableSchema, datum_from_json, datum_from_text, key_from_json,
+    ColType, Column, Datum, IndexDef, IndexState, MAX_COLUMNS, Row, TableSchema, datum_from_json, datum_from_text,
+    key_from_json,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -458,7 +459,11 @@ impl BlobResolver<'_> {
 type ColumnTexts<'a> = BTreeMap<String, &'a RawValue>;
 
 fn column_texts(object: &RawValue) -> Result<ColumnTexts<'_>> {
-    serde_json::from_str(object.get()).map_err(|e| Error::invalid(format!("a row must be a JSON object: {e}")))
+    let mut de = serde_json::Deserializer::from_str(object.get());
+    let columns = api::json::deserialize_bounded_map(&mut de, MAX_COLUMNS, "a row has at most 256 columns")
+        .and_then(|columns| de.end().map(|()| columns))
+        .map_err(|e| Error::invalid(format!("a row must be a JSON object: {e}")))?;
+    Ok(columns)
 }
 
 async fn row_from_json(

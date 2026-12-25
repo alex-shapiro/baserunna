@@ -30,7 +30,6 @@ pub const READ_BYTES_DEFAULT: usize = 4 << 20;
 pub const READ_BYTES_MAX: usize = 16 << 20;
 pub const SCAN_LIMIT_DEFAULT: usize = 10_000;
 pub const SCAN_LIMIT_MAX: usize = 100_000;
-const HEADERS_MAX: usize = 64;
 const HEADER_NAME_MAX: usize = 128;
 const HEADER_VALUE_MAX: usize = 4096;
 /// The longest retention: ten years.
@@ -152,7 +151,7 @@ impl Body {
             BODY_JSON => true,
             _ => return Err(DecodeError("bad record body flags")),
         };
-        let n = r.len(HEADERS_MAX)?;
+        let n = r.len(api::STREAM_HEADERS_MAX)?;
         let mut headers: Vec<(String, String)> = Vec::with_capacity(n);
         for _ in 0..n {
             let (k, v) = (r.string()?, r.string()?);
@@ -192,9 +191,6 @@ fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
         (None, Some(j)) => Body::json(j.get())?,
         _ => return Err(Error::invalid("a record has exactly one of value and json")),
     };
-    if r.headers.len() > HEADERS_MAX {
-        return Err(Error::invalid(format!("a record has at most {HEADERS_MAX} headers")));
-    }
     for (k, v) in &r.headers {
         if k.is_empty() || k.len() > HEADER_NAME_MAX || v.len() > HEADER_VALUE_MAX {
             return Err(Error::invalid(format!(

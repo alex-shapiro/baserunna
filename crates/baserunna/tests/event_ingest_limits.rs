@@ -417,15 +417,26 @@ fn rejected_row_and_record_memory_stays_near_body_size() {
         for (route, body) in [
             ("tables/t/rows", format!(r#"{{"rows":{objects}}}"#)),
             ("tables/t/rows", format!(r#"{{"row":{{"id":{objects}}}}}"#)),
-            ("tables/t/rows", format!(r#"{{"row":{{{columns}}}}}"#)),
             ("txn", format!(r#"{{"ops":[{{"insert_row":{{"table":"t","row":{objects}}}}}]}}"#)),
             ("txn", format!(r#"{{"ops":[{{"append":{{"stream":"s","records":{records}}}}}]}}"#)),
             ("streams/s/records", format!(r#"{{"records":{records}}}"#)),
-            ("streams/s/records", format!(r#"{{"records":[{{"json":1,"headers":{{{headers}}}}}]}}"#)),
         ] {
             let (r, peak) = post_measured(&w, &t, route, body).await;
             assert!((400..500).contains(&r.status), "{route}: {}", excerpt(&r));
             assert!(peak <= 384 * MIB, "{route}: {:.0} MiB", mib(peak));
+        }
+        for (route, body) in [
+            ("tables/t/rows", format!(r#"{{"row":{{{columns}}}}}"#)),
+            (
+                "txn",
+                format!(
+                    r#"{{"ops":[{{"append":{{"stream":"s","records":[{{"json":1,"headers":{{{headers}}}}}]}}}}]}}"#
+                ),
+            ),
+        ] {
+            let (r, peak) = post_measured(&w, &t, route, body).await;
+            assert_eq!(r.status, 400, "{route}: {}", excerpt(&r));
+            assert!(peak <= 128 * MIB, "{route}: {:.0} MiB", mib(peak));
         }
         let headed_body = {
             let short_headers = (0..32).map(|i| format!(r#""{i}":"0""#)).collect::<Vec<_>>().join(",");

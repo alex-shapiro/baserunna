@@ -466,3 +466,22 @@ fn append_request_defaults_to_empty_records() {
     assert_eq!(req.records.get(), "[]");
     assert_eq!(serde_json::to_value(&req).unwrap(), json!({"records": []}));
 }
+
+#[test]
+fn new_record_rejects_excess_headers_during_deserialization() {
+    let header_pairs = |n: usize| (0..n).map(|i| format!(r#""h{i}":"v""#)).collect::<Vec<_>>().join(",");
+    let ok: NewRecord =
+        serde_json::from_str(&format!(r#"{{"json":1,"headers":{{{}}}}}"#, header_pairs(STREAM_HEADERS_MAX))).unwrap();
+    assert_eq!(ok.headers.len(), STREAM_HEADERS_MAX);
+    let dup: NewRecord =
+        serde_json::from_str(&format!(r#"{{"json":1,"headers":{{{},"h0":"v2"}}}}"#, header_pairs(STREAM_HEADERS_MAX)))
+            .unwrap();
+    assert_eq!(dup.headers.len(), STREAM_HEADERS_MAX);
+    assert_eq!(dup.headers["h0"], "v2");
+    let err = serde_json::from_str::<NewRecord>(&format!(
+        r#"{{"json":1,"headers":{{{}}}}}"#,
+        header_pairs(STREAM_HEADERS_MAX + 1)
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("a record has at most 64 headers"), "{err}");
+}

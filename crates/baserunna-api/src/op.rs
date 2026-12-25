@@ -16,6 +16,9 @@ pub const PAGE_MAX: usize = 1000;
 /// Maximum number of operations in a request.
 pub const TXN_MAX_OPS: usize = 10_000;
 
+/// Maximum number of headers on a stream record.
+pub const STREAM_HEADERS_MAX: usize = 64;
+
 /// Transaction operation, such as `{"get": {"key": "k"}}`. Key and value fields use the transaction's
 /// [`Encoding`](crate::Encoding).
 ///
@@ -297,8 +300,12 @@ pub struct NewRecord {
     /// JSON text of the body. The text `null` is a body.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub json: Option<Box<RawValue>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_headers")]
     pub headers: BTreeMap<String, String>,
+}
+
+fn deserialize_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    json::deserialize_bounded_map(deserializer, STREAM_HEADERS_MAX, "a record has at most 64 headers")
 }
 
 /// Stream read parameters. Specify at most one start position: `from_seq`, `from_time`, `tail`,

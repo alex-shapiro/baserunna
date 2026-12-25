@@ -273,6 +273,8 @@ pub fn valid_ident(s: &str) -> bool {
         && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+pub(crate) const MAX_COLUMNS: usize = 256;
+
 impl TableSchema {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
@@ -286,8 +288,8 @@ impl TableSchema {
         if !valid_ident(&self.name) {
             return Err(Error::invalid(format!("invalid table name {:?}", self.name)));
         }
-        if self.columns.is_empty() || self.columns.len() > 256 {
-            return Err(Error::invalid("a table needs 1..=256 columns"));
+        if self.columns.is_empty() || self.columns.len() > MAX_COLUMNS {
+            return Err(Error::invalid(format!("a table needs 1..={MAX_COLUMNS} columns")));
         }
         let mut seen = std::collections::BTreeSet::new();
         for c in &self.columns {

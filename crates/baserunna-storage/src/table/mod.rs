@@ -1075,6 +1075,7 @@ fn access_path(
     range: Option<&api::RangeSpec>,
     filter: Option<&Filter>,
 ) -> Result<AccessPath> {
+    let filter = filter.map(|f| bind_filter(s, f)).transpose()?;
     let (base, cols, index): (Vec<u8>, Vec<String>, Option<IndexDef>) = match index {
         None => (table_prefix(SPACE_ROWS, s.id), s.primary_key.clone(), None),
         Some(name) => {
@@ -1101,7 +1102,6 @@ fn access_path(
     let pfx_end = baserunna_util::prefix_end(&prefix).map(Bytes::from);
     let mut start = Bound::Included(Bytes::from(prefix.clone()));
     let mut end = pfx_end.clone().map(Bound::Excluded).unwrap_or(Bound::Unbounded);
-    let mut empty = false;
     if let Some(r) = range {
         let c =
             cols.get(eq.len()).ok_or_else(|| Error::invalid("range needs a key column after the equality values"))?;
@@ -1118,10 +1118,10 @@ fn access_path(
             start = Bound::Included(Bytes::from(enc(v)?));
         }
         if let Some(v) = &r.gt {
-            match baserunna_util::prefix_end(&enc(v)?) {
-                Some(x) => start = Bound::Included(Bytes::from(x)),
-                None => empty = true,
-            }
+            start = match baserunna_util::prefix_end(&enc(v)?) {
+                Some(x) => Bound::Included(Bytes::from(x)),
+                None => return Ok(AccessPath { base, index, range: None, filter }),
+            };
         }
         if let Some(v) = &r.lt {
             end = Bound::Excluded(Bytes::from(enc(v)?));
@@ -1130,9 +1130,7 @@ fn access_path(
             end = baserunna_util::prefix_end(&enc(v)?).map(|x| Bound::Excluded(Bytes::from(x))).unwrap_or(end);
         }
     }
-    let filter = filter.map(|f| bind_filter(s, f)).transpose()?;
-    let range = (!empty).then(|| KeyRange::new(start, end));
-    Ok(AccessPath { base, index, range, filter })
+    Ok(AccessPath { base, index, range: Some(KeyRange::new(start, end)), filter })
 }
 
 pub async fn query(txn: &mut Txn, table: &str, q: &Query) -> Result<QueryResult> {

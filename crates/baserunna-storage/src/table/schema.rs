@@ -6,7 +6,7 @@ use baserunna_api as api;
 use baserunna_api::b64;
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
-use baserunna_util::json::compact;
+use baserunna_util::json::{compact, reject_reserved_key};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
@@ -159,7 +159,8 @@ impl TryFrom<Json> for JsonDoc {
     type Error = serde_json::Error;
 
     fn try_from(value: Json) -> serde_json::Result<JsonDoc> {
-        let text = RawValue::from_string(compact(&value.to_string())?)?;
+        reject_reserved_key(&value)?;
+        let text = serde_json::value::to_raw_value(&value)?;
         Ok(JsonDoc { text, value: value.into() })
     }
 }
@@ -491,6 +492,8 @@ mod tests {
         let mut back = decode_row(&enc).unwrap();
         back.insert(7, Datum::Null);
         assert_eq!(back, row);
+        let reserved = json!({"a": [{"$serde_json::private::RawValue": 1}]});
+        assert!(JsonDoc::try_from(reserved).unwrap_err().to_string().contains("reserved"));
     }
 
     #[test]

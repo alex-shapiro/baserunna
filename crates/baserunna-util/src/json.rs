@@ -6,7 +6,25 @@ use std::collections::HashSet;
 use std::fmt;
 
 const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+const RESERVED_KEY_ERROR: &str = "the object key $serde_json::private::RawValue is reserved";
 const SMALL_OBJECT_KEYS: usize = 8;
+
+/// Rejects `value` if any object contains the key reserved by `serde_json`.
+pub fn reject_reserved_key(value: &serde_json::Value) -> serde_json::Result<()> {
+    match value {
+        serde_json::Value::Array(items) => items.iter().try_for_each(reject_reserved_key),
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == RESERVED_KEY {
+                    return Err(serde_json::Error::custom(RESERVED_KEY_ERROR));
+                }
+                reject_reserved_key(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Validates `text` as a JSON value, removes whitespace between tokens, and rejects duplicate
 /// object keys and the object key reserved by `serde_json`.
@@ -77,7 +95,7 @@ impl<'de> Visitor<'de> for CompactSeed<'_> {
         let mut first = true;
         while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
             if key == RESERVED_KEY {
-                return Err(A::Error::custom("the object key $serde_json::private::RawValue is reserved"));
+                return Err(A::Error::custom(RESERVED_KEY_ERROR));
             }
             if !first {
                 self.out.push(b',');

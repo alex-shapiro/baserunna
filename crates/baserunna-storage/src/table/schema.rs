@@ -6,7 +6,7 @@ use baserunna_api as api;
 use baserunna_api::b64;
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
-use baserunna_util::json::{compact, reject_reserved_key};
+use baserunna_util::json::compact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -152,8 +152,7 @@ impl TryFrom<Json> for JsonDoc {
     type Error = serde_json::Error;
 
     fn try_from(value: Json) -> serde_json::Result<JsonDoc> {
-        let text = value.to_string();
-        reject_reserved_key(&text)?;
+        let text = compact(&value.to_string())?;
         Ok(JsonDoc { text, value: value.into() })
     }
 }

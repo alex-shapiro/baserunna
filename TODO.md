@@ -689,3 +689,11 @@ only.
       measured window. The cause is unknown. In a probe test, new file
       timestamps were at most 0.3 ms behind the system clock. That delay does
       not explain the failure.
+- [ ] [untriaged · Tenant resource exhaustion] **Limit response bytes for table
+      queries and row change feeds.** `table::query` and `table::row_changes`
+      cap only row count (`limit`, default 100, maximum 1,000), unlike
+      `stream::read` (`max_bytes`, default 4 MiB, maximum 16 MiB). A tenant can
+      insert 100 rows that each hold a 15 MiB compressible JSON value and read
+      all 100 rows in a single response, allocating gigabytes of heap against a
+      768 MiB node budget.
+

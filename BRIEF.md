@@ -41,3 +41,11 @@ Reasoning settles the choice without a contest.
 
 - `ISOLATION_PLAN.md` (Milestone 1 follow-ups: bulk insert row and partition limits, block-by-block part merges, event maintenance concurrency, transaction result byte limits; Milestones 3–5: per-tenant workers and Linux cgroup limits).
 - `TODO.md` (Related blockers: comparing large JSON documents in filters without a tree, charging request parsing and bulk insert memory to `MemoryGate`, and preserving explicit `null` in columns with defaults).
+
+## Review Triage (Round 1)
+
+- D1 (Web console reads still parse stored JSON into `serde_json::Value` trees): Accepted. Verified in `console/mod.rs:185`, `console/db.rs:566-598`, and `console/streams.rs:148`; a 15 MiB JSON row expands to ~5 GiB on `table_page` outside future tenant cgroups.
+- D2 (Replace hand-rolled `KeySet` and byte arena in `baserunna-util/src/json.rs` with 8-slot inline array + `HashSet<Cow<'de, str>>`): Accepted. Deletes ~75 lines of custom hash table and arena code while keeping memory bounded.
+- D3 (`JsonDoc::try_from(Json)` re-parses via `compact(&value.to_string())` on every JSON event row): Accepted. Verified `events/mod.rs:300` -> `events/schema.rs:436` calls `JsonDoc::try_from` on every JSON event row; check `RESERVED_KEY` on `&Json` and use `to_raw_value` directly.
+- Out-of-scope (Table queries and row change feeds have no response byte limit): Rejected as out of scope for this branch; recorded in `TODO.md` under Untriaged.
+

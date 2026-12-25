@@ -229,23 +229,23 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Bytes>> {
     Ok(out)
 }
 
-/// Formats a stored stream record for API responses.
-pub fn record(r: &Record, b: &Body, enc: api::Encoding) -> api::StreamRecord {
+/// Formats a stored stream record for API responses without parsing stored JSON into a value tree.
+pub fn record(r: &Record, b: &Body, enc: api::Encoding) -> api::StreamRecord<Box<RawValue>> {
     let mut out = api::StreamRecord {
         seq: r.seq,
         time: r.time_ms,
         headers: b.headers.iter().cloned().collect(),
         ..api::StreamRecord::default()
     };
-    match b.json_value() {
-        Some(v) => out.json = Some(v),
-        None => (out.value, out.value_b64) = enc.text(&b.data),
+    if b.json
+        && let Ok(text) = std::str::from_utf8(&b.data)
+        && let Ok(raw) = RawValue::from_string(text.to_owned())
+    {
+        out.json = Some(raw);
+    } else {
+        (out.value, out.value_b64) = enc.text(&b.data);
     }
     out
-}
-
-pub fn record_json(r: &Record, b: &Body, enc: api::Encoding) -> Json {
-    serde_json::to_value(record(r, b, enc)).expect("stream records serialize")
 }
 
 /// Reads the catalog entry for `name` and pins it in `txn`'s read set.

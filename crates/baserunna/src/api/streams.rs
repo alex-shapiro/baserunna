@@ -20,6 +20,7 @@ use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -308,7 +309,7 @@ async fn read(
     if format == Format::Ndjson {
         let mut body = Vec::new();
         for (r, b) in &out.records {
-            body.extend_from_slice(stream::record_json(r, b, enc).to_string().as_bytes());
+            serde_json::to_writer(&mut body, &stream::record(r, b, enc)).expect("record serializes");
             body.push(b'\n');
         }
         let mut resp = Response::new(axum::body::Body::from(body));
@@ -329,7 +330,7 @@ fn starting_anywhere(spec: ReadSpec) -> ReadSpec {
     ReadSpec { from_seq: None, from_time: None, tail: None, consumer: None, ..spec }
 }
 
-fn record_page(out: &ReadOut, enc: Encoding, version: u64) -> api::RecordPage {
+fn record_page(out: &ReadOut, enc: Encoding, version: u64) -> api::RecordPage<Box<RawValue>> {
     api::RecordPage {
         records: out.records.iter().map(|(r, b)| stream::record(r, b, enc)).collect(),
         next_seq: out.next_seq,
@@ -396,7 +397,8 @@ fn events(node: Arc<Node>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> 
                 }
             };
             for (r, b) in &out.records {
-                let ev = format!("id: {}\ndata: {}\n\n", r.seq, stream::record_json(r, b, enc));
+                let record = serde_json::to_string(&stream::record(r, b, enc)).expect("record serializes");
+                let ev = format!("id: {}\ndata: {record}\n\n", r.seq);
                 if tx.send(Bytes::from(ev)).await.is_err() {
                     return;
                 }
@@ -434,11 +436,15 @@ fn events(node: Arc<Node>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> 
     resp
 }
 
-async fn query(Extension(ctx): Extension<DbCtx>, Path(p): PathMap, JsonBody(b): JsonBody<Json>) -> Result<J> {
+async fn query(
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+    JsonBody(b): JsonBody<Json>,
+) -> Result<axum::Json<api::RecordPage<Box<RawValue>>>> {
     let name = param(&p, "s")?.to_string();
     let (spec, c, enc) = query_spec(b)?;
     let (out, v) = read_once(&ctx.db, c, &name, &spec).await?;
-    Ok(axum::Json(serde_json::to_value(record_page(&out, enc, v)).expect("records serialize")))
+    Ok(axum::Json(record_page(&out, enc, v)))
 }
 
 /// Parses [`ReadSpec`], [`Consistency`], and [`Encoding`] from an [`api::RecordQuery`] body.

@@ -382,8 +382,9 @@ pub struct RecordQuery {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RecordPage {
-    pub records: Vec<StreamRecord>,
+#[serde(bound(deserialize = "J: Deserialize<'de>"))]
+pub struct RecordPage<J = Json> {
+    pub records: Vec<StreamRecord<J>>,
     /// Next `from_seq` of a forward read, or next `until_seq` of a reverse read.
     pub next_seq: u64,
     pub first_seq: u64,

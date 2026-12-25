@@ -355,14 +355,14 @@ pub enum OpResult {
     /// `trim_stream`, and `set_consumer`.
     Done(Empty),
     Increment(IncrementResult),
-    GetRow(RowResult),
-    QueryRows(RowsResult),
+    GetRow(RowResult<Box<RawValue>>),
+    QueryRows(RowsResult<Box<RawValue>>),
     /// Result of `update_row` and `delete_row`.
     Found(FoundResult),
     /// Result of `update_rows`, `delete_rows`, and `insert_events`.
     Count(CountResult),
     Append(AppendResult),
-    ReadStream(RecordsResult),
+    ReadStream(RecordsResult<Box<RawValue>>),
     StreamInfo(StreamState),
     GetConsumer(ConsumerResult),
     QueryEvents(Json),
@@ -374,7 +374,7 @@ impl OpResult {
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
         let parsed = match self {
             OpResult::Raw(raw) => serde_json::from_str(raw.get()),
-            other => serde_json::to_value(other).and_then(serde_json::from_value),
+            other => serde_json::to_string(other).and_then(|s| serde_json::from_str(&s)),
         };
         parsed.map_err(|err| err.to_string())
     }

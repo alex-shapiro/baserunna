@@ -8,7 +8,8 @@ use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
 use baserunna_util::json::compact;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -123,23 +124,29 @@ pub struct TableSchema {
 /// JSON column value stored as text and parsed on the first call to `value`.
 #[derive(Clone, Debug)]
 pub struct JsonDoc {
-    text: String,
+    text: Box<RawValue>,
     value: OnceLock<Json>,
 }
 
 impl JsonDoc {
     /// Validates `text` and removes its whitespace.
     pub fn parse(text: &str) -> serde_json::Result<JsonDoc> {
-        Ok(JsonDoc { text: compact(text)?, value: OnceLock::new() })
+        let text = RawValue::from_string(compact(text)?)?;
+        Ok(JsonDoc { text, value: OnceLock::new() })
+    }
+
+    /// Returns the stored compact JSON text.
+    pub fn raw(&self) -> &RawValue {
+        &self.text
     }
 
     /// Returns `true` for an object or an array. Does not parse the text.
     pub fn is_container(&self) -> bool {
-        self.text.starts_with(['{', '['])
+        self.text.get().starts_with(['{', '['])
     }
 
     pub fn value(&self) -> &Json {
-        self.value.get_or_init(|| serde_json::from_str(&self.text).expect("rows contain only valid JSON"))
+        self.value.get_or_init(|| serde_json::from_str(self.text.get()).expect("rows contain only valid JSON"))
     }
 
     /// Frees the parsed value and keeps the text.
@@ -152,7 +159,7 @@ impl TryFrom<Json> for JsonDoc {
     type Error = serde_json::Error;
 
     fn try_from(value: Json) -> serde_json::Result<JsonDoc> {
-        let text = compact(&value.to_string())?;
+        let text = RawValue::from_string(compact(&value.to_string())?)?;
         Ok(JsonDoc { text, value: value.into() })
     }
 }
@@ -173,6 +180,21 @@ pub enum Datum {
     Bytes(Vec<u8>),
     Json(JsonDoc),
     Blob(BlobRef),
+}
+
+impl Serialize for Datum {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Datum::Null => serializer.serialize_unit(),
+            Datum::Bool(b) => serializer.serialize_bool(*b),
+            Datum::Int(i) => serializer.serialize_i64(*i),
+            Datum::Float(f) => serializer.serialize_f64(*f),
+            Datum::Str(s) => serializer.serialize_str(s),
+            Datum::Bytes(b) => serializer.serialize_str(&b64::encode(b)),
+            Datum::Json(j) => j.raw().serialize(serializer),
+            Datum::Blob(r) => crate::ops::blob_meta(r).serialize(serializer),
+        }
+    }
 }
 
 impl Datum {
@@ -202,23 +224,6 @@ impl Datum {
     pub fn is_null(&self) -> bool {
         matches!(self, Datum::Null)
     }
-
-    pub fn to_json(&self) -> Json {
-        match self {
-            Datum::Null => Json::Null,
-            Datum::Bool(b) => json!(b),
-            Datum::Int(i) => json!(i),
-            Datum::Float(f) => json!(f),
-            Datum::Str(s) => json!(s),
-            Datum::Bytes(b) => json!(b64::encode(b)),
-            Datum::Json(j) => j.value().clone(),
-            Datum::Blob(r) => blob_json(r),
-        }
-    }
-}
-
-pub fn blob_json(r: &BlobRef) -> Json {
-    serde_json::to_value(crate::ops::blob_meta(r)).expect("blob metadata serializes")
 }
 
 /// Convert a JSON value to a datum of `ty`. Blob columns return the staged
@@ -417,7 +422,7 @@ pub fn encode_row(row: &Row) -> Vec<u8> {
             }
             Datum::Json(j) => {
                 w.u8(D_JSON);
-                w.str(&j.text);
+                w.str(j.text.get());
             }
             Datum::Null | Datum::Blob(_) => unreachable!("filtered above"),
         }
@@ -440,7 +445,10 @@ pub fn decode_row(data: &[u8]) -> DResult<Row> {
             D_FLOAT => Datum::Float(f64::from_bits(r.u64()?)),
             D_STR => Datum::Str(r.string()?),
             D_BYTES => Datum::Bytes(r.bytes()?.to_vec()),
-            D_JSON => Datum::Json(JsonDoc { text: r.string()?, value: OnceLock::new() }),
+            D_JSON => Datum::Json(JsonDoc {
+                text: RawValue::from_string(r.string()?).map_err(|_| DecodeError("bad stored json"))?,
+                value: OnceLock::new(),
+            }),
             _ => return Err(DecodeError("bad datum tag")),
         };
         row.insert(id, d);
@@ -467,6 +475,7 @@ mod col_type_tests {
 mod tests {
     use super::*;
     use baserunna_util::rng::Rng;
+    use serde_json::json;
 
     #[test]
     fn row_roundtrip() {

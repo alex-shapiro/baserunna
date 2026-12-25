@@ -560,8 +560,8 @@ impl MetaCmd {
     }
 }
 
-fn from_row<T: DeserializeOwned>(v: Json) -> Result<T> {
-    serde_json::from_value(v).map_err(|e| Error::internal(format!("bad metadata row: {e}")))
+fn from_row<T: DeserializeOwned>(v: Box<serde_json::value::RawValue>) -> Result<T> {
+    serde_json::from_str(v.get()).map_err(|e| Error::internal(format!("bad metadata row: {e}")))
 }
 
 fn to_row<T: Serialize>(v: &T) -> Json {
@@ -716,8 +716,14 @@ pub async fn list_nodes(txn: &mut Txn) -> Result<Vec<NodeRecord>> {
     query_all(txn, "nodes", Query::default()).await
 }
 
+#[derive(Deserialize)]
+struct ConfigRow {
+    value: Option<String>,
+}
+
 pub async fn get_config(txn: &mut Txn, key: &str) -> Result<Option<String>> {
-    Ok(table::get(txn, "config", &json!(key)).await?.and_then(|r| r["value"].as_str().map(|s| s.to_string())))
+    let Some(r) = table::get(txn, "config", &json!(key)).await? else { return Ok(None) };
+    Ok(from_row::<ConfigRow>(r)?.value)
 }
 
 pub async fn is_migrated(txn: &mut Txn) -> Result<bool> {
@@ -748,8 +754,14 @@ impl Count {
     }
 }
 
+#[derive(Deserialize)]
+struct CountRow {
+    count: Option<i64>,
+}
+
 pub(crate) async fn count(txn: &mut Txn, c: Count, key: &str) -> Result<i64> {
-    Ok(table::get(txn, "counts", &json!([c.name(), key])).await?.and_then(|r| r["count"].as_i64()).unwrap_or(0))
+    let Some(r) = table::get(txn, "counts", &json!([c.name(), key])).await? else { return Ok(0) };
+    Ok(from_row::<CountRow>(r)?.count.unwrap_or(0))
 }
 
 /// Adds `delta` to a counter, deleting the row when the count reaches zero.

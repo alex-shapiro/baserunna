@@ -253,7 +253,7 @@ fn op_results_match_wire_format() {
     let cases = [
         (OpResult::GetRow(RowResult::default()), json!({"found": false})),
         (
-            OpResult::GetRow(RowResult { found: true, row: Some(json!({"a": 1})), expires_at: Some(9) }),
+            OpResult::GetRow(RowResult { found: true, row: Some(raw_json(&json!({"a": 1}))), expires_at: Some(9) }),
             json!({"found": true, "row": {"a": 1}, "expires_at": 9}),
         ),
         (OpResult::QueryRows(RowsResult { rows: vec![], next_cursor: None }), json!({"rows": [], "next_cursor": null})),
@@ -281,7 +281,8 @@ fn op_results_match_wire_format() {
         (OpResult::Done(Empty {}), json!({})),
     ];
     for (r, want) in cases {
-        assert_eq!(serde_json::to_value(&r).unwrap(), want);
+        let got: Json = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(got, want);
     }
 }
 

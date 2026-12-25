@@ -299,6 +299,34 @@ async fn get_measured(w: &World, token: &str, route: &str) -> (Resp, usize) {
     (r, peak)
 }
 
+/// Sends a console request with a session cookie and returns the response and the peak heap growth.
+async fn console_measured(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> (Resp, usize) {
+    let mut b = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("cookie", format!("{}={token}", baserunna::api::SESSION_COOKIE));
+    let body = match form {
+        Some(f) => {
+            b = b.header("content-type", "application/x-www-form-urlencoded");
+            Bytes::from(f)
+        }
+        None => Bytes::new(),
+    };
+    let req = b.body(axum::body::Body::from(body)).expect("request");
+    let before = reset_peak_bytes();
+    let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let body = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
+    let peak = peak_growth_bytes(before);
+    eprintln!(
+        "{method} {path}: status {}, {:.1} MiB response, heap peak +{:.0} MiB",
+        parts.status.as_u16(),
+        mib(body.len()),
+        mib(peak),
+    );
+    (Resp { status: parts.status.as_u16(), headers: parts.headers, body }, peak)
+}
+
 const JSON_ITEMS: [&str; 5] = [r#"{"a":1}"#, "{}", "[1]", "1", r#""a""#];
 
 #[test]
@@ -545,6 +573,32 @@ fn stored_json_read_memory_stays_near_response_size() {
             assert_eq!(r.status, 200, "{route}: {}", excerpt(&r));
             assert!(r.body.len() >= 13 * MIB, "{route}: short response {}", r.body.len());
             assert!(peak <= 10 * r.body.len(), "{route}: {:.0} MiB", mib(peak));
+        }
+
+        let csrf = {
+            let (r, peak) = console_measured(&w, &t, "GET", "/console/dbs/d/tables/t", None).await;
+            assert_eq!(r.status, 200, "console table: {}", excerpt(&r));
+            assert!(r.body.len() >= 15 * MIB, "console table: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "console table: {:.0} MiB", mib(peak));
+            let html = std::str::from_utf8(&r.body).expect("utf-8");
+            let rest = html.split_once(r#"name="csrf" value=""#).expect("csrf token").1;
+            rest.split_once('"').expect("csrf end").0.to_string()
+        };
+        {
+            let (r, peak) = console_measured(&w, &t, "GET", "/console/dbs/d/streams/s", None).await;
+            assert_eq!(r.status, 200, "console stream: {}", excerpt(&r));
+            assert!(r.body.len() >= 3 * MIB, "console stream: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "console stream: {:.0} MiB", mib(peak));
+        }
+        {
+            let form = format!(
+                "csrf={csrf}&body=%7B%22ops%22%3A%5B%7B%22get_row%22%3A%7B%22table%22%3A%22t%22%2C%22pk%22%3A1%7D%7D%5D%7D"
+            );
+            let (r, peak) = console_measured(&w, &t, "POST", "/console/dbs/d/txn", Some(form)).await;
+            assert_eq!(r.status, 200, "console txn: {}", excerpt(&r));
+            assert!(r.body.len() >= 15 * MIB, "console txn: short response {}", r.body.len());
+            assert!(std::str::from_utf8(&r.body).expect("utf-8").contains("<h2>Result</h2><pre>"));
+            assert!(peak <= 10 * r.body.len(), "console txn: {:.0} MiB", mib(peak));
         }
 
         // A large flat object with unique keys exercises the streaming duplicate-key hash table.

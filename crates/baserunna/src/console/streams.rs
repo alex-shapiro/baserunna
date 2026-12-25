@@ -9,8 +9,10 @@ use super::{
 use axum::Router;
 use axum::extract::Path;
 use axum::routing::{get, post};
+use baserunna_api::{RecordPage, StreamRecord};
 use baserunna_util::access::Role;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
@@ -59,13 +61,6 @@ struct Stream {
 struct StreamList {
     streams: Vec<Stream>,
     next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Records {
-    records: Vec<Json>,
-    next_seq: u64,
-    done: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,20 +114,18 @@ pub(super) async fn streams_section(s: &Session, db: &str, can_write: bool, q: &
     ))
 }
 
-fn record_cell(r: &Json) -> String {
-    let body = match (&r["json"], &r["value"], &r["value_b64"]) {
-        (Json::Null, Json::String(v), _) => esc(v),
-        (Json::Null, _, Json::String(b)) => format!(r#"<span class="muted">base64</span> {}"#, esc(b)),
-        (j, _, _) if r.get("json").is_some() => format!("<code>{}</code>", esc(&j.to_string())),
-        _ => String::new(),
+fn record_cell(r: &StreamRecord<Box<RawValue>>) -> String {
+    let body = match (&r.json, &r.value, &r.value_b64) {
+        (Some(j), _, _) => format!("<code>{}</code>", esc(j.get())),
+        (None, Some(v), _) => esc(v),
+        (None, None, Some(b)) => format!(r#"<span class="muted">base64</span> {}"#, esc(b)),
+        (None, None, None) => String::new(),
     };
-    let headers = match r["headers"].as_object() {
-        Some(h) => {
-            let hs: Vec<String> =
-                h.iter().map(|(k, v)| format!("{}: {}", esc(k), esc(v.as_str().unwrap_or("")))).collect();
-            format!(r#"<div class="muted">{}</div>"#, hs.join(" · "))
-        }
-        None => String::new(),
+    let headers = if r.headers.is_empty() {
+        String::new()
+    } else {
+        let hs: Vec<String> = r.headers.iter().map(|(k, v)| format!("{}: {}", esc(k), esc(v))).collect();
+        format!(r#"<div class="muted">{}</div>"#, hs.join(" · "))
     };
     format!("{body}{headers}")
 }
@@ -145,20 +138,13 @@ async fn stream_page(Path((db, name)): Path<(String, String)>, s: Session, q: Pa
         Some(u) => format!("reverse=true&limit={RECORDS_PAGE}&until_seq={u}"),
         None => format!("reverse=true&limit={RECORDS_PAGE}"),
     };
-    let records: Records =
+    let records: RecordPage<Box<RawValue>> =
         s.get(&format!("{}/records?{read}", api_stream(&db, &name))).await.map_err(|e| s.fail(&name, &e))?;
     let sp = stream_path(&db, &name);
     let rows: Vec<String> = records
         .records
         .iter()
-        .map(|r| {
-            format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                r["seq"],
-                when(r["time"].as_u64().unwrap_or(0)),
-                record_cell(r)
-            )
-        })
+        .map(|r| format!("<tr><td>{}</td><td>{}</td><td>{}</td></tr>", r.seq, when(r.time), record_cell(r)))
         .collect();
     let mut pager = Vec::new();
     if until.is_some() {
@@ -292,4 +278,32 @@ async fn delete(Path((db, name)): Path<(String, String)>, Posted { s, f }: Poste
         return Ok(back(&sp, "Type the stream name to confirm.", false));
     }
     s.act("DELETE", &api_stream(&db, &name), None, &sp, stay(&db_path(&db), "Stream deleted.")).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_cells_render_raw_json_text_and_headers() {
+        let page: RecordPage<Box<RawValue>> = serde_json::from_str(
+            r#"{
+                "records": [
+                    {"seq": 0, "time": 0, "json": {"k": "<b>v</b>"}, "headers": {"a": "<1>", "b": "2"}},
+                    {"seq": 1, "time": 0, "json": null},
+                    {"seq": 2, "time": 0, "value": "<hi>"},
+                    {"seq": 3, "time": 0, "value_b64": "AQID"}
+                ],
+                "next_seq": 4, "first_seq": 0, "tail_seq": 4, "done": true, "version": 1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            record_cell(&page.records[0]),
+            r#"<code>{&quot;k&quot;: &quot;&lt;b&gt;v&lt;/b&gt;&quot;}</code><div class="muted">a: &lt;1&gt; · b: 2</div>"#
+        );
+        assert_eq!(record_cell(&page.records[1]), "<code>null</code>");
+        assert_eq!(record_cell(&page.records[2]), "&lt;hi&gt;");
+        assert_eq!(record_cell(&page.records[3]), r#"<span class="muted">base64</span> AQID"#);
+    }
 }

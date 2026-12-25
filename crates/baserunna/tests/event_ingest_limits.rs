@@ -299,8 +299,7 @@ async fn get_measured(w: &World, token: &str, route: &str) -> (Resp, usize) {
     (r, peak)
 }
 
-/// Sends a console request with a session cookie and returns the response and the peak heap growth.
-async fn console_measured(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> (Resp, usize) {
+fn console_request(token: &str, method: &str, path: &str, form: Option<String>) -> http::Request<axum::body::Body> {
     let mut b = http::Request::builder()
         .method(method)
         .uri(path)
@@ -312,7 +311,21 @@ async fn console_measured(w: &World, token: &str, method: &str, path: &str, form
         }
         None => Bytes::new(),
     };
-    let req = b.body(axum::body::Body::from(body)).expect("request");
+    b.body(axum::body::Body::from(body)).expect("request")
+}
+
+/// Sends a console request with a session cookie.
+async fn console(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> Resp {
+    let req = console_request(token, method, path, form);
+    let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let body = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
+    Resp { status: parts.status.as_u16(), headers: parts.headers, body }
+}
+
+/// Sends a console request with a session cookie and returns the response and the peak heap growth.
+async fn console_measured(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> (Resp, usize) {
+    let req = console_request(token, method, path, form);
     let before = reset_peak_bytes();
     let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
     let (parts, body) = resp.into_parts();
@@ -658,6 +671,40 @@ fn stored_json_preserves_key_order_and_rejects_duplicate_keys() {
             .unwrap();
         let r = tower::ServiceExt::oneshot(w.node(0).router().unwrap(), ndjson).await.unwrap();
         assert_eq!(r.status(), 400);
+
+        let page = console(&w, &t, "GET", "/console/dbs/d/streams/s", None).await;
+        assert_eq!(page.status, 200, "{}", excerpt(&page));
+        let html = std::str::from_utf8(&page.body).expect("utf-8");
+        let csrf =
+            html.split_once(r#"name="csrf" value=""#).expect("csrf token").1.split_once('"').expect("csrf end").0;
+
+        let dup = console(
+            &w,
+            &t,
+            "POST",
+            "/console/dbs/d/streams/s/records",
+            Some(format!("csrf={csrf}&json=1&value=%7B%22a%22%3A1%2C%22a%22%3A2%7D")),
+        )
+        .await;
+        let dup_loc = dup.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(dup.status, 303, "{dup_loc}");
+        assert!(dup_loc.contains("err="), "expected error redirect, got {dup_loc}");
+
+        let ok = console(
+            &w,
+            &t,
+            "POST",
+            "/console/dbs/d/streams/s/records",
+            Some(format!("csrf={csrf}&json=1&value=%7B%22b%22%3A1%2C%22a%22%3A2%7D")),
+        )
+        .await;
+        let ok_loc = ok.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(ok.status, 303, "{ok_loc}");
+        assert!(ok_loc.contains("ok="), "expected ok redirect, got {ok_loc}");
+
+        let r = w.call(0, "GET", "/v1/dbs/d/streams/s/records?from_seq=1", &t, Bytes::new()).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
         w.shutdown();
     });
 }

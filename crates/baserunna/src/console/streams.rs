@@ -3,17 +3,18 @@
 
 use super::db::{api_db, db_path};
 use super::{
-    Fields, Flash, Page, Pager, Params, Posted, Session, back, esc, field, format_bytes, page, stay, table, url_seg,
-    when,
+    Fields, Flash, Page, Pager, Params, Posted, Reply, Session, back, esc, field, format_bytes, page, stay, table,
+    url_seg, when,
 };
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::routing::{get, post};
 use baserunna_api::{RecordPage, StreamRecord};
 use baserunna_util::access::Role;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use serde_json::value::RawValue;
-use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
 const RECORDS_PAGE: u64 = 50;
@@ -234,21 +235,40 @@ async fn create_stream(Path(db): Path<String>, Posted { s, f }: Posted) -> Page 
     .await
 }
 
+#[derive(Serialize)]
+struct AppendBody<'a> {
+    records: [AppendRecord<'a>; 1],
+}
+
+#[derive(Serialize)]
+enum AppendRecord<'a> {
+    #[serde(rename = "json")]
+    Json(&'a RawValue),
+    #[serde(rename = "value")]
+    Value(&'a str),
+}
+
 async fn append(Path((db, name)): Path<(String, String)>, Posted { s, f }: Posted) -> Page {
     let sp = stream_path(&db, &name);
     let value = field(&f, "value");
+    let raw_json;
     let record = match f.contains_key("json") {
-        true => match crate::api::parse_json::<Json>(value.as_bytes()) {
-            Ok(j) => json!({"json": j}),
+        true => match crate::api::parse_json::<Box<RawValue>>(value.as_bytes()) {
+            Ok(j) => {
+                raw_json = j;
+                AppendRecord::Json(&raw_json)
+            }
             Err(e) => return Ok(back(&sp, &format!("The record is not JSON: {e}"), false)),
         },
-        false => json!({"value": value}),
+        false => AppendRecord::Value(value),
     };
-    let body = json!({"records": [record]});
-    s.act("POST", &format!("{}/records", api_stream(&db, &name)), Some(body), &sp, |j| {
-        (sp.clone(), format!("Appended as record {}.", j["first_seq"]))
+    let bytes = serde_json::to_vec(&AppendBody { records: [record] }).expect("serialize stream append");
+    let path = format!("{}/records", api_stream(&db, &name));
+    let reply = Reply::of(s.raw("POST", &path, Some("application/json"), Bytes::from(bytes)).await).await;
+    Ok(match reply.into_result() {
+        Ok(j) => back(&sp, &format!("Appended as record {}.", j["first_seq"]), true),
+        Err(e) => back(&sp, &e, false),
     })
-    .await
 }
 
 async fn retention(Path((db, name)): Path<(String, String)>, Posted { s, f }: Posted) -> Page {

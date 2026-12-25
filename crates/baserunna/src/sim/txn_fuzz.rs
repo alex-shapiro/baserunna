@@ -183,7 +183,7 @@ enum Iso {
     Snapshot,
 }
 
-/// Field that the server parses when it runs the operation. `None` if the parser rejects the value.
+/// Field parsed during operation execution, or `None` if invalid.
 #[derive(Clone, Debug)]
 struct Late<T>(Option<T>);
 

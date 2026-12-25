@@ -22,8 +22,7 @@ pub const STREAM_HEADERS_MAX: usize = 64;
 /// Transaction operation, such as `{"get": {"key": "k"}}`. Key and value fields use the transaction's
 /// [`Encoding`](crate::Encoding).
 ///
-/// Rows, records, events, row keys, and filters are JSON text. The server parses the text when it runs
-/// the operation.
+/// JSON fields stay text until the server runs the operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
@@ -210,8 +209,7 @@ pub enum Op {
     },
 }
 
-/// Deserializes an array of operations. Fails after [`TXN_MAX_OPS`] operations, before a list of small
-/// operations fills the memory.
+/// Deserializes an array of up to [`TXN_MAX_OPS`] operations.
 pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Op>, D::Error> {
     use serde::de::Error;
     let ops = <&RawValue>::deserialize(deserializer)?;
@@ -297,7 +295,7 @@ pub struct RangeSpec {
 pub struct NewRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    /// JSON text of the body. The text `null` is a body.
+    /// JSON text of the body, including `null`.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub json: Option<Box<RawValue>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_headers")]

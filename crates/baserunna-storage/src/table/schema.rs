@@ -120,7 +120,7 @@ pub struct TableSchema {
     pub next_index_id: u32,
 }
 
-/// JSON value of a column. Keeps the value as text and parses it at the first call of `value`.
+/// JSON column value stored as text and parsed on the first call to `value`.
 #[derive(Clone, Debug)]
 pub struct JsonDoc {
     text: String,

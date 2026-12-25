@@ -41,7 +41,7 @@ only.
       insert memory to `MemoryGate`.** Reserve memory before the server parses a
       body. These steps use many times the body size without a memory charge:
 
-      - **Keys, filters, and queries:** A text of 512 KiB can use about 130 MiB
+      - **Keys, filters, and queries:** A 512 KiB value can use about 130 MiB
         after parsing. The server limits each value but not the total for
         concurrent requests.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
@@ -56,13 +56,13 @@ only.
       without a tree.** A filter that compares a JSON column with an object or
       an array, or that uses `contains`, parses the document of each row into a
       tree of values. A document with 4.5 MiB of small objects uses about
-      415 MiB, and three such columns in one row use about 1,190 MiB.
+      415 MiB. Three such columns in one row use about 1,190 MiB.
 - [ ] [blocker · Tenant resource exhaustion] **Return stored JSON as text.** The
-      server builds a tree of JSON values for each response. A read of one row
-      with 15 MiB of small JSON objects used 2,498 MiB. A read of 14 MiB of
-      stream records used 1,194 MiB. Copy the stored text into the response.
-      Responses then show the key order of the client and duplicate keys. First
-      decide if the server keeps or rejects duplicate keys.
+      server builds a tree of JSON values for each response. Reading a 15 MiB
+      row of small JSON objects used 2,498 MiB. Reading 14 MiB of stream records
+      used 1,194 MiB. Copy the stored text into the response instead. Responses
+      then preserve client key order and duplicate keys. First decide if the
+      server keeps or rejects duplicate keys.
       Test: `stored_json_read_memory_stays_near_response_size` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request
@@ -129,9 +129,9 @@ only.
 - [ ] [blocker · Wrong data] **Store an explicit `null` in columns that have a
       default.** `encode_row` omits `null`, and `load_row` then puts the default
       in the column. A client that inserts `null` reads the default instead. If
-      the column has an index, a later update of the row deletes the index entry
-      for the default, which can belong to a different row. A unique index then
-      accepts duplicate values. Test:
+      the column has an index, a later update deletes the index entry for the
+      default value. That entry can belong to another row, so a unique index
+      then accepts duplicate values. Test:
       `explicit_null_does_not_become_the_default` in `src/table/tests.rs` of
       `baserunna-storage`.
 - [ ] [blocker · Lost acknowledged write] **Reject binds if a target column was

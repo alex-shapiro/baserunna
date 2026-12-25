@@ -81,7 +81,7 @@ fn check_parsed_json_len(len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Parses the JSON text of a row key, a filter, or a query.
+/// Parses JSON text up to [`PARSED_JSON_MAX_BYTES`].
 pub fn parse<T: serde::de::DeserializeOwned>(text: &RawValue) -> Result<T> {
     check_parsed_json_len(text.get().len())?;
     serde_json::from_str(text.get()).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))
@@ -254,7 +254,7 @@ pub async fn exec_ops(ctx: &OpCtx<'_>, txn: &mut Txn, ops: &[Op]) -> Result<Vec<
     Ok(results)
 }
 
-/// Executes `op`, which is at `index` in its transaction request.
+/// Executes `op` at position `index` in a transaction request.
 pub async fn exec_one(ctx: &OpCtx<'_>, txn: &mut Txn, op: &Op, index: usize) -> Result<OpResult> {
     let enc = ctx.encoding;
     let blobs = BlobResolver { db: ctx.db };

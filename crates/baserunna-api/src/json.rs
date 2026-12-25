@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 /// Serializes `value` as JSON text.
 ///
-/// Panics if `value` cannot be JSON, such as a map with keys that are not strings.
+/// Panics if `value` fails to serialize as JSON.
 pub fn raw_json(value: &(impl Serialize + ?Sized)) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("value serializes to JSON")
 }
@@ -33,7 +33,7 @@ pub fn split_values(text: &str) -> impl Iterator<Item = serde_json::Result<&RawV
 
 /// Deserializes a JSON object with at most `max` distinct keys.
 ///
-/// Stops and returns `err` as soon as a new key would exceed `max`.
+/// Returns `err` if a new key exceeds `max`.
 pub fn deserialize_bounded_map<'de, D, V>(
     deserializer: D,
     max: usize,

@@ -36,9 +36,9 @@ pub struct Limits {
     pub long_poll_max_ms: u64,
     /// Maximum blob size included inline in a JSON response.
     pub json_value_max: u64,
-    /// Maximum size in bytes of a transaction, or of a request that writes rows or records.
+    /// Maximum size in bytes of a transaction, row write, or stream append request.
     pub json_body_max: u64,
-    /// Maximum size in bytes of a key, filter, or query, and of all other JSON request bodies.
+    /// Maximum size in bytes of a parsed JSON key, filter, query, or standard request body.
     pub parsed_json_max: u64,
     pub blob_max: u64,
     /// Time in milliseconds before an unreferenced staged blob is deleted.

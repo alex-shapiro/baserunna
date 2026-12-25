@@ -925,16 +925,16 @@ may have expired.
 
 ### 6.3 Ops
 
-An operation is a JSON object with one key, which is the name of the operation. The value contains the
-fields of the operation:
+An operation is a JSON object with a single key for the operation name. Its value holds the operation
+fields:
 
 ```json
 { "ops": [{ "get": { "key": "a" } }, { "insert_row": { "table": "t", "row": { "id": 1 } } }] }
 ```
 
-The node keeps the JSON values of rows, records, events, row keys, and filters as text until it runs the
-operation. If one of these values is not valid, the operation fails. In an interactive transaction, the
-failure discards the uncommitted writes.
+The node keeps JSON fields for rows, records, events, row keys, and filters as text until it runs the
+operation. If a value is invalid, the operation fails. In an interactive transaction, that failure
+discards uncommitted writes.
 
 Key operations:
 
@@ -1341,11 +1341,12 @@ Responses include the `x-request-id` header (§7).
 
 If a request JSON body contains an integer outside of the signed and unsigned 64-bit ranges, the request is rejected with `400`.
 
-A parsed JSON value can use more than 100 times the memory of its text. The node therefore limits the text of
-each row key, `where`, `filter`, and event query to 512 KiB (`PARSED_JSON_MAX_BYTES`). For a row query, the
-node applies this 512 KiB limit to the combined text of `eq`, `range`, and `filter`. It returns `413 too_large`
-for longer text. The same limit applies to the complete JSON body of a request that does not write rows,
-records, or events and does not run a transaction, and to a console form.
+A parsed JSON value can use more than 100 times the memory of its text. The node limits parsed JSON text to
+512 KiB, defined by `PARSED_JSON_MAX_BYTES`, and returns `413 too_large` for longer text. This limit applies to:
+
+- Each row key, `where` selection, filter, and event query.
+- The combined text of `eq`, `range`, and `filter` in a row query.
+- Each console form and each standard JSON request body outside transaction, row, record, and event writes.
 
 Errors are returned as
 `{"error": {"code", "message", "retryable", "details"?}}`:

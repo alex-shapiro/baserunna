@@ -460,7 +460,7 @@ fn filter_parses_a_json_column_once() {
 }
 
 #[test]
-fn filtered_write_keeps_no_parsed_documents() {
+fn filtered_write_frees_parsed_documents() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, production_limits).await;

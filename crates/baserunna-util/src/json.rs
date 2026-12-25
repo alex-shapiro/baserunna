@@ -1,6 +1,6 @@
 //! Validation of JSON text without a tree of values.
 
-/// Validates `text` as one JSON value and removes the whitespace between its tokens.
+/// Validates `text` as a JSON value and removes whitespace between tokens.
 pub fn compact(text: &str) -> serde_json::Result<String> {
     let mut compacted = Vec::with_capacity(text.len());
     let mut parser = serde_json::Deserializer::from_str(text);
@@ -11,8 +11,7 @@ pub fn compact(text: &str) -> serde_json::Result<String> {
     Ok(compacted)
 }
 
-/// Rejects compact JSON `text` with an object key that `serde_json` cannot parse as the first key of
-/// an object.
+/// Rejects compact JSON `text` that contains the object key reserved by `serde_json`.
 pub fn reject_reserved_key(text: &str) -> serde_json::Result<()> {
     if text.contains(r#""$serde_json::private::RawValue":"#) {
         return Err(serde::de::Error::custom("the object key $serde_json::private::RawValue is reserved"));

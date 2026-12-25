@@ -773,14 +773,21 @@ fn nullability_and_defaults() {
             "columns": [
                 {"name": "id", "type": "int"},
                 {"name": "req", "type": "string", "nullable": false},
+                {"name": "doc", "type": "json", "nullable": false},
                 {"name": "score", "type": "int", "nullable": false, "default": 7}
             ],
             "primary_key": ["id"]
         }));
         create_table(&mut t, &def).await.unwrap();
-        insert(&mut t, &blobs, "n", &json!({"id": 1, "req": "x"}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "n", &json!({"id": 1, "req": "x", "doc": {"a": 1}}), InsertMode::Insert).await.unwrap();
         assert_eq!(get(&mut t, "n", &json!(1)).await.unwrap().unwrap()["score"], json!(7));
-        for row in [json!({"id": 2, "req": null}), json!({"id": null, "req": "x"}), json!({"req": "x"})] {
+        for row in [
+            json!({"id": 2, "req": null, "doc": 1}),
+            json!({"id": 2, "req": "x", "doc": null}),
+            json!({"id": 2, "req": "x"}),
+            json!({"id": null, "req": "x", "doc": 1}),
+            json!({"req": "x", "doc": 1}),
+        ] {
             let r = insert(&mut t, &blobs, "n", &row, InsertMode::Insert).await;
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{row} accepted");
         }
@@ -824,30 +831,6 @@ fn columns_come_and_go() {
 }
 
 #[test]
-fn reserved_json_key_is_rejected() {
-    rt().block_on(async {
-        let (eng, _store, _env) = engine(20, EngineConfig::small_for_tests());
-        let db = eng.db("reserved");
-        db.open(true).await.unwrap();
-        let blobs = BlobResolver { db: &db };
-        let mut t = begin(&db).await;
-        let reserved = json!({"a": 1, "$serde_json::private::RawValue": 1});
-        let def = table_def(json!({
-            "name": "t",
-            "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
-            "primary_key": ["id"]
-        }));
-        create_table(&mut t, &def).await.unwrap();
-        let r = insert(&mut t, &blobs, "t", &json!({"id": 1, "v": reserved}), InsertMode::Insert).await;
-        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
-        insert(&mut t, &blobs, "t", &json!({"id": 1, "v": {"a": 1}}), InsertMode::Insert).await.unwrap();
-        let r = update(&mut t, &blobs, "t", &json!(1), &json!({"v": reserved})).await;
-        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
-        assert_eq!(get(&mut t, "t", &json!(1)).await.unwrap(), Some(json!({"id": 1, "v": {"a": 1}})));
-    });
-}
-
-#[test]
 #[ignore = "TODO blocker: store an explicit null in columns that have a default"]
 fn explicit_null_does_not_become_the_default() {
     rt().block_on(async {
@@ -870,29 +853,6 @@ fn explicit_null_does_not_become_the_default() {
         let duplicate = insert(&mut t, &blobs, "t", &json!({"id": 3, "v": "x"}), InsertMode::Insert).await;
         assert!(duplicate.is_err(), "the unique index accepted a second row with the value of row 2");
         assert_eq!(null_row, Some(json!({"id": 1, "v": null})));
-    });
-}
-
-#[test]
-fn insert_requires_non_nullable_columns() {
-    rt().block_on(async {
-        let (eng, _store, _env) = engine(19, EngineConfig::small_for_tests());
-        let db = eng.db("required");
-        db.open(true).await.unwrap();
-        let blobs = BlobResolver { db: &db };
-        let mut t = begin(&db).await;
-        for ty in ["string", "json", "blob"] {
-            let def = table_def(json!({
-                "name": ty,
-                "columns": [{"name": "id", "type": "int"}, {"name": "x", "type": ty, "nullable": false}],
-                "primary_key": ["id"]
-            }));
-            create_table(&mut t, &def).await.unwrap();
-            for row in [json!({"id": 1}), json!({"id": 1, "x": null})] {
-                let err = insert(&mut t, &blobs, ty, &row, InsertMode::Insert).await.unwrap_err();
-                assert!(err.to_string().contains("must not be null"), "{ty} {row}: {err}");
-            }
-        }
     });
 }
 

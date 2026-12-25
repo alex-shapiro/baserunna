@@ -283,6 +283,22 @@ async fn post_measured(w: &World, token: &str, route: &str, body: String) -> (Re
     (r, peak)
 }
 
+/// Sends a GET request to a database `route` and returns the response and the peak heap growth.
+async fn get_measured(w: &World, token: &str, route: &str) -> (Resp, usize) {
+    let before = reset_peak_bytes();
+    let r =
+        call_router(&w.node(0).router().expect("router"), "GET", &format!("/v1/dbs/d/{route}"), token, Bytes::new())
+            .await;
+    let peak = peak_growth_bytes(before);
+    eprintln!(
+        "GET {route}: status {}, {:.1} MiB response, heap peak +{:.0} MiB",
+        r.status,
+        mib(r.body.len()),
+        mib(peak),
+    );
+    (r, peak)
+}
+
 const JSON_ITEMS: [&str; 5] = [r#"{"a":1}"#, "{}", "[1]", "1", r#""a""#];
 
 #[test]
@@ -485,7 +501,6 @@ fn filtered_write_frees_parsed_documents() {
 }
 
 #[test]
-#[ignore = "TODO blocker: return stored JSON as text"]
 fn stored_json_read_memory_stays_near_response_size() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
@@ -496,12 +511,99 @@ fn stored_json_read_memory_stays_near_response_size() {
             "primary_key": ["id"]});
         let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
         assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+
         let (value, _) = json_rows(15 * MIB, |_| r#"{"a":1}"#.to_string());
         let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", format!(r#"{{"row":{{"id":1,"v":{value}}}}}"#)).await;
         assert_eq!(r.status, 201, "{}", excerpt(&r));
-        let (r, peak) = post_measured(&w, &t, "tables/t/rows/get", r#"{"pk":1}"#.into()).await;
+
+        let (record_items, _) = json_rows(MIB - 100, |_| r#"{"a":1}"#.to_string());
+        let records = vec![format!(r#"{{"json":{record_items}}}"#); 14].join(",");
+        let r = post(&w, &t, "/v1/dbs/d/streams/s/records", format!(r#"{{"records":[{records}]}}"#)).await;
         assert_eq!(r.status, 200, "{}", excerpt(&r));
-        assert!(peak <= 10 * r.body.len(), "{:.0} MiB", mib(peak));
+
+        for (route, body) in [
+            ("tables/t/rows/get", r#"{"pk":1}"#),
+            ("tables/t/rows/query", "{}"),
+            ("txn", r#"{"ops":[{"get_row":{"table":"t","pk":1}}]}"#),
+            ("txn", r#"{"ops":[{"query_rows":{"table":"t"}}]}"#),
+            ("streams/s/records/query", r#"{"max_bytes":16777216}"#),
+            ("txn", r#"{"ops":[{"read_stream":{"stream":"s","max_bytes":16777216}}]}"#),
+        ] {
+            let (r, peak) = post_measured(&w, &t, route, body.into()).await;
+            assert_eq!(r.status, 200, "{route}: {}", excerpt(&r));
+            assert!(r.body.len() >= 13 * MIB, "{route}: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "{route}: {:.0} MiB", mib(peak));
+        }
+        for route in [
+            "tables/t/changes?after=0",
+            "streams/s/records?max_bytes=16777216",
+            "streams/s/records?format=ndjson&max_bytes=16777216",
+        ] {
+            let (r, peak) = get_measured(&w, &t, route).await;
+            assert_eq!(r.status, 200, "{route}: {}", excerpt(&r));
+            assert!(r.body.len() >= 13 * MIB, "{route}: short response {}", r.body.len());
+            assert!(peak <= 10 * r.body.len(), "{route}: {:.0} MiB", mib(peak));
+        }
+
+        // A large flat object with unique keys exercises the streaming duplicate-key hash table.
+        let mut flat = String::with_capacity(15 * MIB);
+        flat.push('{');
+        for i in 0.. {
+            let entry = if i == 0 { format!(r#""k{i}":0"#) } else { format!(r#","k{i}":0"#) };
+            if flat.len() + entry.len() + 1 > 15 * MIB {
+                break;
+            }
+            flat.push_str(&entry);
+        }
+        flat.push('}');
+        let write_body = format!(r#"{{"row":{{"id":2,"v":{flat}}}}}"#);
+        let write_bytes = write_body.len();
+        let (r, peak) = post_measured(&w, &t, "tables/t/rows", write_body).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        assert!(peak <= 15 * write_bytes, "flat object write: {:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+fn stored_json_preserves_key_order_and_rejects_duplicate_keys() {
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        assert_eq!(post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await.status, 201);
+        assert_eq!(post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await.status, 201);
+
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", r#"{"row":{"id":1,"v":{"b":1,"a":2}}}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows/get", r#"{"pk":1}"#).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
+
+        let r = post(&w, &t, "/v1/dbs/d/streams/s/records", r#"{"records":[{"json":{"b":1,"a":2}}]}"#).await;
+        assert_eq!(r.status, 200, "{}", excerpt(&r));
+        let r = w.call(0, "GET", "/v1/dbs/d/streams/s/records", &t, Bytes::new()).await;
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains(r#"{"b":1,"a":2}"#), "{}", excerpt(&r));
+
+        for (route, body) in [
+            ("tables/t/rows", r#"{"row":{"id":2,"v":{"a":1,"a":2}}}"#),
+            ("streams/s/records", r#"{"records":[{"json":{"a":1,"a":2}}]}"#),
+        ] {
+            let r = post(&w, &t, &format!("/v1/dbs/d/{route}"), body).await;
+            assert_eq!(r.status, 400, "{route}: {}", excerpt(&r));
+        }
+        let ndjson = http::Request::post("/v1/dbs/d/streams/s/records")
+            .header("authorization", format!("Bearer {t}"))
+            .header("content-type", "application/x-ndjson")
+            .body(axum::body::Body::from("{\"a\":1,\"a\":2}\n"))
+            .unwrap();
+        let r = tower::ServiceExt::oneshot(w.node(0).router().unwrap(), ndjson).await.unwrap();
+        assert_eq!(r.status(), 400);
         w.shutdown();
     });
 }

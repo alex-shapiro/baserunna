@@ -49,3 +49,12 @@ Reasoning settles the choice without a contest.
 - D3 (`JsonDoc::try_from(Json)` re-parses via `compact(&value.to_string())` on every JSON event row): Accepted. Verified `events/mod.rs:300` -> `events/schema.rs:436` calls `JsonDoc::try_from` on every JSON event row; check `RESERVED_KEY` on `&Json` and use `to_raw_value` directly.
 - Out-of-scope (Table queries and row change feeds have no response byte limit): Rejected as out of scope for this branch; recorded in `TODO.md` under Untriaged.
 
+## Review Triage (Round 2)
+
+- R2-1 (D2-1 / C2-1a: `console/streams.rs::append` parses JSON records into `Json`, dropping duplicate keys and reordering keys): Accepted. Verified in `console/streams.rs:241`; forward raw `Box<RawValue>` like `run_txn`.
+- R2-2 (C2-1b: table `json` column `default` in `NewColumn` / `Column` accepts duplicate keys): Rejected. Fix is out of proportion: `NewColumn` and `Column` are public `PartialEq + Eq` types in `baserunna-api`, and schema DDL is small control-plane JSON like queries and filters.
+- R2-3 (Design Q5 #1: delete `cell` in `console/db.rs` by using `Option<Box<RawValue>>` for local `Column.default`): Accepted. Deletes ~15 lines of duplicate cell rendering.
+- R2-4 (Design Q5 #2: derive `Deserialize` with `#[serde(borrow)]` on `KeyStr` in `json.rs`): Accepted. Deletes ~20 lines of boilerplate if verified to borrow unescaped keys.
+- Out-of-scope (Web console HTML escaping and repeated page copies on 15.5 MiB rows of `&`/`"` reach 480–713 MiB): Rejected as out of scope (pre-existing for string columns too; truncating HTML previews is a UI change); recorded in `TODO.md` under Untriaged.
+
+

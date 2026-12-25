@@ -696,4 +696,11 @@ only.
       insert 100 rows that each hold a 15 MiB compressible JSON value and read
       all 100 rows in a single response, allocating gigabytes of heap against a
       768 MiB node budget.
+- [ ] [untriaged · Tenant resource exhaustion] **Truncate large cell and
+      transaction result previews in the web console.** The console escapes
+      every `&`, `'`, and `"` in full multi-megabyte cells and transaction
+      results (expanding them up to 6x) and copies the full HTML string several
+      times. A single 15.5 MiB string of `"` peaked at 589 MiB on the table
+      page and 713 MiB on the transaction runner inside `baserunna-server`.
+
 

@@ -367,14 +367,18 @@ impl WorkerTransport {
 }
 
 impl Transport for WorkerTransport {
-    fn call(&self, owner_id: &str, req: Request<Body>) -> BoxFut<'static, Result<Response<Body>, TransportError>> {
+    fn call(&self, owner_id: &str, mut req: Request<Body>) -> BoxFut<'static, Result<Response<Body>, TransportError>> {
         let router = self.node.upgrade().and_then(|node| node.worker(owner_id)).and_then(|w| w.router());
+        req.extensions_mut().clear();
         Box::pin(async move {
             let Some(router) = router else {
                 return Err(TransportError { message: "worker is stopped".into(), maybe_delivered: false });
             };
             match router.oneshot(req).await {
-                Ok(resp) => Ok(resp),
+                Ok(mut resp) => {
+                    resp.extensions_mut().clear();
+                    Ok(resp)
+                }
                 Err(e) => match e {},
             }
         })

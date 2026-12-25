@@ -200,7 +200,13 @@ fn optimistic_txn_revalidation() {
         let first = owner.send("PUT", "/v1/dbs/t/kv/k", &[], "a".into()).await.unwrap();
         assert_eq!(first.status, 200);
         let holder_id = owner.call_settled("GET", "/v1/dbs/t", None).await.json["stats"]["lease_holder"].clone();
-        let holder = (0..2).find(|&i| sim.node(i).is_some_and(|n| holder_id == n.node.id.as_str())).unwrap();
+        let holder = (0..2)
+            .find(|&i| {
+                sim.node(i).is_some_and(|n| {
+                    holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id)
+                })
+            })
+            .unwrap();
         let other = 1 - holder;
 
         sim.store.hold_replies("/manifest");
@@ -261,7 +267,13 @@ fn optimistic_stream_revalidation() {
         let first = owner.call_settled("POST", "/v1/dbs/t/streams/s/records", Some(records.clone())).await;
         assert_eq!(first.status, 200, "{}", first.json);
         let holder_id = owner.call_settled("GET", "/v1/dbs/t", None).await.json["stats"]["lease_holder"].clone();
-        let holder = (0..2).find(|&i| sim.node(i).is_some_and(|n| holder_id == n.node.id.as_str())).unwrap();
+        let holder = (0..2)
+            .find(|&i| {
+                sim.node(i).is_some_and(|n| {
+                    holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id)
+                })
+            })
+            .unwrap();
         let other = 1 - holder;
 
         sim.store.hold_replies("/manifest");

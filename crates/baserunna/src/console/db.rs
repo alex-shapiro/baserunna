@@ -8,7 +8,7 @@ use crate::meta::DbRef;
 use crate::node::Node;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::Path;
+use axum::extract::{DefaultBodyLimit, Path};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use baserunna_api::b64;
@@ -20,13 +20,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 use std::sync::Arc;
 
-pub fn routes() -> Router<Arc<Node>> {
+pub fn routes(max_upload: usize) -> Router<Arc<Node>> {
     Router::new()
         .route("/console/dbs", get(dbs_page).post(create_db))
         .route("/console/dbs/{db}", get(db_page))
         .route("/console/dbs/{db}/delete", post(delete_db))
         .route("/console/dbs/{db}/kv", post(put_kv))
         .route("/console/dbs/{db}/kv/delete", post(delete_kv))
+        .route("/console/dbs/{db}/kv/upload", post(upload).layer(DefaultBodyLimit::max(max_upload)))
         .route("/console/dbs/{db}/kv/download", get(download_kv))
         .route("/console/dbs/{db}/blobs/{blob}", get(download_blob))
         .route("/console/dbs/{db}/txn", post(run_txn))
@@ -37,11 +38,6 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/console/dbs/{db}/tables/{t}/columns/{c}/drop", post(drop_column))
         .route("/console/dbs/{db}/tables/{t}/indexes", post(add_index))
         .route("/console/dbs/{db}/tables/{t}/indexes/{i}/drop", post(drop_index))
-}
-
-/// Returns the route that receives files, which can be larger than a form.
-pub fn upload_route() -> Router<Arc<Node>> {
-    Router::new().route("/console/dbs/{db}/kv/upload", post(upload))
 }
 
 pub(super) fn db_path(db: &str) -> String {

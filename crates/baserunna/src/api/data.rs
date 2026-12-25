@@ -55,8 +55,7 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/v1/dbs/{db}/tables/{t}/changes", get(row_changes))
 }
 
-/// Routes with JSON bodies that contain rows, records, or events. These bodies can be large because the
-/// server keeps the data as text.
+/// Transaction and row-write routes that keep JSON values as text.
 pub fn write_routes() -> Router<Arc<Node>> {
     Router::new()
         .endpoint::<api::Txn, _>(one_shot)

@@ -152,7 +152,7 @@ node is killed.
 
 - [x] Move shared modules into `baserunna-util`. Move the storage engine and
       database features into `baserunna-storage`.
-- [ ] Route each database request to an in-process worker for its owner. Give
+- [x] Route each database request to an in-process worker for its owner. Give
       each worker its own `Engine`, lease identity, and background jobs. Pass
       the authenticated principal with each request. Stream request and
       response bodies. Run workers inside each simulated node.

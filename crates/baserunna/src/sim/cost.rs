@@ -219,8 +219,14 @@ impl World {
     }
 
     pub fn holder(&self, db_id: &str) -> Option<usize> {
-        let h = self.nodes.iter().find_map(|n| n.engine.db(db_id).lease_holder())?;
-        self.nodes.iter().position(|n| n.id == h)
+        let h = self.nodes.iter().find_map(|n| n.lease_holder(db_id))?;
+        let node_id = crate::cluster::node_id_of(&h);
+        self.nodes.iter().position(|n| n.id == node_id)
+    }
+
+    pub async fn db(&self, i: usize, db_id: &str) -> Arc<baserunna_storage::engine::Db> {
+        let owner = self.nodes[i].db_owner(db_id).await.expect("db owner lookup").expect("db exists");
+        self.nodes[i].worker(&owner).expect("worker").engine.db(db_id)
     }
 
     pub fn stored_bytes(&self, db_id: &str) -> u64 {
@@ -477,7 +483,7 @@ async fn multi_node(w: &mut World, out: &mut Vec<Measurement>) -> usize {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let other = w.start_node().await;
     let key = baserunna_storage::ops::user_key(b"b000").expect("key");
-    let db = w.node(other).engine.db(&id);
+    let db = w.db(other, &id).await;
 
     let r = Recorder::start(&w.store, &id);
     let v = db.read_version(Consistency::Strong).await.expect("cold open");
@@ -525,7 +531,7 @@ async fn multi_node(w: &mut World, out: &mut Vec<Measurement>) -> usize {
         (Instant::now(), resp.json()["changes"].as_array().map(|c| c.len()).unwrap_or(0))
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let wdb = w.node(writer).engine.db(&id);
+    let wdb = w.db(writer, &id).await;
     let mut txn =
         wdb.begin(baserunna_storage::engine::Isolation::Serializable, Consistency::Strong).await.expect("begin");
     txn.put(
@@ -543,7 +549,7 @@ async fn multi_node(w: &mut World, out: &mut Vec<Measurement>) -> usize {
     out.push(m);
 
     w.restart_node(other).await;
-    let db = w.node(other).engine.db(&id);
+    let db = w.db(other, &id).await;
     let r = Recorder::start(&w.store, &id);
     let v = db.read_version(Consistency::Strong).await.expect("open after restart");
     assert!(v.get(&key, v.read_time()).await.expect("read").is_some());
@@ -596,7 +602,7 @@ async fn streams(w: &mut World, out: &mut Vec<Measurement>) {
     tokio::time::sleep(Duration::from_secs(60)).await;
 
     let other = w.start_node().await;
-    let db = w.node(other).engine.db(&id);
+    let db = w.db(other, &id).await;
     let r = Recorder::start(&w.store, &id);
     let v = db.read_version(Consistency::Strong).await.expect("cold open");
     let mut t = baserunna_storage::engine::Txn::new(

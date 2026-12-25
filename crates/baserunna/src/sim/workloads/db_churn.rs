@@ -154,17 +154,29 @@ pub async fn run(sim: Arc<Sim>, clients: usize, dbs: usize, steps: usize, chaos:
     }
 }
 
-/// Checks that every node closed its idle database handles and keeps its cache within budget.
+/// Checks that every node and worker closed its idle database handles and keeps its cache within budget.
 fn idle_resources(sim: &Sim) -> Result<(), String> {
     for i in sim.up_nodes() {
         let Some(n) = sim.node(i) else { continue };
-        let open = n.node.engine.open_count();
-        let cache = n.node.engine.shared.cache.stats();
+        let open = n.node.open_db_count();
         if open > 3 {
             return Err(format!("n{i} keeps {open} database handles open while idle"));
         }
-        if cache.bytes > sim.cfg.engine.cache_bytes {
-            return Err(format!("n{i} cache holds {} bytes, budget {}", cache.bytes, sim.cfg.engine.cache_bytes));
+        let sys_cache = n.node.engine.shared.cache.stats();
+        if sys_cache.bytes > sim.cfg.engine.cache_bytes {
+            return Err(format!(
+                "n{i} system cache holds {} bytes, budget {}",
+                sys_cache.bytes, sim.cfg.engine.cache_bytes
+            ));
+        }
+        for w in n.node.workers() {
+            let cache = w.engine.shared.cache.stats();
+            if cache.bytes > sim.cfg.engine.cache_bytes {
+                return Err(format!(
+                    "n{i} worker {} cache holds {} bytes, budget {}",
+                    w.id, cache.bytes, sim.cfg.engine.cache_bytes
+                ));
+            }
         }
     }
     Ok(())

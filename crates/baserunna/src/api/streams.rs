@@ -8,7 +8,7 @@ use super::{
     DbCtx, Endpoints as _, Found, JsonBody, Params, QueryOf, Ran, Reply, Req, consistency_from, consistency_of, paging,
     run_txn, watch, with_read, with_txn,
 };
-use crate::node::Node;
+use crate::worker::Worker;
 use axum::Router;
 use axum::extract::{Extension, Path, Request, State};
 use axum::response::{IntoResponse, Response};
@@ -35,7 +35,7 @@ const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Maximum number of consumers returned by `GET /v1/dbs/{db}/streams/{s}`.
 const INFO_CONSUMERS: usize = 100;
 
-pub fn routes() -> Router<Arc<Node>> {
+pub fn routes() -> Router<Arc<Worker>> {
     Router::new()
         .endpoint::<api::ListStreams, _>(list)
         .endpoint::<api::CreateStream, _>(create)
@@ -67,13 +67,13 @@ async fn list(
 }
 
 async fn create(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Req(b): Req<api::CreateStream>,
 ) -> Result<Reply<api::CreateStream>> {
     let r = Retention { retention_ms: b.retention_ms, max_bytes: b.max_bytes };
     let (c, version) =
-        with_txn!(node, ctx, |t| stream::create(t, &b.name, r, node.env.random_u64(), node.now_ms()).await);
+        with_txn!(worker, ctx, |t| stream::create(t, &b.name, r, worker.env.random_u64(), worker.now_ms()).await);
     let stream = stream::public_stream(&b.name, &c, &StreamState::new(r));
     Ok(Reply::new(api::CreatedStream { stream, version }))
 }
@@ -120,7 +120,7 @@ fn patch_field(o: &serde_json::Map<String, Json>, k: &str) -> Result<Option<Opti
 }
 
 async fn configure(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<Json>,
@@ -131,7 +131,7 @@ async fn configure(
         return Err(Error::invalid(format!("unknown field {k:?}")));
     }
     let (retention_ms, max_bytes) = (patch_field(o, "retention_ms")?, patch_field(o, "max_bytes")?);
-    let ((c, st), v) = with_txn!(node, ctx, |t| {
+    let ((c, st), v) = with_txn!(worker, ctx, |t| {
         let cur = stream::open(t, &name).await?;
         let r = Retention {
             retention_ms: retention_ms.unwrap_or(cur.retention_ms),
@@ -145,14 +145,14 @@ async fn configure(
     Ok(axum::Json(serde_json::to_value(api::CreatedStream { stream, version: v }).expect("streams serialize")))
 }
 
-async fn delete(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, Path(p): PathMap) -> Result<J> {
+async fn delete(State(worker): State<Arc<Worker>>, Extension(ctx): Extension<DbCtx>, Path(p): PathMap) -> Result<J> {
     let name = param(&p, "s")?.to_string();
-    let ((), v) = with_txn!(node, ctx, |t| stream::delete(t, &name).await);
+    let ((), v) = with_txn!(worker, ctx, |t| stream::delete(t, &name).await);
     Ok(axum::Json(json!({"version": v})))
 }
 
 async fn append(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     q: Params,
@@ -164,7 +164,7 @@ async fn append(
     let mut key = idempotency_header(req.headers())?;
     let mut expect = number::<u64>(&q, "expect_seq")?;
     let mut create = bool_param(&q, "create")?;
-    let limit = node.cfg.engine.txn_max_write_bytes + (1 << 20);
+    let limit = worker.cfg.engine.txn_max_write_bytes + (1 << 20);
     let data = axum::body::to_bytes(req.into_body(), limit)
         .await
         .map_err(|_| Error::TooLarge(format!("appends are limited to {limit} bytes")))?;
@@ -191,10 +191,10 @@ async fn append(
         }
     };
     let record_max = ctx.db.shared().cfg.stream_record_max;
-    let (commit_id, ran) = run_txn!(node, ctx, Isolation::Serializable, Consistency::Strong, key.as_deref(), |t| {
+    let (commit_id, ran) = run_txn!(worker, ctx, Isolation::Serializable, Consistency::Strong, key.as_deref(), |t| {
         let to = AppendTo {
             name: &name,
-            create: create.then(|| (node.env.random_u64(), node.now_ms())),
+            create: create.then(|| (worker.env.random_u64(), worker.now_ms())),
             expect,
             op_index: None,
             record_max,
@@ -271,7 +271,7 @@ fn read_spec(q: &Params) -> Result<ReadSpec> {
 }
 
 async fn read(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     q: Params,
@@ -303,9 +303,9 @@ async fn read(
         // returned as a normal HTTP status code.
         let first = read_once(&ctx.db, c, &name, &spec).await?;
         let follow = Follow { db: ctx.db.clone(), c, name, enc, wait: Duration::from_millis(wait) };
-        return Ok(events(node, follow, spec, first));
+        return Ok(events(worker, follow, spec, first));
     }
-    let (out, v) = watch!(node, ctx.db, c, Duration::from_millis(wait), |t| stream::read(t, &name, &spec).await);
+    let (out, v) = watch!(worker, ctx.db, c, Duration::from_millis(wait), |t| stream::read(t, &name, &spec).await);
     if format == Format::Ndjson {
         let mut body = Vec::new();
         for (r, b) in &out.records {
@@ -370,9 +370,9 @@ struct Follow {
 ///
 /// Sends new records for up to `f.wait` until the read reaches `limit`, reaches the end of its
 /// range, or the node starts draining.
-fn events(node: Arc<Node>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> Response {
+fn events(worker: Arc<Worker>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
-    let env = node.env.clone();
+    let env = worker.env.clone();
     env.spawn(async move {
         let Follow { db, c, name, enc, wait } = f;
         let until = Instant::now() + wait;
@@ -413,7 +413,7 @@ fn events(node: Arc<Node>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> 
                 true => remaining.is_zero(),
                 false => out.done,
             };
-            if left == Some(0) || ended || node.draining() {
+            if left == Some(0) || ended || worker.draining() {
                 return;
             }
             if !out.open {
@@ -425,7 +425,7 @@ fn events(node: Arc<Node>, f: Follow, spec: ReadSpec, first: (ReadOut, u64)) -> 
                 }
                 quiet_since = Instant::now();
             }
-            db.wait_for_change(v, crate::api::next_poll_delay(&node, &db, c, until).min(KEEPALIVE)).await;
+            db.wait_for_change(v, crate::api::next_poll_delay(&worker, &db, c, until).min(KEEPALIVE)).await;
         }
     });
     let mut resp = Response::new(axum::body::Body::new(ChannelBody(rx)));
@@ -468,13 +468,13 @@ struct TrimBody {
 }
 
 async fn trim(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<TrimBody>,
 ) -> Result<J> {
     let name = param(&p, "s")?.to_string();
-    let (_, v) = with_txn!(node, ctx, |t| stream::trim(t, &name, b.before_seq, b.before_time).await);
+    let (_, v) = with_txn!(worker, ctx, |t| stream::trim(t, &name, b.before_seq, b.before_time).await);
     Ok(axum::Json(json!({"version": v})))
 }
 
@@ -510,23 +510,23 @@ struct ConsumerBody {
 }
 
 async fn put_consumer(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<ConsumerBody>,
 ) -> Result<J> {
     let (name, consumer) = (param(&p, "s")?.to_string(), param(&p, "c")?.to_string());
-    let ((), v) = with_txn!(node, ctx, |t| stream::set_consumer(t, &name, &consumer, b.seq, node.now_ms()).await);
+    let ((), v) = with_txn!(worker, ctx, |t| stream::set_consumer(t, &name, &consumer, b.seq, worker.now_ms()).await);
     Ok(axum::Json(json!({"version": v})))
 }
 
 async fn delete_consumer(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
 ) -> Result<J> {
     let (name, consumer) = (param(&p, "s")?.to_string(), param(&p, "c")?.to_string());
-    let (existed, v) = with_txn!(node, ctx, |t| stream::delete_consumer(t, &name, &consumer).await);
+    let (existed, v) = with_txn!(worker, ctx, |t| stream::delete_consumer(t, &name, &consumer).await);
     Ok(axum::Json(json!({"version": v, "existed": existed})))
 }
 

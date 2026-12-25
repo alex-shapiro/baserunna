@@ -407,6 +407,9 @@ async fn reset_metrics(
 ) -> Result<Reply<api::ResetMetrics>> {
     let out = metrics(&node, &p)?;
     node.engine.shared.metrics.reset();
+    for w in node.workers() {
+        w.engine.shared.metrics.reset();
+    }
     node.metrics.reset();
     Ok(Reply::new(out))
 }
@@ -415,7 +418,10 @@ fn metrics(node: &Node, p: &Principal) -> Result<api::Metrics> {
     p.require_admin()?;
     p.require_unscoped()?;
     let mut out = api::Metrics { node: node.id.clone(), ..api::Metrics::default() };
-    node.engine.shared.metrics.fill(&mut out);
+    let workers = node.workers();
+    let all = std::iter::once(node.engine.shared.metrics.as_ref())
+        .chain(workers.iter().map(|w| w.engine.shared.metrics.as_ref()));
+    baserunna_storage::metrics::StoreMetrics::fill_all(all, &mut out);
     node.metrics.fill(&mut out);
     Ok(out)
 }

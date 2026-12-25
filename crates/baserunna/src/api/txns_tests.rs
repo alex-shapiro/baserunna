@@ -131,7 +131,9 @@ fn expired_transaction_returns_abort_reason() {
         w.create_db(0, &token, "a").await;
         let id = begin(&w, &token, "a").await.json()["txn_id"].as_str().unwrap().to_string();
         tokio::time::sleep(Duration::from_millis(w.node(0).cfg.txn_idle_ms)).await;
-        w.node(0).txns.expire();
+        for worker in w.node(0).workers() {
+            worker.txns.expire();
+        }
         let r = ops(&w, &token, "a", &id, get_op()).await;
         assert_eq!(r["error"]["code"], "txn_not_found", "{r}");
         assert!(r["error"]["message"].as_str().unwrap().contains("idle timeout"), "{r}");
@@ -169,9 +171,10 @@ fn transactions_are_bounded_by_memory_budget_and_can_finish() {
     run_paused(async {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
-        w.create_db(0, &token, "a").await;
+        let db_id = w.create_db(0, &token, "a").await;
         let (open, rejected) = fill_memory(&w, &token, "a").await;
-        let memory = &w.node(0).engine.shared.memory;
+        let worker = w.node(0).worker_for_open_db(&db_id).expect("worker");
+        let memory = &worker.engine.shared.memory;
         assert!(memory.used() <= memory.limit() + growth_slack(&w), "{} of {}", memory.used(), memory.limit());
         let rejected = rejected.expect("growing past the budget did not fail");
         let r = commit(&w, &token, "a", &rejected).await;
@@ -193,15 +196,16 @@ fn concurrent_transaction_growth_is_bounded_by_memory_budget() {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
         let db_id = w.create_db(0, &token, "a").await;
-        let node = w.node(0);
-        let db = node.engine.db(&db_id);
+        let owner = w.node(0).db_owner(&db_id).await.unwrap().unwrap();
+        let worker = w.node(0).worker(&owner).unwrap();
+        let db = worker.engine.db(&db_id);
         db.open(true).await.unwrap();
         let mut open = Vec::new();
         for i in 0..20 {
             let t = db.begin(Isolation::Snapshot, Consistency::Strong).await.unwrap();
-            open.push(Some(node.txns.open(format!("t{i}"), "a", &db_id, t, Default::default()).unwrap()));
+            open.push(Some(worker.txns.open(format!("t{i}"), "a", &db_id, t, Default::default()).unwrap()));
         }
-        let (memory, mut peak, mut rejected) = (&node.engine.shared.memory, 0, 0);
+        let (memory, mut peak, mut rejected) = (&worker.engine.shared.memory, 0, 0);
         for k in 0..120 {
             for g in open.iter_mut() {
                 let Some(t) = g.as_mut() else { continue };
@@ -222,21 +226,34 @@ fn concurrent_transaction_growth_is_bounded_by_memory_budget() {
     });
 }
 
+async fn setup_shared_org(w: &World) -> (String, String, String) {
+    let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
+    let org = w.json(0, "POST", "/v1/orgs", &alice, json!({"name": "acme"})).await;
+    assert!(org["error"].is_null(), "{org}");
+    let add =
+        w.json(0, "POST", "/v1/orgs/acme/members", &alice, json!({"email": "bob@x.io", "role": "writer"})).await;
+    assert!(add["error"].is_null(), "{add}");
+    let a = w.json(0, "POST", "/v1/dbs", &alice, json!({"name": "a", "org": "acme"})).await;
+    assert!(a["error"].is_null(), "{a}");
+    let b = w.json(0, "POST", "/v1/dbs", &alice, json!({"name": "b", "org": "acme"})).await;
+    assert!(b["error"].is_null(), "{b}");
+    (alice, bob, a["id"].as_str().unwrap().to_string())
+}
+
 #[test]
 fn user_at_memory_budget_cannot_starve_other_users() {
     run_paused(async {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
-        let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
-        w.create_db(0, &alice, "a").await;
-        w.create_db(0, &bob, "b").await;
-        let (alices, _) = fill_memory(&w, &alice, "a").await;
-        let memory = &w.node(0).engine.shared.memory;
-        let r = begin(&w, &bob, "b").await;
+        let (alice, bob, db_a) = setup_shared_org(&w).await;
+        let (alices, _) = fill_memory(&w, &alice, "acme.a").await;
+        let worker = w.node(0).worker_for_open_db(&db_a).expect("org worker");
+        let memory = &worker.engine.shared.memory;
+        let r = begin(&w, &bob, "acme.b").await;
         assert_eq!(r.status, 201, "a user with 0 open transactions was rejected: {:?}", r.json());
         let bobs = r.json()["txn_id"].as_str().unwrap().to_string();
         let mut grown = 0;
         loop {
-            let r = ops(&w, &bob, "b", &bobs, big_puts(&format!("b{grown}-"))).await;
+            let r = ops(&w, &bob, "acme.b", &bobs, big_puts(&format!("b{grown}-"))).await;
             if !r["error"].is_null() {
                 assert_eq!(r["error"]["code"], "txn_not_found", "{r}");
                 break;
@@ -247,10 +264,10 @@ fn user_at_memory_budget_cannot_starve_other_users() {
             assert!(grown < 10, "bob was never rejected");
         }
         assert!(grown >= 3, "bob grew to {grown} write batches, less than half of the budget");
-        let r = ops(&w, &alice, "a", &alices[0], get_op()).await;
+        let r = ops(&w, &alice, "acme.a", &alices[0], get_op()).await;
         assert_eq!((&r["error"]["code"], &r["error"]["retryable"]), (&json!("txn_not_found"), &json!(true)), "{r}");
         assert!(r["error"]["message"].as_str().unwrap().contains("free node memory"), "{r}");
-        let r = ops(&w, &alice, "a", &alices[alices.len() - 1], get_op()).await;
+        let r = ops(&w, &alice, "acme.a", &alices[alices.len() - 1], get_op()).await;
         assert!(r["error"].is_null(), "the most recently used transaction was evicted: {r}");
     });
 }
@@ -259,16 +276,14 @@ fn user_at_memory_budget_cannot_starve_other_users() {
 fn transactions_pinning_stale_versions_count_against_their_user() {
     run_paused(async {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
-        let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
-        w.create_db(0, &alice, "a").await;
-        w.create_db(0, &bob, "b").await;
+        let (alice, bob, db_a) = setup_shared_org(&w).await;
         let fill: Vec<_> =
             (0..110).map(|i| json!({"put": {"key": format!("f{i}"), "value": "t".repeat(2_000)}})).collect();
-        let r = w.json(0, "POST", "/v1/dbs/a/txn", &alice, json!({"ops": fill})).await;
+        let r = w.json(0, "POST", "/v1/dbs/acme.a/txn", &alice, json!({"ops": fill})).await;
         assert!(r["error"].is_null(), "{r}");
         let mut pins = 0;
         loop {
-            let r = begin(&w, &alice, "a").await;
+            let r = begin(&w, &alice, "acme.a").await;
             if r.status != 201 {
                 assert_eq!(r.status, 503, "{:?}", r.json());
                 break;
@@ -276,11 +291,12 @@ fn transactions_pinning_stale_versions_count_against_their_user() {
             pins += 1;
             assert!(pins < 100, "transactions pinning versions were never rejected");
             let put = json!({"ops": [{"put": {"key": format!("p{pins}"), "value": "x"}}]});
-            let r = w.json(0, "POST", "/v1/dbs/a/txn", &alice, put).await;
+            let r = w.json(0, "POST", "/v1/dbs/acme.a/txn", &alice, put).await;
             assert!(r["error"].is_null(), "{r}");
         }
-        let memory = &w.node(0).engine.shared.memory;
-        let r = begin(&w, &bob, "b").await;
+        let worker = w.node(0).worker_for_open_db(&db_a).expect("org worker");
+        let memory = &worker.engine.shared.memory;
+        let r = begin(&w, &bob, "acme.b").await;
         assert_eq!(r.status, 201, "bob was rejected while alice's transactions pinned {pins} versions: {:?}", r.json());
         assert!(!memory.is_exceeded(), "admitting bob left {} of {} bytes used", memory.used(), memory.limit());
     });

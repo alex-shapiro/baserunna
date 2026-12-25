@@ -251,8 +251,8 @@ fn bulk_insert_survives_a_lease_move_while_buffered() {
         let insert = send(&w, n, &t, "POST", "/v1/dbs/d/events/ev/rows", &[], r#"[{"event":"a"}]"#);
         let mover = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert!(w.node(h).engine.db(&id).release_lease().await.unwrap());
-            let md = w.node(m).engine.db(&id);
+            assert!(w.db(h, &id).await.release_lease().await.unwrap());
+            let md = w.db(m, &id).await;
             md.refresh(tokio::time::Instant::now(), false).await.unwrap();
             md.acquire_lease().await.unwrap();
         };
@@ -731,14 +731,15 @@ mod requests {
             let p = "/v1/dbs/d/events/ev/rows";
             let a_body = format!(r#"[{{"event": "a", "user": "{}"}}]"#, "a".repeat(2_500));
             let b_body = format!(r#"[{{"event": "b", "user": "{}"}}]"#, "b".repeat(2_500));
+            let pending = |i: usize| w.node(i).workers().iter().map(|w| w.event_buffers().pending()).sum::<usize>();
             let a = send(&w, 0, &t, "POST", p, &[], &a_body);
             let b = async {
-                while w.node(0).event_buffers().pending() == 0 {
+                while pending(0) == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let fut = send(&w, 0, &t, "POST", p, &[], &b_body);
                 tokio::pin!(fut);
-                while w.node(0).event_buffers().pending() > 0 {
+                while pending(0) > 0 {
                     if let Some(r) = futures_util::FutureExt::now_or_never(&mut fut) {
                         panic!("the second insert finished before it was canceled: {r:?}");
                     }
@@ -765,7 +766,7 @@ mod requests {
             let insert =
                 send(&w, n, &t, "POST", "/v1/dbs/d/events/ev/rows", &[("idempotency-key", "k")], r#"[{"event": "a"}]"#);
             let resolve = async {
-                while w.node(n).event_buffers().pending() == 0 {
+                while w.node(n).workers().iter().map(|w| w.event_buffers().pending()).sum::<usize>() == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let (s, r) = send(&w, h, &t, "GET", "/v1/dbs/d/commits/key:k", &[], "").await;

@@ -142,12 +142,20 @@ impl GaugeSampler {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            let shared = node.engine.shared.clone();
             let mut m = GaugeMaxima { min_compaction_permits: usize::MAX, ..GaugeMaxima::default() };
             while !stopped.load(Relaxed) {
-                m.memory_gate_bytes = m.memory_gate_bytes.max(shared.memory.used());
-                m.active_maintenance = m.active_maintenance.max(node.maintainer.active());
-                m.min_compaction_permits = m.min_compaction_permits.min(shared.compaction_slots.available_permits());
+                let workers = node.workers();
+                let mem: usize =
+                    node.engine.shared.memory.used() + workers.iter().map(|w| w.engine.shared.memory.used()).sum::<usize>();
+                let maint: usize = workers.iter().map(|w| w.maintainer.active()).sum();
+                let permits = workers
+                    .iter()
+                    .map(|w| w.engine.shared.compaction_slots.available_permits())
+                    .min()
+                    .unwrap_or_else(|| node.engine.shared.compaction_slots.available_permits());
+                m.memory_gate_bytes = m.memory_gate_bytes.max(mem);
+                m.active_maintenance = m.active_maintenance.max(maint);
+                m.min_compaction_permits = m.min_compaction_permits.min(permits);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             m
@@ -875,7 +883,8 @@ async fn close_bulk_world(w: World, token: &str) -> u64 {
     let mut idle_for = 0;
     while idle_for < 3 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        idle_for = if w.node(0).maintainer.active() == 0 { idle_for + 1 } else { 0 };
+        let active: usize = w.node(0).workers().iter().map(|w| w.maintainer.active()).sum();
+        idle_for = if active == 0 { idle_for + 1 } else { 0 };
     }
     let rows = table_info(&w, token, "d", "ev").await["rows"].as_u64().unwrap_or(0);
     w.shutdown();

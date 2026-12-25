@@ -101,7 +101,11 @@ impl Follower {
 pub async fn check_all_indexes(sim: &Arc<Sim>, db_id: &str) -> Result<(), String> {
     let n = sim.up_nodes().first().copied().ok_or("all nodes are down")?;
     let node = sim.node(n).ok_or("node is down")?.node.clone();
-    let db = node.engine.db(db_id);
+    let owner = crate::node::retry_unavailable(|| node.db_owner(db_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("database owner missing")?;
+    let db = node.worker(&owner).ok_or("node is stopped")?.engine.db(db_id);
     // Storage faults are still active, so retry transient read errors.
     crate::node::retry_unavailable(|| async {
         let mut t = db.begin(Isolation::Serializable, Consistency::Strong).await?;

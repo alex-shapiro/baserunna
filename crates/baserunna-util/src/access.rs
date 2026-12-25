@@ -71,7 +71,7 @@ impl Role {
 }
 
 /// Effective database permissions for a caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Access {
     pub role: Role,
     pub read_only_key: bool,

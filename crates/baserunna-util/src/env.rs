@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 enum Clock {
     Real,
-    Sim { base_ms: u64, origin: Instant, skew_ms: AtomicI64 },
+    Sim { base_ms: u64, origin: Instant, skew_ms: Arc<AtomicI64> },
 }
 
 pub type Tracer = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -72,13 +72,34 @@ impl Env {
     /// Creates a simulated environment with virtual time starting at `origin` (`base_ms`) and clock offset `skew_ms`.
     pub fn sim(seed: u64, base_ms: u64, origin: Instant, skew_ms: i64) -> Env {
         Env {
-            clock: Clock::Sim { base_ms, origin, skew_ms: AtomicI64::new(skew_ms) },
+            clock: Clock::Sim { base_ms, origin, skew_ms: Arc::new(AtomicI64::new(skew_ms)) },
             rng: Some(Mutex::new(Rng::new(seed))),
             tasks: Mutex::new(JoinSet::new()),
             tracer: Mutex::new(None),
             crash_hook: Mutex::new(None),
             gate: Arc::default(),
         }
+    }
+
+    /// Creates a child environment with its own task set and forked RNG.
+    ///
+    /// The child shares the parent's clock, pause gate, tracer, and crash hook.
+    pub fn child(&self) -> Arc<Env> {
+        let clock = match &self.clock {
+            Clock::Real => Clock::Real,
+            Clock::Sim { base_ms, origin, skew_ms } => {
+                Clock::Sim { base_ms: *base_ms, origin: *origin, skew_ms: skew_ms.clone() }
+            }
+        };
+        let rng = self.rng.as_ref().map(|r| Mutex::new(r.lock().fork()));
+        Arc::new(Env {
+            clock,
+            rng,
+            tasks: Mutex::new(JoinSet::new()),
+            tracer: Mutex::new(self.tracer.lock().clone()),
+            crash_hook: Mutex::new(self.crash_hook.lock().clone()),
+            gate: self.gate.clone(),
+        })
     }
 
     pub fn set_crash_hook(&self, h: CrashHook) {

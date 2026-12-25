@@ -1933,8 +1933,8 @@ fn handles_are_shared_until_idle_and_gone_after_purge() {
 
 #[test]
 fn op_batches_limits_and_defaults() {
-    use crate::ops::{Op, OpCtx, exec_ops, make_value};
-    use baserunna_api::Encoding;
+    use crate::ops::{OpCtx, exec_ops, make_value};
+    use baserunna_api::{Encoding, Op, TXN_MAX_OPS};
     rt().block_on(async {
         let (eng, _store) = delayed_engine("a");
         let db = eng.db("d");
@@ -1944,9 +1944,9 @@ fn op_batches_limits_and_defaults() {
         assert!(matches!(make_value(&db, &vec![7; max + 1], "x").await.unwrap(), Value::Blob(_)));
 
         let ops = |n: usize, op: serde_json::Value| -> Vec<Op> {
-            crate::ops::parse_ops(serde_json::from_value(serde_json::Value::Array(vec![op; n])).unwrap()).unwrap()
+            serde_json::from_str(&serde_json::Value::Array(vec![op; n]).to_string()).unwrap()
         };
-        let get = serde_json::json!({"op": "get", "key": "k"});
+        let get = serde_json::json!({"get": {"key": "k"}});
         use baserunna_util::access::{Access, Role};
         let owner = Access { role: Role::Owner, read_only_key: false };
         let run = |access: Access, ops: Vec<Op>| {
@@ -1965,12 +1965,11 @@ fn op_batches_limits_and_defaults() {
                 exec_ops(&ctx, &mut t, &ops).await
             }
         };
-        assert_eq!(run(owner, ops(10_000, get.clone())).await.unwrap().len(), 10_000);
-        assert!(matches!(run(owner, ops(10_001, get.clone())).await, Err(Error::InvalidArgument(_))));
+        assert_eq!(run(owner, ops(TXN_MAX_OPS, get.clone())).await.unwrap().len(), TXN_MAX_OPS);
 
         let read_only_key = Access { read_only_key: true, ..owner };
         let reader = Access { role: Role::Reader, read_only_key: false };
-        let incr = serde_json::json!({"op": "increment", "key": "n"});
+        let incr = serde_json::json!({"increment": {"key": "n"}});
         for access in [read_only_key, reader] {
             assert!(run(access, ops(1, get.clone())).await.is_ok(), "{access:?} must be able to read");
             assert!(matches!(run(access, ops(1, incr.clone())).await, Err(Error::PermissionDenied(_))), "{access:?}");

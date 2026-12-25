@@ -9,13 +9,16 @@ use crate::catalog::names_page;
 use crate::engine::stream::{self as es, StreamIter};
 use crate::engine::{KeyRange, Record, Retention, Seek, StreamOp, StreamState, Txn, Value};
 use crate::ops::EncodingExt;
+use baserunna_api::json::{array_items, split_values};
 use baserunna_api::{self as api, b64};
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json::{compact, reject_inexact_integers};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 pub use filter::Filter;
@@ -27,7 +30,6 @@ pub const READ_BYTES_DEFAULT: usize = 4 << 20;
 pub const READ_BYTES_MAX: usize = 16 << 20;
 pub const SCAN_LIMIT_DEFAULT: usize = 10_000;
 pub const SCAN_LIMIT_MAX: usize = 100_000;
-const HEADERS_MAX: usize = 64;
 const HEADER_NAME_MAX: usize = 128;
 const HEADER_VALUE_MAX: usize = 4096;
 /// The longest retention: ten years.
@@ -115,8 +117,10 @@ impl Body {
         Body { json: false, headers: Vec::new(), data: data.into() }
     }
 
-    pub fn json(v: &Json) -> Body {
-        Body { json: true, headers: Vec::new(), data: Bytes::from(v.to_string()) }
+    /// Validates JSON `text` and stores it without whitespace.
+    pub fn json(text: &str) -> Result<Body> {
+        let data = compact(text).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+        Ok(Body { json: true, headers: Vec::new(), data: Bytes::from(data) })
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -147,7 +151,7 @@ impl Body {
             BODY_JSON => true,
             _ => return Err(DecodeError("bad record body flags")),
         };
-        let n = r.len(HEADERS_MAX)?;
+        let n = r.len(api::STREAM_HEADERS_MAX)?;
         let mut headers: Vec<(String, String)> = Vec::with_capacity(n);
         for _ in 0..n {
             let (k, v) = (r.string()?, r.string()?);
@@ -160,16 +164,33 @@ impl Body {
     }
 }
 
+/// Parses and encodes the JSON text of an array of [`api::NewRecord`], one record at a time.
+pub fn parse_records(records: &RawValue, enc: api::Encoding) -> Result<Vec<Bytes>> {
+    let records = array_items(records).ok_or_else(|| Error::invalid("records must be an array"))?;
+    let mut out = Vec::new();
+    for (i, record) in split_values(records).enumerate() {
+        check_record_count(i + 1)?;
+        let record = record.and_then(|text| serde_json::from_str(text.get()));
+        let body = record.map_err(|e| Error::invalid(e.to_string())).and_then(|r| record_body(r, enc));
+        out.push(body.map_err(|e| Error::invalid(format!("record {i}: {}", e.message())))?.encode());
+    }
+    Ok(out)
+}
+
+fn check_record_count(count: usize) -> Result<()> {
+    if count > es::APPEND_MAX_RECORDS {
+        return Err(Error::TooLarge(format!("a transaction appends at most {} records", es::APPEND_MAX_RECORDS)));
+    }
+    Ok(())
+}
+
 /// Validates and encodes [`api::NewRecord`] into a stored [`Body`].
-pub fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
+fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
     let mut b = match (r.value, r.json) {
         (Some(v), None) => Body::text(enc.decode(&v, "value")?),
-        (None, Some(j)) => Body::json(&j),
+        (None, Some(j)) => Body::json(j.get())?,
         _ => return Err(Error::invalid("a record has exactly one of value and json")),
     };
-    if r.headers.len() > HEADERS_MAX {
-        return Err(Error::invalid(format!("a record has at most {HEADERS_MAX} headers")));
-    }
     for (k, v) in &r.headers {
         if k.is_empty() || k.len() > HEADER_NAME_MAX || v.len() > HEADER_VALUE_MAX {
             return Err(Error::invalid(format!(
@@ -181,9 +202,9 @@ pub fn record_body(r: api::NewRecord, enc: api::Encoding) -> Result<Body> {
     Ok(b)
 }
 
-/// Splits a body of lines into records: each line JSON with `json`, text
+/// Splits a body of lines into encoded records: each line JSON with `json`, text
 /// otherwise. Empty lines and a leading byte order mark are skipped.
-pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
+pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Bytes>> {
     let data = &data.slice(if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }..);
     let mut out = Vec::new();
     let mut start = 0;
@@ -194,17 +215,16 @@ pub fn parse_lines(data: &Bytes, json: bool) -> Result<Vec<Body>> {
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let slice = data.slice(at..at + line.len());
-        if json {
-            if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
-                return Err(Error::invalid(format!("line {} is not JSON", i + 1)));
-            }
-            baserunna_util::json::reject_inexact_integers(line)
-                .map_err(|e| Error::invalid(format!("line {}: {e}", i + 1)))?;
-            out.push(Body { json: true, headers: Vec::new(), data: slice });
+        check_record_count(out.len() + 1)?;
+        let body = if json {
+            let invalid = |e: String| Error::invalid(format!("line {}: {e}", i + 1));
+            reject_inexact_integers(line).map_err(invalid)?;
+            let text = std::str::from_utf8(line).map_err(|e| invalid(e.to_string()))?;
+            Body::json(text).map_err(|e| invalid(e.message()))?
         } else {
-            out.push(Body::text(slice));
-        }
+            Body::text(data.slice(at..at + line.len()))
+        };
+        out.push(body.encode());
     }
     Ok(out)
 }
@@ -285,9 +305,8 @@ pub struct AppendTo<'a> {
     pub record_max: usize,
 }
 
-/// Appends `bodies` to a stream at commit.
-pub async fn append(txn: &mut Txn, to: &AppendTo<'_>, bodies: &[Body]) -> Result<Catalog> {
-    let payloads: Vec<Bytes> = bodies.iter().map(Body::encode).collect();
+/// Appends encoded `payloads` to a stream at commit.
+pub async fn append(txn: &mut Txn, to: &AppendTo<'_>, payloads: &[Bytes]) -> Result<Catalog> {
     if payloads.iter().any(|p| p.len() > to.record_max) {
         return Err(Error::TooLarge(format!("records are limited to {} bytes", to.record_max)));
     }
@@ -296,7 +315,7 @@ pub async fn append(txn: &mut Txn, to: &AppendTo<'_>, bodies: &[Body]) -> Result
         (None, Some((id, now))) => create(txn, to.name, Retention::default(), id, now).await?,
         (None, None) => return Err(Error::not_found(format!("stream {:?} not found", to.name))),
     };
-    txn.append(c.id, payloads, to.expect, to.op_index)?;
+    txn.append(c.id, payloads.to_vec(), to.expect, to.op_index)?;
     Ok(c)
 }
 

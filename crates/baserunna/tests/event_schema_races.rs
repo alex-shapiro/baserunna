@@ -328,7 +328,7 @@ fn retention_race(latency_ms: u64, trigger: MaintenanceTrigger, clear_after_ms: 
             MaintenanceTrigger::SealingInsert => (1_500, 120),
         };
         let new_rows: Vec<Json> = (0..count).map(|i| json!({"time": now + i, "pad": "n".repeat(pad)})).collect();
-        let body = json!({"ops": [{"op": "insert_events", "table": "ev", "rows": new_rows}]});
+        let body = json!({"ops": [{"insert_events": {"table": "ev", "rows": new_rows}}]});
         let start = Instant::now();
         let ms = |t: Instant| t.duration_since(start).as_millis() as u64;
         let r = call(&w, "POST", "/v1/dbs/d/txn", &token, body).await;

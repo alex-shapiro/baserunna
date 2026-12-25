@@ -4,7 +4,7 @@
 //! If a response uses `utf8` encoding and a byte slice is not valid UTF-8, the server omits the
 //! plain field and writes base64 to the corresponding `_b64` field.
 
-use crate::{BlobMeta, Empty, is_false, json_body, present};
+use crate::{BlobMeta, Empty, is_false, json, json_body, present};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
@@ -13,9 +13,18 @@ use std::collections::BTreeMap;
 /// Maximum number of items in a page of a `scan`, `query_rows`, or `read_stream` result.
 pub const PAGE_MAX: usize = 1000;
 
-/// Transaction operation. Key and value fields use the transaction's [`Encoding`](crate::Encoding).
+/// Maximum number of operations in a request.
+pub const TXN_MAX_OPS: usize = 10_000;
+
+/// Maximum number of headers on a stream record.
+pub const STREAM_HEADERS_MAX: usize = 64;
+
+/// Transaction operation, such as `{"get": {"key": "k"}}`. Key and value fields use the transaction's
+/// [`Encoding`](crate::Encoding).
+///
+/// JSON fields stay text until the server runs the operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Get {
         key: String,
@@ -90,36 +99,37 @@ pub enum Op {
     },
     GetRow {
         table: String,
-        pk: Json,
+        pk: Box<RawValue>,
     },
     InsertRow {
         table: String,
-        row: Json,
+        row: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
     UpsertRow {
         table: String,
-        row: Json,
+        row: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
     UpdateRow {
         table: String,
-        pk: Json,
-        set: Json,
+        pk: Box<RawValue>,
+        set: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
     },
     DeleteRow {
         table: String,
-        pk: Json,
+        pk: Box<RawValue>,
     },
     UpdateRows {
         table: String,
+        /// JSON text of a [`Selection`].
         #[serde(rename = "where")]
-        selection: Selection,
-        set: Json,
+        selection: Box<RawValue>,
+        set: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,8 +137,9 @@ pub enum Op {
     },
     DeleteRows {
         table: String,
+        /// JSON text of a [`Selection`].
         #[serde(rename = "where")]
-        selection: Selection,
+        selection: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
@@ -136,12 +147,14 @@ pub enum Op {
         table: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        eq: Vec<Json>,
+        /// JSON text of an array with the values of the leading key columns.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        range: Option<RangeSpec>,
+        eq: Option<Box<RawValue>>,
+        /// JSON text of a [`RangeSpec`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        filter: Option<Json>,
+        range: Option<Box<RawValue>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<Box<RawValue>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -151,7 +164,8 @@ pub enum Op {
     },
     Append {
         stream: String,
-        records: Vec<NewRecord>,
+        /// JSON text of an array of [`NewRecord`].
+        records: Box<RawValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -179,50 +193,34 @@ pub enum Op {
     },
     InsertEvents {
         table: String,
-        /// JSON text of an array. Parsed events can use about 100 times the memory of their text.
+        /// JSON text of an array of events.
         rows: Box<RawValue>,
     },
-    QueryEvents(QueryEvents),
+    /// JSON text of an object with `table` and the fields of an event query.
+    QueryEvents(Box<RawValue>),
     DeleteEvents {
         table: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<Json>,
+        from: Option<Box<RawValue>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<Json>,
+        to: Option<Box<RawValue>>,
         #[serde(rename = "where")]
-        filter: Json,
+        filter: Box<RawValue>,
     },
 }
 
-/// Deserializes operations and keeps the rows of `insert_events` as text.
-///
-/// The derived deserializer of [`Op`] cannot keep a field as text because `Op` has a tag.
+/// Deserializes an array of up to [`TXN_MAX_OPS`] operations.
 pub(crate) fn deserialize_ops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Op>, D::Error> {
     use serde::de::Error;
-
-    #[derive(Deserialize)]
-    struct OpName {
-        op: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct InsertEvents {
-        #[serde(rename = "op")]
-        _op: String,
-        table: String,
-        rows: Box<RawValue>,
-    }
-
-    let parse_op = |text| match serde_json::from_str::<OpName>(text)?.op.as_str() {
-        "insert_events" => {
-            serde_json::from_str(text).map(|InsertEvents { table, rows, .. }| Op::InsertEvents { table, rows })
+    let ops = <&RawValue>::deserialize(deserializer)?;
+    let ops = json::array_items(ops).ok_or_else(|| D::Error::custom("ops must be an array"))?;
+    let parse = |(i, op): (usize, serde_json::Result<&RawValue>)| {
+        if i == TXN_MAX_OPS {
+            return Err(D::Error::custom(format!("too many ops (max {TXN_MAX_OPS})")));
         }
-        _ => serde_json::from_str(text),
+        op.and_then(|op| serde_json::from_str(op.get())).map_err(|e| D::Error::custom(format!("op {i}: {e}")))
     };
-    let texts = Vec::<&RawValue>::deserialize(deserializer)?.into_iter().enumerate();
-    let ops = texts.map(|(i, text)| parse_op(text.get()).map_err(|e| D::Error::custom(format!("op {i}: {e}"))));
-    ops.collect()
+    json::split_values(ops).enumerate().map(parse).collect()
 }
 
 fn default_increment() -> i64 {
@@ -292,21 +290,25 @@ pub struct RangeSpec {
 
 /// Stream record to append. Set either `value` or `json`. `value` uses the request
 /// [`Encoding`](crate::Encoding).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    /// JSON body, or `Some(Json::Null)` for a JSON `null` body.
+    /// JSON text of the body, including `null`.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub json: Option<Json>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_headers")]
     pub headers: BTreeMap<String, String>,
+}
+
+fn deserialize_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    json::deserialize_bounded_map(deserializer, STREAM_HEADERS_MAX, "a record has at most 64 headers")
 }
 
 /// Stream read parameters. Specify at most one start position: `from_seq`, `from_time`, `tail`,
 /// or `consumer`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadStream {
     pub stream: String,
@@ -334,37 +336,10 @@ pub struct ReadStream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter: Option<Json>,
+    pub filter: Option<Box<RawValue>>,
     /// Maximum number of records to scan before returning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_limit: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryEvents {
-    pub table: String,
-    pub query: serde_json::Map<String, Json>,
-}
-
-impl Serialize for QueryEvents {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.query.len() + 1))?;
-        map.serialize_entry("table", &self.table)?;
-        for (key, val) in &self.query {
-            map.serialize_entry(key, val)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for QueryEvents {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<QueryEvents, D::Error> {
-        use serde::de::Error;
-        let mut query = serde_json::Map::deserialize(deserializer)?;
-        let table = query.remove("table").ok_or_else(|| D::Error::missing_field("table"))?;
-        Ok(QueryEvents { table: serde_json::from_value(table).map_err(D::Error::custom)?, query })
-    }
 }
 
 /// Result of a transaction operation.

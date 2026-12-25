@@ -317,7 +317,7 @@ pub(crate) fn datum_val(d: &Datum) -> Val {
         Datum::Int(i) => Val::Int(*i),
         Datum::Float(f) => Val::Float(*f),
         Datum::Str(s) => Val::Str(s.clone()),
-        Datum::Json(j) => Val::from_json(j),
+        Datum::Json(j) => Val::from_json(j.value()),
         Datum::Bytes(b) => Val::Str(b64::encode(b)),
         Datum::Blob(_) => Val::Null,
     }
@@ -464,7 +464,7 @@ impl<'r> Batch<'r> {
                 (Need::Path(id, _), Derive::UnsealedPath(segs)) => ColData::Vals(
                     rows.iter()
                         .map(|(_, r)| match r.get(id) {
-                            Some(Datum::Json(j)) => json::leaf(j, segs).map_or(Val::Null, Val::from_json),
+                            Some(Datum::Json(j)) => json::leaf(j.value(), segs).map_or(Val::Null, Val::from_json),
                             _ => Val::Null,
                         })
                         .collect(),
@@ -2302,9 +2302,8 @@ pub fn row_matches(s: &EventSchema, row: &Row, f: &Filter, from: i64, to: i64) -
         let v = match need {
             Need::Col(id) => row.get(id).map_or_else(|| default_val(s.column_by_id(*id)), datum_val),
             Need::Path(id, key) => match row.get(id) {
-                Some(Datum::Json(j)) => {
-                    json::leaf(j, &json::path_segments(key).unwrap_or_default()).map_or(Val::Null, Val::from_json)
-                }
+                Some(Datum::Json(j)) => json::leaf(j.value(), &json::path_segments(key).unwrap_or_default())
+                    .map_or(Val::Null, Val::from_json),
                 _ => Val::Null,
             },
             Need::Json(id) => row.get(id).map_or(Val::Null, datum_val),

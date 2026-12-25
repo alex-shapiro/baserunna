@@ -10,6 +10,7 @@ mod admin;
 pub mod b64;
 mod db;
 mod error;
+pub mod json;
 mod kv;
 mod limits;
 mod op;
@@ -25,6 +26,7 @@ pub use account::{
 pub use admin::{CommitMetrics, Cpu, GetMetrics, Histogram, Metrics, ResetMetrics};
 pub use db::{CreateDb, Db, DbInfo, DbPage, DbStats, DeleteDb, GetDb, LevelStats, ListDbs, ListDbsQuery, NewDb};
 pub use error::{ApiError, ErrorBody, ErrorCode, ErrorDetails, Missing, Outcome};
+pub use json::raw_json;
 pub use kv::{
     BlobMeta, ByteRange, Change, ChangePage, Changes, ChangesQuery, Content, DeletedRange, Expect, GetValue, KvValue,
     PutOptions, PutValue, ReadBlob, StageBlob, Written,
@@ -32,8 +34,8 @@ pub use kv::{
 pub use limits::{GetLimits, Limits};
 pub use op::{
     AppendResult, ConsumerResult, CountResult, DeletedResult, FoundResult, GetResult, IncrementResult, NewRecord, Op,
-    OpResult, PAGE_MAX, QueryEvents, RangeSpec, ReadStream, RecordsResult, RowResult, RowsResult, ScanItem, ScanResult,
-    Selection, StreamRecord, StreamState,
+    OpResult, PAGE_MAX, RangeSpec, ReadStream, RecordsResult, RowResult, RowsResult, STREAM_HEADERS_MAX, ScanItem,
+    ScanResult, Selection, StreamRecord, StreamState, TXN_MAX_OPS,
 };
 pub use stream::{
     AppendLines, AppendRecords, AppendRequest, Appended, Consumer, CreateStream, CreatedStream, GetStream, JsonLines,

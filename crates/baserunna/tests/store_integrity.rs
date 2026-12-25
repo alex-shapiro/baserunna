@@ -471,7 +471,7 @@ async fn put_all(d: &Deployment, token: &str, db: &str, entries: &[(String, Vec<
     for batch in entries.chunks(50) {
         let ops: Vec<Json> = batch
             .iter()
-            .map(|(k, v)| json!({"op": "put", "key": b64::encode(k.as_bytes()), "value": b64::encode(v)}))
+            .map(|(k, v)| json!({"put": {"key": b64::encode(k.as_bytes()), "value": b64::encode(v)}}))
             .collect();
         let r = d.txn(token, db, json!({"encoding": "base64", "ops": ops})).await;
         assert_eq!(r.status, 200, "put: {}", r.excerpt());
@@ -479,7 +479,7 @@ async fn put_all(d: &Deployment, token: &str, db: &str, entries: &[(String, Vec<
 }
 
 async fn get_key(d: &Deployment, token: &str, db: &str, key: &str) -> Reply {
-    d.txn(token, db, json!({"encoding": "base64", "ops": [{"op": "get", "key": b64::encode(key.as_bytes())}]})).await
+    d.txn(token, db, json!({"encoding": "base64", "ops": [{"get": {"key": b64::encode(key.as_bytes())}}]})).await
 }
 
 fn check_value(r: &Reply, want: &[u8]) -> Result<(), String> {
@@ -495,7 +495,7 @@ fn check_value(r: &Reply, want: &[u8]) -> Result<(), String> {
 }
 
 async fn scan_prefix(d: &Deployment, token: &str, db: &str, prefix: &str) -> Reply {
-    let op = json!({"op": "scan", "prefix": b64::encode(prefix.as_bytes()), "limit": 1000});
+    let op = json!({"scan": {"prefix": b64::encode(prefix.as_bytes()), "limit": 1000}});
     d.txn(token, db, json!({"encoding": "base64", "ops": [op]})).await
 }
 
@@ -871,8 +871,7 @@ async fn write_table(d: &Deployment, token: &str) -> (String, Vec<Json>) {
         })
         .collect();
     for batch in rows.chunks(50) {
-        let ops: Vec<Json> =
-            batch.iter().map(|row| json!({"op": "insert_row", "table": "items", "row": row})).collect();
+        let ops: Vec<Json> = batch.iter().map(|row| json!({"insert_row": {"table": "items", "row": row}})).collect();
         let r = d.txn(token, "t", json!({"ops": ops})).await;
         assert_eq!(r.status, 200, "insert rows: {}", r.excerpt());
     }
@@ -895,9 +894,7 @@ fn damaged_table_segment_is_detected() {
                 &mut d,
                 &key,
                 fault,
-                async |d| {
-                    d.txn(&token, "t", json!({"ops": [{"op": "query_rows", "table": "items", "limit": 1000}]})).await
-                },
+                async |d| d.txn(&token, "t", json!({"ops": [{"query_rows": {"table": "items", "limit": 1000}}]})).await,
                 |r| match r.json()["results"][0]["rows"].as_array() {
                     Some(got) if *got == rows => Ok(()),
                     Some(got) => Err(format!("{} rows differ from the {} written", got.len(), rows.len())),
@@ -927,7 +924,7 @@ struct StreamData {
 }
 
 async fn read_stream(d: &Deployment, token: &str, from_seq: u64, limit: usize) -> Reply {
-    let op = json!({"op": "read_stream", "stream": "log", "from_seq": from_seq, "limit": limit});
+    let op = json!({"read_stream": {"stream": "log", "from_seq": from_seq, "limit": limit}});
     d.txn(token, "s", json!({"encoding": "base64", "ops": [op]})).await
 }
 
@@ -960,7 +957,7 @@ impl StreamData {
             for _ in 0..3 {
                 let records: Vec<Json> =
                     (0..100).map(|_| json!({"value": b64::encode(&random_bytes(&mut rng, 1000))})).collect();
-                let op = json!({"op": "append", "stream": "log", "records": records, "create": true});
+                let op = json!({"append": {"stream": "log", "records": records, "create": true}});
                 let r = d.txn(&token, "s", json!({"encoding": "base64", "ops": [op]})).await;
                 assert_eq!(r.status, 200, "append: {}", r.excerpt());
             }
@@ -1238,7 +1235,7 @@ fn damaged_staged_blob_metadata_is_detected() {
             m.add("staged blob metadata", name, "GET /blobs/{id}", v, format!("{detail}; {}", logged(&capture)));
 
             let key = format!("bound{i}");
-            let bind = json!({"ops": [{"op": "put", "key": key, "blob_id": id}]});
+            let bind = json!({"ops": [{"put": {"key": key, "blob_id": id}}]});
             let r = d.txn(&token, "m", bind).await;
             let logs = logged(&capture);
             drop(capture);

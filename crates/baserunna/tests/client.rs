@@ -585,12 +585,10 @@ async fn stream_endpoints_append_wait_read_and_query_records() {
     let (db, _) = node("").await;
     let stream = api::NewStream { name: "log".into(), retention_ms: Some(60_000), max_bytes: None };
     assert_eq!(db.create_stream(&stream).await.unwrap().stream.retention_ms, Some(60_000));
-    let record = |text: &str, from: &str| api::NewRecord {
-        json: Some(serde_json::json!({"text": text})),
-        headers: [("from".to_string(), from.to_string())].into(),
-        ..api::NewRecord::default()
+    let records = |text: &str, from: &str| {
+        api::raw_json(&serde_json::json!([{"json": {"text": text}, "headers": {"from": from}}]))
     };
-    let append = api::AppendRequest { records: vec![record("a", "ann")], expect_seq: Some(0), ..Default::default() };
+    let append = api::AppendRequest { records: records("a", "ann"), expect_seq: Some(0), ..Default::default() };
     assert_eq!(db.append_records("log", &append).await.unwrap().next_seq, 1);
     let e = db.append_records("log", &append).await.unwrap_err();
     assert_eq!(e.code(), Some(api::ErrorCode::PreconditionFailed), "{e}");
@@ -603,9 +601,7 @@ async fn stream_endpoints_append_wait_read_and_query_records() {
         tokio::spawn(async move { db.read_records("log", query).await })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
-    db.append_records("log", &api::AppendRequest { records: vec![record("d", "bob")], ..Default::default() })
-        .await
-        .unwrap();
+    db.append_records("log", &api::AppendRequest { records: records("d", "bob"), ..Default::default() }).await.unwrap();
     let woken = waiter.await.unwrap().unwrap();
     assert_eq!(woken.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
 

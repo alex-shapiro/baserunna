@@ -20,7 +20,7 @@ async fn balances(c: &Client, db: &str, consistency: &str) -> Option<Vec<i64>> {
     let r = c
         .post(
             &format!("/v1/dbs/{db}/txn"),
-            json!({"ops": [{"op": "scan", "prefix": "acct/", "limit": 1000}], "consistency": consistency, "max_staleness_ms": 2000}),
+            json!({"ops": [{"scan": {"prefix": "acct/", "limit": 1000}}], "consistency": consistency, "max_staleness_ms": 2000}),
         )
         .await
         .ok()?;
@@ -54,7 +54,7 @@ async fn transfer(c: &Client, db: &str, a: usize, b: usize, amt: i64, id: &str) 
         let d = c.rng().below(50);
         c.pause(d).await;
         let compact = c.rng().below(2) == 0;
-        let reads = json!([{"op": "get", "key": acct(a)}, {"op": "get", "key": acct(b)}]);
+        let reads = json!([{"get": {"key": acct(a)}}, {"get": {"key": acct(b)}}]);
         let begin = if compact { json!({"ops": reads}) } else { json!({}) };
         let Ok(r) = c.post(&format!("{base}/transactions"), begin).await else { continue };
         if r.status != 201 {
@@ -81,9 +81,9 @@ async fn transfer(c: &Client, db: &str, a: usize, b: usize, amt: i64, id: &str) 
             return Ok(false);
         }
         let writes = json!([
-            {"op": "put", "key": acct(a), "value": (ba - amt).to_string()},
-            {"op": "put", "key": acct(b), "value": (bb + amt).to_string()},
-            {"op": "put", "key": marker, "value": "1"},
+            {"put": {"key": acct(a), "value": (ba - amt).to_string()}},
+            {"put": {"key": acct(b), "value": (bb + amt).to_string()}},
+            {"put": {"key": marker, "value": "1"}},
         ]);
         let commit = if compact {
             json!({"ops": writes})
@@ -119,8 +119,7 @@ pub async fn run(sim: Arc<Sim>, accounts: usize, clients: usize, transfers: usiz
     let db = "bank";
     owner.create_db(db).await?;
     let token = owner.token.clone().unwrap_or_default();
-    let init: Vec<_> =
-        (0..accounts).map(|i| json!({"op": "put", "key": acct(i), "value": INITIAL.to_string()})).collect();
+    let init: Vec<_> = (0..accounts).map(|i| json!({"put": {"key": acct(i), "value": INITIAL.to_string()}})).collect();
     let r = owner
         .call_retry("POST", &format!("/v1/dbs/{db}/txn"), Some(json!({"ops": init, "idempotency_key": "init"})))
         .await;

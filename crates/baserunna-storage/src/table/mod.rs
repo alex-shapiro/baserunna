@@ -7,13 +7,17 @@ use crate::engine::{
     BlobRef, Change, ChangeCursor, Consistency, Db, Isolation, KeyRange, ReadValue, Seq, Ttl, Txn, Value, blob,
 };
 use crate::filter::{self, Target, Test};
-use baserunna_api::{self as api, b64};
+use baserunna_api::{self as api, b64, raw_json};
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
-use schema::{ColType, Column, Datum, IndexDef, IndexState, Row, TableSchema, datum_from_json, key_from_json};
+use schema::{
+    ColType, Column, Datum, IndexDef, IndexState, MAX_COLUMNS, Row, TableSchema, datum_from_json, datum_from_text,
+    key_from_json,
+};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use tuple::Key;
@@ -451,8 +455,23 @@ impl BlobResolver<'_> {
     }
 }
 
-async fn row_from_json(s: &TableSchema, obj: &Json, blobs: &BlobResolver<'_>, base: Option<&Row>) -> Result<Row> {
-    let obj = obj.as_object().ok_or_else(|| Error::invalid("row must be a JSON object"))?;
+/// JSON text of each column in a `row` or `set` object.
+type ColumnTexts<'a> = BTreeMap<String, &'a RawValue>;
+
+fn column_texts(object: &RawValue) -> Result<ColumnTexts<'_>> {
+    let mut de = serde_json::Deserializer::from_str(object.get());
+    let columns = api::json::deserialize_bounded_map(&mut de, MAX_COLUMNS, "a row has at most 256 columns")
+        .and_then(|columns| de.end().map(|()| columns))
+        .map_err(|e| Error::invalid(format!("a row must be a JSON object: {e}")))?;
+    Ok(columns)
+}
+
+async fn row_from_json(
+    s: &TableSchema,
+    obj: &ColumnTexts<'_>,
+    blobs: &BlobResolver<'_>,
+    base: Option<&Row>,
+) -> Result<Row> {
     for k in obj.keys() {
         if s.column(k).is_none() {
             return Err(Error::invalid(format!("unknown column {k:?}")));
@@ -462,7 +481,7 @@ async fn row_from_json(s: &TableSchema, obj: &Json, blobs: &BlobResolver<'_>, ba
     for c in &s.columns {
         let d = match obj.get(&c.name) {
             Some(v) => {
-                let d = datum_from_json(c.ty, v, &c.name)?;
+                let d = datum_from_text(c.ty, v.get(), &c.name)?;
                 match (c.ty, d) {
                     (ColType::Blob, Datum::Str(id)) => Datum::Blob(blobs.resolve(&id).await?),
                     (_, d) => d,
@@ -617,19 +636,19 @@ impl Expiry {
 }
 
 pub async fn insert(txn: &mut Txn, blobs: &BlobResolver<'_>, table: &str, obj: &Json, mode: InsertMode) -> Result<()> {
-    insert_expiring(txn, blobs, table, obj, mode, None).await
+    insert_expiring(txn, blobs, table, &raw_json(obj), mode, None).await
 }
 
 pub async fn insert_expiring(
     txn: &mut Txn,
     blobs: &BlobResolver<'_>,
     table: &str,
-    obj: &Json,
+    row: &RawValue,
     mode: InsertMode,
     ttl: Option<Ttl>,
 ) -> Result<()> {
     let s = get_schema(txn, table).await?;
-    let row = row_from_json(&s, obj, blobs, None).await?;
+    let row = row_from_json(&s, &column_texts(row)?, blobs, None).await?;
     let pk = pk_keys_of_row(&s, &row)?;
     let old = load_row(txn, &s, &pk).await?;
     if old.is_some() && mode == InsertMode::Insert {
@@ -640,7 +659,7 @@ pub async fn insert_expiring(
 }
 
 pub async fn update(txn: &mut Txn, blobs: &BlobResolver<'_>, table: &str, pk: &Json, set: &Json) -> Result<bool> {
-    update_expiring(txn, blobs, table, pk, set, Expiry::Keep).await
+    update_expiring(txn, blobs, table, pk, &raw_json(set), Expiry::Keep).await
 }
 
 pub async fn update_expiring(
@@ -648,7 +667,7 @@ pub async fn update_expiring(
     blobs: &BlobResolver<'_>,
     table: &str,
     pk: &Json,
-    set: &Json,
+    set: &RawValue,
     expiry: Expiry,
 ) -> Result<bool> {
     let s = get_schema(txn, table).await?;
@@ -656,14 +675,11 @@ pub async fn update_expiring(
     let Some(old) = load_row(txn, &s, &pk).await? else {
         return Ok(false);
     };
-    if let Some(obj) = set.as_object() {
-        for p in &s.primary_key {
-            if obj.contains_key(p) {
-                return Err(Error::invalid("primary key columns cannot be updated"));
-            }
-        }
+    let set = column_texts(set)?;
+    if s.primary_key.iter().any(|p| set.contains_key(p)) {
+        return Err(Error::invalid("primary key columns cannot be updated"));
     }
-    update_stored(txn, blobs, &s, &pk, old, set, expiry).await?;
+    update_stored(txn, blobs, &s, &pk, old, &set, expiry).await?;
     Ok(true)
 }
 
@@ -673,7 +689,7 @@ async fn update_stored(
     s: &TableSchema,
     pk: &[Key],
     old: Stored,
-    set: &Json,
+    set: &ColumnTexts<'_>,
     expiry: Expiry,
 ) -> Result<()> {
     let row = row_from_json(s, set, blobs, Some(&old.0)).await?;
@@ -707,15 +723,16 @@ pub async fn update_where(
     blobs: &BlobResolver<'_>,
     table: &str,
     sel: &Selection,
-    set: &Json,
+    set: &RawValue,
     expiry: Expiry,
     limit: Option<usize>,
 ) -> Result<usize> {
     let s = get_schema(txn, table).await?;
-    check_set(&s, set)?;
+    let set = column_texts(set)?;
+    check_set(&s, &set)?;
     let rows = select(txn, &s, sel, limit).await?;
     for (pk, old) in &rows {
-        update_stored(txn, blobs, &s, pk, old.clone(), set, expiry).await?;
+        update_stored(txn, blobs, &s, pk, old.clone(), &set, expiry).await?;
     }
     Ok(rows.len())
 }
@@ -730,17 +747,15 @@ pub async fn delete_where(txn: &mut Txn, table: &str, sel: &Selection, limit: Op
     Ok(rows.len())
 }
 
-fn check_set(s: &TableSchema, set: &Json) -> Result<()> {
-    let obj = set.as_object().ok_or_else(|| Error::invalid("set must be a JSON object"))?;
-    for (k, v) in obj {
+fn check_set(s: &TableSchema, set: &ColumnTexts<'_>) -> Result<()> {
+    for (k, v) in set {
         let c = s.column(k).ok_or_else(|| Error::invalid(format!("unknown column {k:?}")))?;
         if s.primary_key.contains(k) {
             return Err(Error::invalid("primary key columns cannot be updated"));
         }
-        if v.is_null() && !c.nullable {
+        if datum_from_text(c.ty, v.get(), k)?.is_null() && !c.nullable {
             return Err(Error::invalid(format!("column {k:?} must not be null")));
         }
-        datum_from_json(c.ty, v, k)?;
     }
     Ok(())
 }
@@ -753,7 +768,7 @@ async fn select(
     sel: &Selection,
     limit: Option<usize>,
 ) -> Result<Vec<(Vec<Key>, Stored)>> {
-    let path = access_path(s, sel)?;
+    let path = access_path(s, sel.index.as_deref(), &sel.eq, sel.range.as_ref(), sel.filter.as_ref())?;
     let mut out = Vec::new();
     let Some(range) = path.range.clone() else { return Ok(out) };
     if limit == Some(0) {
@@ -764,7 +779,7 @@ async fn select(
     while let Some(page) = pages.next(txn).await? {
         for it in &page {
             let (pk, row) = path.row(txn, s, it).await?;
-            let Some(row) = row else { continue };
+            let Some(mut row) = row else { continue };
             if path.filter.as_ref().is_some_and(|f| !row_matches(f, &row.0)) {
                 continue;
             }
@@ -772,6 +787,11 @@ async fn select(
             budget = budget.checked_sub(cost).ok_or_else(|| {
                 Error::TooLarge("the selected rows exceed the transaction's write limit; use limit".into())
             })?;
+            for datum in row.0.values_mut() {
+                if let Datum::Json(doc) = datum {
+                    doc.free_value();
+                }
+            }
             out.push((pk, row));
             if limit.is_some_and(|l| out.len() >= l) {
                 return Ok(out);
@@ -941,7 +961,7 @@ fn filter_arg(ty: ColType, v: &Json, name: &str) -> Result<Datum> {
 }
 
 fn row_matches(f: &RowFilter, row: &Row) -> bool {
-    f.eval(&mut |id| row.get(id).filter(|d| !matches!(d, Datum::Null | Datum::Json(Json::Null))))
+    f.eval(&mut |id| row.get(id).filter(|d| !d.is_null()))
 }
 
 fn plain(d: &Datum) -> Option<filter::Plain<'_>> {
@@ -953,7 +973,7 @@ fn plain(d: &Datum) -> Option<filter::Plain<'_>> {
         Datum::Float(f) => Plain::Float(*f),
         Datum::Str(s) => Plain::Str(s),
         Datum::Bytes(b) => Plain::Bytes(b),
-        Datum::Json(j) => Plain::Json(j),
+        Datum::Json(j) => Plain::Json(j.value()),
         Datum::Blob(_) => return None,
     })
 }
@@ -967,18 +987,23 @@ impl filter::Arg for Datum {
 impl Target<Datum> for &Datum {
     fn equals(&self, arg: &Datum) -> bool {
         match (self, arg) {
-            (Datum::Json(x), Datum::Json(y)) => Target::equals(&x, y),
+            (Datum::Json(x), Datum::Json(y)) => {
+                x.is_container() == y.is_container() && Target::equals(&x.value(), y.value())
+            }
             _ => Target::order(self, arg) == Some(std::cmp::Ordering::Equal),
         }
     }
 
     fn eq_hash(&self) -> Option<u64> {
-        plain(self).map(filter::Plain::eq_hash)
+        match self {
+            Datum::Json(j) if j.is_container() => None,
+            _ => plain(self).map(filter::Plain::eq_hash),
+        }
     }
 
     fn order(&self, arg: &Datum) -> Option<std::cmp::Ordering> {
         if let (Datum::Json(x), Datum::Json(y)) = (self, arg) {
-            return Target::order(&x, y);
+            return if x.is_container() { None } else { Target::order(&x.value(), y.value()) };
         }
         let (a, b) = (self.to_key()?, arg.to_key()?);
         (std::mem::discriminant(&a) == std::mem::discriminant(&b)).then(|| a.cmp_key(&b))
@@ -988,7 +1013,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.starts_with(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => x.starts_with(p),
-            (Datum::Json(x), Datum::Json(p)) => Target::starts_with(&x, p),
+            (Datum::Json(x), Datum::Json(p)) => !x.is_container() && Target::starts_with(&x.value(), p.value()),
             _ => false,
         }
     }
@@ -997,7 +1022,7 @@ impl Target<Datum> for &Datum {
         match (self, arg) {
             (Datum::Str(x), Datum::Str(p)) => x.contains(p.as_str()),
             (Datum::Bytes(x), Datum::Bytes(p)) => filter::contains_bytes(x, p),
-            (Datum::Json(x), Datum::Json(p)) => Target::contains(&x, p),
+            (Datum::Json(x), Datum::Json(p)) => Target::contains(&x.value(), p.value()),
             _ => false,
         }
     }
@@ -1015,15 +1040,6 @@ pub struct Selection {
     pub range: Option<api::RangeSpec>,
     #[serde(default)]
     pub filter: Option<Filter>,
-}
-
-impl TryFrom<baserunna_api::Selection> for Selection {
-    type Error = Error;
-
-    fn try_from(s: baserunna_api::Selection) -> Result<Selection> {
-        let baserunna_api::Selection { index, eq, range, filter } = s;
-        Ok(Selection { index, eq, range, filter: filter.map(crate::ops::parse).transpose()? })
-    }
 }
 
 struct AccessPath {
@@ -1052,9 +1068,15 @@ impl AccessPath {
     }
 }
 
-fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
-    let filter = sel.filter.as_ref().map(|f| bind_filter(s, f)).transpose()?;
-    let (base, cols, index): (Vec<u8>, Vec<String>, Option<IndexDef>) = match &sel.index {
+fn access_path(
+    s: &TableSchema,
+    index: Option<&str>,
+    eq: &[Json],
+    range: Option<&api::RangeSpec>,
+    filter: Option<&Filter>,
+) -> Result<AccessPath> {
+    let filter = filter.map(|f| bind_filter(s, f)).transpose()?;
+    let (base, cols, index): (Vec<u8>, Vec<String>, Option<IndexDef>) = match index {
         None => (table_prefix(SPACE_ROWS, s.id), s.primary_key.clone(), None),
         Some(name) => {
             let idx = s.index(name).cloned().ok_or_else(|| Error::not_found(format!("index {name:?} not found")))?;
@@ -1068,11 +1090,11 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
             (index_prefix(s.id, idx.id), idx.columns.clone(), Some(idx))
         }
     };
-    if sel.eq.len() > cols.len() {
+    if eq.len() > cols.len() {
         return Err(Error::invalid("more equality values than key columns"));
     }
     let mut prefix = base.clone();
-    for (v, c) in sel.eq.iter().zip(&cols) {
+    for (v, c) in eq.iter().zip(&cols) {
         let col = s.column(c).ok_or_else(|| Error::internal("column missing"))?;
         let k = if v.is_null() { Key::Null } else { key_from_json(col.ty, v, c)? };
         tuple::encode_one(&mut prefix, &k);
@@ -1080,10 +1102,9 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
     let pfx_end = baserunna_util::prefix_end(&prefix).map(Bytes::from);
     let mut start = Bound::Included(Bytes::from(prefix.clone()));
     let mut end = pfx_end.clone().map(Bound::Excluded).unwrap_or(Bound::Unbounded);
-    if let Some(r) = &sel.range {
-        let c = cols
-            .get(sel.eq.len())
-            .ok_or_else(|| Error::invalid("range needs a key column after the equality values"))?;
+    if let Some(r) = range {
+        let c =
+            cols.get(eq.len()).ok_or_else(|| Error::invalid("range needs a key column after the equality values"))?;
         let col = s.column(c).ok_or_else(|| Error::internal("column missing"))?;
         let enc = |v: &Json| -> Result<Vec<u8>> {
             let mut p = prefix.clone();
@@ -1115,8 +1136,7 @@ fn access_path(s: &TableSchema, sel: &Selection) -> Result<AccessPath> {
 pub async fn query(txn: &mut Txn, table: &str, q: &Query) -> Result<QueryResult> {
     let s = get_schema(txn, table).await?;
     let limit = crate::ops::page_limit(q.limit)?;
-    let sel = Selection { index: q.index.clone(), eq: q.eq.clone(), range: q.range.clone(), filter: q.filter.clone() };
-    let path = access_path(&s, &sel)?;
+    let path = access_path(&s, q.index.as_deref(), &q.eq, q.range.as_ref(), q.filter.as_ref())?;
     let Some(mut range) = path.range.clone() else {
         return Ok(QueryResult { rows: vec![], next_cursor: None });
     };
@@ -1205,7 +1225,6 @@ pub async fn row_changes(txn: &mut Txn, table: &str, after: &ChangeCursor, limit
 
 /// Verify that all stored index entries in `table` match its rows.
 pub async fn check_indexes(txn: &mut Txn, table: &str) -> Result<()> {
-    use std::collections::BTreeMap;
     let s = get_schema(txn, table).await?;
     let rows = all_rows(txn, &s).await?;
     for idx in &s.indexes {

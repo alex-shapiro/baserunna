@@ -1,4 +1,23 @@
-//! Pre-parse validation for raw JSON bytes.
+//! Validation of JSON text without a tree of values.
+
+/// Validates `text` as a JSON value and removes whitespace between tokens.
+pub fn compact(text: &str) -> serde_json::Result<String> {
+    let mut compacted = Vec::with_capacity(text.len());
+    let mut parser = serde_json::Deserializer::from_str(text);
+    serde_transcode::transcode(&mut parser, &mut serde_json::Serializer::new(&mut compacted))?;
+    parser.end()?;
+    let compacted = String::from_utf8(compacted).expect("JSON text is UTF-8");
+    reject_reserved_key(&compacted)?;
+    Ok(compacted)
+}
+
+/// Rejects compact JSON `text` that contains the object key reserved by `serde_json`.
+pub fn reject_reserved_key(text: &str) -> serde_json::Result<()> {
+    if text.contains(r#""$serde_json::private::RawValue":"#) {
+        return Err(serde::de::Error::custom("the object key $serde_json::private::RawValue is reserved"));
+    }
+    Ok(())
+}
 
 /// Rejects JSON text that contains an integer literal outside the `i64` and `u64`
 /// ranges, which `serde_json` would round to `f64`.
@@ -38,6 +57,32 @@ pub fn reject_inexact_integers(text: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_accepts_the_same_text_as_the_tree_parser() {
+        for text in [
+            "{ \"b\" : 1.50,\n \"a\": [ 1, null, true, \"x\\ny\" ] }",
+            "18446744073709551615",
+            "-0",
+            "1e2",
+            "1e400",
+            r#""\ud800""#,
+            r#"[{"$serde_json::private::RawValue":1}]"#,
+            r#"{"\u0024serde_json::private::RawValue" : 1}"#,
+            r#"["$serde_json::private::RawValue","\"$serde_json::private::RawValue\":"]"#,
+            "[1",
+            "1 2",
+            "",
+        ] {
+            let tree = serde_json::from_str::<serde_json::Value>(text);
+            let compacted = compact(text);
+            assert_eq!(compacted.is_ok(), tree.is_ok(), "{text}");
+            if let (Ok(compacted), Ok(tree)) = (compacted, tree) {
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&compacted).unwrap(), tree);
+                assert!(!compacted.contains([' ', '\n']), "{compacted}");
+            }
+        }
+    }
 
     #[test]
     fn reject_inexact_integers_matches_i64_and_u64_bounds() {

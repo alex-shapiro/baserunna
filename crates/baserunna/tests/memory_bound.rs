@@ -291,7 +291,7 @@ fn events_expanded_by_defaults_respect_request_limit() {
         assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
         let events = |n: usize| vec!["{}"; n].join(",");
         let bulk = format!("[{}]", events(400_000));
-        let txn = format!(r#"{{"ops": [{{"op": "insert_events", "table": "ev", "rows": [{}]}}]}}"#, events(100_000));
+        let txn = format!(r#"{{"ops": [{{"insert_events": {{"table": "ev", "rows": [{}]}}}}]}}"#, events(100_000));
         for (path, body) in [("/v1/dbs/d/events/ev/rows", bulk), ("/v1/dbs/d/txn", txn)] {
             let before = reset_peak_bytes();
             let r = call_router(&router, "POST", path, &t, Bytes::from(body.clone())).await;
@@ -315,7 +315,7 @@ async fn setup_unsealed_events_with_large_defaults(t: &str, router: &axum::Route
     let r = call_router(router, "POST", "/v1/dbs/d/events", t, Bytes::from(table)).await;
     assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
     let rows = vec!["{}"; 4400].join(",");
-    let txn = format!(r#"{{"ops": [{{"op": "insert_events", "table": "ev", "rows": [{rows}]}}]}}"#);
+    let txn = format!(r#"{{"ops": [{{"insert_events": {{"table": "ev", "rows": [{rows}]}}}}]}}"#);
     let r = call_router(router, "POST", "/v1/dbs/d/txn", t, Bytes::from(txn)).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let pad = "x".repeat(baserunna_storage::events::schema::DEFAULT_MAX_BYTES - 2);
@@ -342,7 +342,7 @@ fn sealing_events_with_added_defaults_bounds_memory() {
         let router = w.node(0).router().unwrap();
         let unsealed = setup_unsealed_events_with_large_defaults(&t, &router).await;
         let before = reset_peak_bytes();
-        let txn = r#"{"ops": [{"op": "insert_events", "table": "ev", "rows": [{}]}]}"#;
+        let txn = r#"{"ops": [{"insert_events": {"table": "ev", "rows": [{}]}}]}"#;
         let r = call_router(&router, "POST", "/v1/dbs/d/txn", &t, Bytes::from(txn)).await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let mut sealed = false;
@@ -406,7 +406,7 @@ fn queries_with_many_json_paths_respect_memory_limit() {
         let r = call_router(&router, "POST", "/v1/dbs/d/events", &t, Bytes::from(table)).await;
         assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
         let rows = vec!["{}"; 4400].join(",");
-        let txn = format!(r#"{{"ops": [{{"op": "insert_events", "table": "ev", "rows": [{rows}]}}]}}"#);
+        let txn = format!(r#"{{"ops": [{{"insert_events": {{"table": "ev", "rows": [{rows}]}}}}]}}"#);
         let r = call_router(&router, "POST", "/v1/dbs/d/txn", &t, Bytes::from(txn)).await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let conditions: Vec<serde_json::Value> = (0..32)
@@ -495,7 +495,7 @@ fn query_lookups_respect_memory_limit() {
         assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
         for b in 0..20 {
             let ops: Vec<String> = (0..10_000)
-                .map(|i| format!(r#"{{"op": "insert_row", "table": "l", "row": {{"k": {}, "v": 1}}}}"#, b * 10_000 + i))
+                .map(|i| format!(r#"{{"insert_row": {{"table": "l", "row": {{"k": {}, "v": 1}}}}}}"#, b * 10_000 + i))
                 .collect();
             let txn = format!(r#"{{"ops": [{}]}}"#, ops.join(","));
             let r = call_router(&router, "POST", "/v1/dbs/d/txn", &t, Bytes::from(txn)).await;
@@ -505,7 +505,7 @@ fn query_lookups_respect_memory_limit() {
             "time_column": "time", "order_by": ["time"]}"#;
         let r = call_router(&router, "POST", "/v1/dbs/d/events", &t, Bytes::from(table)).await;
         assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
-        let txn = r#"{"ops": [{"op": "insert_events", "table": "ev", "rows": [{}]}]}"#;
+        let txn = r#"{"ops": [{"insert_events": {"table": "ev", "rows": [{}]}}]}"#;
         let r = call_router(&router, "POST", "/v1/dbs/d/txn", &t, Bytes::from(txn)).await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let lookups: serde_json::Map<String, serde_json::Value> =

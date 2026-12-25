@@ -193,11 +193,11 @@ pub async fn run(sim: Arc<Sim>, steps: usize, contenders: usize, chaos: bool) ->
             6 => {
                 let limit = rng.chance(0.4).then(|| 1 + rng.usize(3));
                 let (to_team, to_score) = (["red", "blue"][rng.usize(2)], rng.below(10) as i64);
-                let mut op = json!({"op": "update_rows", "table": "players",
+                let mut op = json!({"update_rows": {"table": "players",
                     "where": {"index": "by_team_score", "eq": [team], "range": {"gte": score}},
-                    "set": {"team": to_team, "score": to_score}});
+                    "set": {"team": to_team, "score": to_score}}});
                 if let Some(l) = limit {
-                    op["limit"] = json!(l);
+                    op["update_rows"]["limit"] = json!(l);
                 }
                 let ids = select(&model, &team, score, limit);
                 if let Some(res) = once(&c, json!([op]), &format!("upd-{step}")).await?
@@ -212,10 +212,10 @@ pub async fn run(sim: Arc<Sim>, steps: usize, contenders: usize, chaos: bool) ->
             }
             7 => {
                 let limit = rng.chance(0.4).then(|| 1 + rng.usize(3));
-                let mut op = json!({"op": "delete_rows", "table": "players",
-                    "where": {"range": {"lt": 1000}, "filter": {"col": "score", "op": "lt", "value": score / 2}}});
+                let mut op = json!({"delete_rows": {"table": "players",
+                    "where": {"range": {"lt": 1000}, "filter": {"col": "score", "op": "lt", "value": score / 2}}}});
                 if let Some(l) = limit {
-                    op["limit"] = json!(l);
+                    op["delete_rows"]["limit"] = json!(l);
                 }
                 let ids: Vec<i64> = model
                     .iter()

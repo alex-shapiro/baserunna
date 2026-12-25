@@ -207,18 +207,21 @@ fn consistency() -> Vec<Value> {
     ]
 }
 
-/// Builds a transaction op schema with `op` and `target` fields plus the properties of `body`
+/// Schema of the transaction operation `name`, such as `{"get": {"key": "k"}}`.
+fn txn_op(name: &str, fields: Value, required: &[&str]) -> Value {
+    obj(json!({(name): obj(fields, required)}), &[name])
+}
+
+/// Schema of the transaction operation `name` with a `target` field and the properties of `body`
 /// (excluding consistency and encoding).
-fn op_over(op: &str, target: &str, body: Value) -> Value {
+fn txn_op_over(name: &str, target: &str, body: Value) -> Value {
     let mut props = body["properties"].as_object().cloned().unwrap_or_default();
     for k in ["consistency", "max_staleness_ms", "encoding"] {
         props.remove(k);
     }
-    props.insert("op".into(), json!({"const": op}));
     props.insert(target.into(), s());
-    let mut required = vec![json!("op"), json!(target)];
-    required.extend(body["required"].as_array().into_iter().flatten().cloned());
-    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+    let required = body["required"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    txn_op(name, Value::Object(props), &[target].into_iter().chain(required).collect::<Vec<_>>())
 }
 
 fn row_query() -> Value {
@@ -365,46 +368,46 @@ fn schemas() -> Value {
             An `append` operation reports `first_seq` when the transaction is committed."),
         "Op": {
             "oneOf": [
-                obj(json!({"op": {"const": "get"}, "key": s()}), &["op", "key"]),
-                obj(json!({"op": {"const": "scan"}, "prefix": s(), "start": s(), "end": s(),
+                txn_op("get", json!({"key": s()}), &["key"]),
+                txn_op("scan", json!({"prefix": s(), "start": s(), "end": s(),
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
-                    "reverse": b(), "keys_only": b(), "cursor": s()}), &["op"]),
-                obj(json!({"op": {"const": "put"}, "key": s(), "value": s(), "blob_id": s(), "ttl_ms": ttl()}), &["op", "key"]),
-                obj(json!({"op": {"const": "delete"}, "key": s()}), &["op", "key"]),
-                obj(json!({"op": {"const": "copy"}, "from": s(), "to": s(), "ttl_ms": ttl()}), &["op", "from", "to"]),
-                obj(json!({"op": {"const": "delete_range"}, "prefix": s(), "start": s(), "end": s()}), &["op"]),
-                obj(json!({"op": {"const": "check"}, "key": s(), "exists": b(), "version": i(), "value": s()}), &["op", "key"]),
-                obj(json!({"op": {"const": "increment"}, "key": s(), "by": i(), "ttl_ms": ttl()}), &["op", "key"]),
-                obj(json!({"op": {"const": "get_row"}, "table": s(), "pk": any()}), &["op", "table", "pk"]),
-                obj(json!({"op": {"const": "insert_row"}, "table": s(), "row": r("Row"), "ttl_ms": ttl()}),
-                    &["op", "table", "row"]),
-                obj(json!({"op": {"const": "upsert_row"}, "table": s(), "row": r("Row"), "ttl_ms": ttl()}),
-                    &["op", "table", "row"]),
-                obj(json!({"op": {"const": "update_row"}, "table": s(), "pk": any(), "set": r("Row"), "ttl_ms": ttl()}),
-                    &["op", "table", "pk", "set"]),
-                obj(json!({"op": {"const": "delete_row"}, "table": s(), "pk": any()}), &["op", "table", "pk"]),
-                obj(json!({"op": {"const": "update_rows"}, "table": s(), "where": r("Selection"), "set": r("Row"),
-                    "ttl_ms": ttl(), "limit": {"type": "integer", "minimum": 1}}), &["op", "table", "where", "set"]),
-                obj(json!({"op": {"const": "delete_rows"}, "table": s(), "where": r("Selection"),
-                    "limit": {"type": "integer", "minimum": 1}}), &["op", "table", "where"]),
-                op_over("query_rows", "table", row_query()),
-                obj(json!({"op": {"const": "append"}, "stream": s(), "records": arr(r("NewRecord")),
-                    "expect_seq": i(), "create": b()}), &["op", "stream", "records"]),
-                op_over("read_stream", "stream", stream_read()),
-                obj(json!({"op": {"const": "stream_info"}, "stream": s()}), &["op", "stream"]),
-                obj(json!({"op": {"const": "trim_stream"}, "stream": s(), "before_seq": i(), "before_time": i()}),
-                    &["op", "stream"]),
-                obj(json!({"op": {"const": "get_consumer"}, "stream": s(), "consumer": s()}),
-                    &["op", "stream", "consumer"]),
-                obj(json!({"op": {"const": "set_consumer"}, "stream": s(), "consumer": s(), "seq": i()}),
-                    &["op", "stream", "consumer", "seq"]),
-                obj(json!({"op": {"const": "insert_events"}, "table": s(), "rows": arr(json!({"type": "object"}))}),
-                    &["op", "table", "rows"]),
-                op_over("query_events", "table", event_query()),
-                obj(json!({"op": {"const": "delete_events"}, "table": s(), "from": r("Time"), "to": r("Time"),
-                    "where": r("EventFilter")}), &["op", "table", "where"]),
+                    "reverse": b(), "keys_only": b(), "cursor": s()}), &[]),
+                txn_op("put", json!({"key": s(), "value": s(), "blob_id": s(), "ttl_ms": ttl()}), &["key"]),
+                txn_op("delete", json!({"key": s()}), &["key"]),
+                txn_op("copy", json!({"from": s(), "to": s(), "ttl_ms": ttl()}), &["from", "to"]),
+                txn_op("delete_range", json!({"prefix": s(), "start": s(), "end": s()}), &[]),
+                txn_op("check", json!({"key": s(), "exists": b(), "version": i(), "value": s()}), &["key"]),
+                txn_op("increment", json!({"key": s(), "by": i(), "ttl_ms": ttl()}), &["key"]),
+                txn_op("get_row", json!({"table": s(), "pk": any()}), &["table", "pk"]),
+                txn_op("insert_row", json!({"table": s(), "row": r("Row"), "ttl_ms": ttl()}),
+                    &["table", "row"]),
+                txn_op("upsert_row", json!({"table": s(), "row": r("Row"), "ttl_ms": ttl()}),
+                    &["table", "row"]),
+                txn_op("update_row", json!({"table": s(), "pk": any(), "set": r("Row"), "ttl_ms": ttl()}),
+                    &["table", "pk", "set"]),
+                txn_op("delete_row", json!({"table": s(), "pk": any()}), &["table", "pk"]),
+                txn_op("update_rows", json!({"table": s(), "where": r("Selection"), "set": r("Row"),
+                    "ttl_ms": ttl(), "limit": {"type": "integer", "minimum": 1}}), &["table", "where", "set"]),
+                txn_op("delete_rows", json!({"table": s(), "where": r("Selection"),
+                    "limit": {"type": "integer", "minimum": 1}}), &["table", "where"]),
+                txn_op_over("query_rows", "table", row_query()),
+                txn_op("append", json!({"stream": s(), "records": arr(r("NewRecord")),
+                    "expect_seq": i(), "create": b()}), &["stream", "records"]),
+                txn_op_over("read_stream", "stream", stream_read()),
+                txn_op("stream_info", json!({"stream": s()}), &["stream"]),
+                txn_op("trim_stream", json!({"stream": s(), "before_seq": i(), "before_time": i()}),
+                    &["stream"]),
+                txn_op("get_consumer", json!({"stream": s(), "consumer": s()}),
+                    &["stream", "consumer"]),
+                txn_op("set_consumer", json!({"stream": s(), "consumer": s(), "seq": i()}),
+                    &["stream", "consumer", "seq"]),
+                txn_op("insert_events", json!({"table": s(), "rows": arr(json!({"type": "object"}))}),
+                    &["table", "rows"]),
+                txn_op_over("query_events", "table", event_query()),
+                txn_op("delete_events", json!({"table": s(), "from": r("Time"), "to": r("Time"),
+                    "where": r("EventFilter")}), &["table", "where"]),
             ],
-            "description": "Transaction operation. Keys and values are UTF-8 strings unless `encoding: base64` is set. \
+            "description": "Transaction operation: an object with the operation name as its only key. Keys and values are UTF-8 strings unless `encoding: base64` is set. \
                 `ttl_ms` sets the entry or row expiration relative to the commit timestamp; row updates preserve \
                 existing expiration unless `ttl_ms` is specified. `update_rows` and `delete_rows` modify all rows \
                 matching `where` (up to `limit`) within the transaction write limit and return `count`. For stream \
@@ -651,7 +654,7 @@ fn paths() -> Value {
                                 "txn_max_ops": i(), "txn_max_write_bytes": i(), "txn_max_read_bytes": i(),
                                 "txn_max_open_per_user": i(), "value_inline_max": i(),
                                 "scan_limit_max": i(), "long_poll_max_ms": i(), "json_value_max": i(),
-                                "json_body_max": i(), "blob_max": i(), "blob_stage_ttl_ms": i(),
+                                "json_body_max": i(), "parsed_json_max": i(), "blob_max": i(), "blob_stage_ttl_ms": i(),
                             }),
                             &[
                                 "txn_max_ops",
@@ -663,6 +666,7 @@ fn paths() -> Value {
                                 "long_poll_max_ms",
                                 "json_value_max",
                                 "json_body_max",
+                                "parsed_json_max",
                                 "blob_max",
                                 "blob_stage_ttl_ms",
                             ],

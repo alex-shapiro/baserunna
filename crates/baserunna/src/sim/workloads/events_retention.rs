@@ -95,7 +95,7 @@ async fn inserter(c: Client, w: Shared, steps: usize, transactional: bool) -> Re
         let uids: Vec<String> = times.iter().map(|t| t.0.clone()).collect();
         w.lock().times.extend(times);
         let (path, body, ndjson) = if transactional {
-            (format!("{DB}/txn"), json!({"ops": [{"op": "insert_events", "table": "ret", "rows": rows}]}), false)
+            (format!("{DB}/txn"), json!({"ops": [{"insert_events": {"table": "ret", "rows": rows}}]}), false)
         } else {
             let nd = c.rng().chance(0.5);
             (format!("{TABLE}/rows"), if nd { json!(rows) } else { json!({"rows": rows}) }, nd)

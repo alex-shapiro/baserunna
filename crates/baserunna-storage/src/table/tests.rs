@@ -215,7 +215,7 @@ async fn run(seed: u64, ops: &[Op]) -> Result<(), String> {
                         Ok(score) => json!({"score": score}),
                         Err(n) => json!({"name": n}),
                     };
-                    let r = update_where(&mut t, &blobs, "t", &sel, &set_json, Expiry::Keep, *limit).await;
+                    let r = update_where(&mut t, &blobs, "t", &sel, &raw_json(&set_json), Expiry::Keep, *limit).await;
                     let mut chosen: Vec<(i64, i64)> = work
                         .iter()
                         .filter(|(_, m)| m.tag == *g && m.score >= *min)
@@ -773,14 +773,21 @@ fn nullability_and_defaults() {
             "columns": [
                 {"name": "id", "type": "int"},
                 {"name": "req", "type": "string", "nullable": false},
+                {"name": "doc", "type": "json", "nullable": false},
                 {"name": "score", "type": "int", "nullable": false, "default": 7}
             ],
             "primary_key": ["id"]
         }));
         create_table(&mut t, &def).await.unwrap();
-        insert(&mut t, &blobs, "n", &json!({"id": 1, "req": "x"}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "n", &json!({"id": 1, "req": "x", "doc": {"a": 1}}), InsertMode::Insert).await.unwrap();
         assert_eq!(get(&mut t, "n", &json!(1)).await.unwrap().unwrap()["score"], json!(7));
-        for row in [json!({"id": 2, "req": null}), json!({"id": null, "req": "x"}), json!({"req": "x"})] {
+        for row in [
+            json!({"id": 2, "req": null, "doc": 1}),
+            json!({"id": 2, "req": "x", "doc": null}),
+            json!({"id": 2, "req": "x"}),
+            json!({"id": null, "req": "x", "doc": 1}),
+            json!({"req": "x", "doc": 1}),
+        ] {
             let r = insert(&mut t, &blobs, "n", &row, InsertMode::Insert).await;
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{row} accepted");
         }
@@ -820,6 +827,32 @@ fn columns_come_and_go() {
         let Value::Inline(data) = stored.value else { panic!("row stored out of line") };
         let ids: Vec<u32> = schema::decode_row(&data).unwrap().keys().copied().collect();
         assert!(ids.iter().all(|id| s.columns.iter().any(|c| c.id == *id)), "stored dropped column values: {ids:?}");
+    });
+}
+
+#[test]
+#[ignore = "TODO blocker: store an explicit null in columns that have a default"]
+fn explicit_null_does_not_become_the_default() {
+    rt().block_on(async {
+        let (eng, _store, _env) = engine(21, EngineConfig::small_for_tests());
+        let db = eng.db("nulls");
+        db.open(true).await.unwrap();
+        let blobs = BlobResolver { db: &db };
+        let mut t = begin(&db).await;
+        let def = table_def(json!({
+            "name": "t",
+            "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "string", "default": "x"}],
+            "primary_key": ["id"],
+            "indexes": [{"name": "by_v", "columns": ["v"], "unique": true}]
+        }));
+        create_table(&mut t, &def).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 1, "v": null}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 2, "v": "x"}), InsertMode::Insert).await.unwrap();
+        let null_row = get(&mut t, "t", &json!(1)).await.unwrap();
+        update(&mut t, &blobs, "t", &json!(1), &json!({"v": "y"})).await.unwrap();
+        let duplicate = insert(&mut t, &blobs, "t", &json!({"id": 3, "v": "x"}), InsertMode::Insert).await;
+        assert!(duplicate.is_err(), "the unique index accepted a second row with the value of row 2");
+        assert_eq!(null_row, Some(json!({"id": 1, "v": null})));
     });
 }
 
@@ -1283,12 +1316,26 @@ fn rows_expire_with_their_index_entries() {
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         let up = InsertMode::Upsert;
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 1, "email": "a@x", "age": 2}), up, ttl(10_000))
-            .await
-            .unwrap();
-        insert_expiring(&mut t, &blobs, "people", &json!({"id": 2, "email": "b@x", "age": 3}), up, ttl(10_000))
-            .await
-            .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 1, "email": "a@x", "age": 2})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
+        insert_expiring(
+            &mut t,
+            &blobs,
+            "people",
+            &raw_json(&json!({"id": 2, "email": "b@x", "age": 3})),
+            up,
+            ttl(10_000),
+        )
+        .await
+        .unwrap();
         assert!(update(&mut t, &blobs, "people", &json!(2), &json!({"age": 4})).await.unwrap());
         let c = db.commit_detailed(t.into_request()).await.unwrap();
         let expires = c.time_ms + 10_000;
@@ -1301,7 +1348,9 @@ fn rows_expire_with_their_index_entries() {
         let mut t = begin(&db).await;
         assert!(update(&mut t, &blobs, "people", &json!(1), &json!({"age": 5})).await.unwrap());
         assert!(
-            update_expiring(&mut t, &blobs, "people", &json!(2), &json!({}), Expiry::Set(ttl(60_000))).await.unwrap()
+            update_expiring(&mut t, &blobs, "people", &json!(2), &raw_json(&json!({})), Expiry::Set(ttl(60_000)))
+                .await
+                .unwrap()
         );
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
@@ -1322,7 +1371,9 @@ fn rows_expire_with_their_index_entries() {
             .unwrap();
         let all = Selection::default();
         assert_eq!(
-            update_where(&mut t, &blobs, "people", &all, &json!({"age": 9}), Expiry::Keep, None).await.unwrap(),
+            update_where(&mut t, &blobs, "people", &all, &raw_json(&json!({"age": 9})), Expiry::Keep, None)
+                .await
+                .unwrap(),
             2
         );
         db.commit(t.into_request()).await.unwrap();
@@ -1358,20 +1409,33 @@ fn batch_row_operations() {
         let sel = |v: Json| -> Selection { serde_json::from_value(v).unwrap() };
         let mut t = begin(&db).await;
         for set in [json!({"id": 1}), json!({"nope": 1}), json!({"age": "x"}), json!([1])] {
-            let r = update_where(&mut t, &blobs, "people", &sel(json!({"eq": [-1]})), &set, Expiry::Keep, None).await;
+            let r =
+                update_where(&mut t, &blobs, "people", &sel(json!({"eq": [-1]})), &raw_json(&set), Expiry::Keep, None)
+                    .await;
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
         }
-        let r = update_where(&mut t, &blobs, "people", &sel(json!({"index": "nope"})), &json!({}), Expiry::Keep, None)
-            .await;
+        let r = update_where(
+            &mut t,
+            &blobs,
+            "people",
+            &sel(json!({"index": "nope"})),
+            &raw_json(&json!({})),
+            Expiry::Keep,
+            None,
+        )
+        .await;
         assert!(matches!(r, Err(Error::NotFound(_))), "{r:?}");
         let by_age = sel(json!({"index": "by_age", "range": {"gte": 1}}));
-        let n =
-            update_where(&mut t, &blobs, "people", &by_age, &json!({"age": 7}), Expiry::Keep, Some(6)).await.unwrap();
+        let n = update_where(&mut t, &blobs, "people", &by_age, &raw_json(&json!({"age": 7})), Expiry::Keep, Some(6))
+            .await
+            .unwrap();
         assert_eq!(n, 6);
         db.commit(t.into_request()).await.unwrap();
         let mut t = begin(&db).await;
         assert_eq!(
-            update_where(&mut t, &blobs, "people", &by_age, &json!({"age": 8}), Expiry::Keep, Some(3)).await.unwrap(),
+            update_where(&mut t, &blobs, "people", &by_age, &raw_json(&json!({"age": 8})), Expiry::Keep, Some(3))
+                .await
+                .unwrap(),
             3
         );
         db.commit(t.into_request()).await.unwrap();
@@ -1390,15 +1454,23 @@ fn batch_row_operations() {
             &blobs,
             "people",
             &sel(json!({"range": {"lt": 2}})),
-            &json!({"email": "same"}),
+            &raw_json(&json!({"email": "same"})),
             Expiry::Keep,
             None,
         )
         .await;
         assert!(matches!(dup, Err(Error::AlreadyExists(_))), "{dup:?}");
         let mut t = begin(&db).await;
-        let big =
-            update_where(&mut t, &blobs, "people", &Selection::default(), &json!({"age": 1}), Expiry::Keep, None).await;
+        let big = update_where(
+            &mut t,
+            &blobs,
+            "people",
+            &Selection::default(),
+            &raw_json(&json!({"age": 1})),
+            Expiry::Keep,
+            None,
+        )
+        .await;
         assert!(matches!(big, Err(Error::TooLarge(_))), "{big:?}");
         let mut t = begin(&db).await;
         assert_eq!(

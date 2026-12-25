@@ -25,6 +25,10 @@ fn to<'a>(name: &'a str, expect: Option<u64>) -> AppendTo<'a> {
     AppendTo { name, create: None, expect, op_index: Some(0), record_max: 1 << 20 }
 }
 
+fn encode_bodies(bodies: &[Body]) -> Vec<Bytes> {
+    bodies.iter().map(Body::encode).collect()
+}
+
 async fn create_stream(db: &Arc<Db>, name: &str, r: Retention) -> Committed {
     let mut t = begin(db).await;
     let id = db.shared().env.random_u64();
@@ -35,7 +39,7 @@ async fn create_stream(db: &Arc<Db>, name: &str, r: Retention) -> Committed {
 async fn append_texts(db: &Arc<Db>, name: &str, texts: &[&str]) -> Committed {
     let mut t = begin(db).await;
     let bodies: Vec<Body> = texts.iter().map(|s| Body::text(Bytes::copy_from_slice(s.as_bytes()))).collect();
-    append(&mut t, &to(name, None), &bodies).await.unwrap();
+    append(&mut t, &to(name, None), &encode_bodies(&bodies)).await.unwrap();
     commit(db, t).await.unwrap()
 }
 
@@ -332,7 +336,7 @@ async fn run(seed: u64, ops: &[Op]) -> Result<(), String> {
                 let mut t = begin(&db).await;
                 let next = model.get(s).map_or(0, |m| m.next());
                 let x = expect.map(|o| (next as i64 + o).max(0) as u64);
-                let r = match append(&mut t, &to(NAMES[*s], x), &bodies).await {
+                let r = match append(&mut t, &to(NAMES[*s], x), &encode_bodies(&bodies)).await {
                     Ok(_) => commit(&db, t).await,
                     Err(e) => Err(e),
                 };
@@ -613,7 +617,7 @@ fn concurrent_appends_share_a_commit_and_never_conflict() {
         let mut reqs = Vec::new();
         for i in 0..20 {
             let mut t = begin(&db).await;
-            append(&mut t, &to("s", None), &[Body::text(format!("r{i}"))]).await.unwrap();
+            append(&mut t, &to("s", None), &[Body::text(format!("r{i}")).encode()]).await.unwrap();
             reqs.push(t.into_request());
         }
         let ws = db.current().unwrap().m.write_seq;
@@ -736,7 +740,7 @@ fn batch_mates_are_validated_against_the_seqs_their_appends_received() {
         create_stream(&db, "s", Retention::default()).await;
         append_texts(&db, "s", &["0", "1", "2"]).await;
         let mut app = begin(&db).await;
-        append(&mut app, &to("s", None), &[Body::text("3")]).await.unwrap();
+        append(&mut app, &to("s", None), &[Body::text("3").encode()]).await.unwrap();
         let early = reader(&db, "s", 0, 2).await;
         let to_end = reader(&db, "s", 0, 10).await;
         let ws = db.current().unwrap().m.write_seq;
@@ -776,7 +780,7 @@ fn an_expected_seq_admits_one_of_competing_appends() {
         let mut reqs = Vec::new();
         for i in 0..5 {
             let mut t = begin(&db).await;
-            append(&mut t, &to("s", Some(1)), &[Body::text(format!("x{i}"))]).await.unwrap();
+            append(&mut t, &to("s", Some(1)), &[Body::text(format!("x{i}")).encode()]).await.unwrap();
             let db = db.clone();
             reqs.push(tokio::spawn(async move { commit(&db, t).await }));
         }
@@ -805,8 +809,8 @@ fn replayed_commits_report_the_seqs_they_received() {
         let req = |db: Arc<Db>| async move {
             let mut t = begin(&db).await;
             t.commit_id = 42;
-            append(&mut t, &to("s", None), &[Body::text("b"), Body::text("c")]).await.unwrap();
-            append(&mut t, &to("s", None), &[Body::text("d")]).await.unwrap();
+            append(&mut t, &to("s", None), &encode_bodies(&[Body::text("b"), Body::text("c")])).await.unwrap();
+            append(&mut t, &to("s", None), &[Body::text("d").encode()]).await.unwrap();
             commit(&db, t).await.unwrap()
         };
         let first = req(db.clone()).await;
@@ -1013,13 +1017,18 @@ fn bodies_and_lines() {
     bad.headers.reverse();
     assert!(Body::decode(&bad.encode()).is_err());
     let lines = parse_lines(&Bytes::from_static(b"{\"a\":1}\r\n\n  \n[2]\n"), true).unwrap();
-    assert_eq!(lines.iter().map(|b| &b.data[..]).collect::<Vec<_>>(), [&b"{\"a\":1}"[..], b"[2]"]);
-    assert!(parse_lines(&Bytes::from_static(b"{}\nnope\n"), true).is_err());
+    let decoded_lines: Vec<Body> = lines.iter().map(|b| Body::decode(b).unwrap()).collect();
+    assert_eq!(decoded_lines.iter().map(|b| &b.data[..]).collect::<Vec<_>>(), [&b"{\"a\":1}"[..], b"[2]"]);
+    for line in ["nope", "1e400", r#""\ud800""#, "1 2"] {
+        assert!(parse_lines(&Bytes::from(format!("{{}}\n{line}\n")), true).is_err(), "{line}");
+    }
     assert_eq!(parse_lines(&Bytes::from_static(b"one\ntwo"), false).unwrap().len(), 2);
-    let r: api::NewRecord = serde_json::from_value(json!({"json": null})).unwrap();
-    assert_eq!(record_body(r, api::Encoding::Utf8).unwrap().data, Bytes::from_static(b"null"));
-    let both: api::NewRecord = serde_json::from_value(json!({"json": 1, "value": "x"})).unwrap();
-    assert!(record_body(both, api::Encoding::Utf8).is_err());
+    let parse = |records: Json| parse_records(&api::raw_json(&records), api::Encoding::Utf8);
+    let payloads = parse(json!([{"json": null}, {"json": {"a": 1}}])).unwrap();
+    let bodies: Vec<Body> = payloads.iter().map(|b| Body::decode(b).unwrap()).collect();
+    assert_eq!(bodies.iter().map(|b| &b.data[..]).collect::<Vec<_>>(), [&b"null"[..], b"{\"a\":1}"]);
+    let both = parse(json!([{"value": "x"}, {"json": 1, "value": "x"}])).unwrap_err();
+    assert!(both.to_string().contains("record 1: "), "{both}");
     assert!(valid_name("app.api:prod-1") && !valid_name("a/b") && !valid_name("") && !valid_name(&"x".repeat(129)));
     let rec = Record { seq: 4, time_ms: 9, pos: 0, payload: Bytes::new() };
     let raw = Body::text(Bytes::from_static(b"\xff"));

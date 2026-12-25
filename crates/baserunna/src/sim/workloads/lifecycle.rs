@@ -20,7 +20,7 @@ pub async fn run(sim: Arc<Sim>, cycles: usize, chaos: bool) -> Result<(), String
             return Err(format!("cycle {cycle}: recreated database not empty: {}", r.json));
         }
         let ops: Vec<_> =
-            (0..5).map(|i| json!({"op": "put", "key": format!("k{i}"), "value": format!("c{cycle}")})).collect();
+            (0..5).map(|i| json!({"put": {"key": format!("k{i}"), "value": format!("c{cycle}")}})).collect();
         let r = c
             .call_settled(
                 "POST",

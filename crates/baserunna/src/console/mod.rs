@@ -32,7 +32,7 @@ type Fields = BTreeMap<String, String>;
 type Params = Query<Fields>;
 type Page = Result<Response, Response>;
 
-pub fn routes() -> Router<Arc<Node>> {
+pub fn routes(max_upload: usize) -> Router<Arc<Node>> {
     Router::new()
         .route("/console", get(|| async { Redirect::to("/console/dbs") }))
         .route("/console/login", get(login_page).post(login_post))
@@ -41,7 +41,7 @@ pub fn routes() -> Router<Arc<Node>> {
         .route("/console/forgot", get(forgot_page).post(forgot_post))
         .route("/console/reset", get(reset_page).post(reset_post))
         .route("/console/verify", get(verify_page).post(verify_post))
-        .merge(db::routes())
+        .merge(db::routes(max_upload))
         .merge(streams::routes())
         .merge(events::routes())
         .merge(orgs::routes())

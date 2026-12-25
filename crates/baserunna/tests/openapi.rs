@@ -3,7 +3,8 @@
 
 use baserunna::sim::SimResponse;
 use baserunna::sim::openapi_check::{check_response, doc, match_path, validate};
-use baserunna_api::{Body, OpsRequest};
+use baserunna_api::{Body, Op, OpsRequest};
+use baserunna_storage::events::query::Query;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -196,47 +197,52 @@ fn validator_catches_drift() {
 fn op_schema_matches_accepted_ops() {
     let f = json!({"col": "a", "op": "eq", "value": 1});
     let accepted = [
-        json!({"op": "get", "key": "k"}),
-        json!({"op": "scan", "prefix": "p", "start": "a", "end": "z", "limit": 10, "reverse": true,
-            "keys_only": true, "cursor": "c"}),
-        json!({"op": "put", "key": "k", "value": "v", "ttl_ms": 1}),
-        json!({"op": "delete", "key": "k"}),
-        json!({"op": "copy", "from": "a", "to": "b", "ttl_ms": 1}),
-        json!({"op": "delete_range", "prefix": "p"}),
-        json!({"op": "check", "key": "k", "exists": true, "version": 1, "value": "v"}),
-        json!({"op": "increment", "key": "k", "by": 2, "ttl_ms": 1}),
-        json!({"op": "get_row", "table": "t", "pk": 1}),
-        json!({"op": "insert_row", "table": "t", "row": {"a": 1}, "ttl_ms": 1}),
-        json!({"op": "upsert_row", "table": "t", "row": {"a": 1}}),
-        json!({"op": "update_row", "table": "t", "pk": 1, "set": {"a": 2}}),
-        json!({"op": "delete_row", "table": "t", "pk": 1}),
-        json!({"op": "update_rows", "table": "t", "where": {"filter": f}, "set": {"a": 2}, "limit": 5}),
-        json!({"op": "delete_rows", "table": "t", "where": {}, "limit": 5}),
-        json!({"op": "query_rows", "table": "t", "index": "i", "eq": [1], "range": {"gt": 1}, "filter": f,
-            "limit": 10, "reverse": true, "cursor": "c"}),
-        json!({"op": "append", "stream": "s", "records": [{"value": "x"}], "expect_seq": 1, "create": true}),
-        json!({"op": "read_stream", "stream": "s", "from_seq": 1, "until_seq": 9, "reverse": false, "limit": 5,
-            "max_bytes": 100, "filter": {"field": "a", "op": "eq", "value": 1}, "scan_limit": 10}),
-        json!({"op": "stream_info", "stream": "s"}),
-        json!({"op": "trim_stream", "stream": "s", "before_seq": 3}),
-        json!({"op": "get_consumer", "stream": "s", "consumer": "c"}),
-        json!({"op": "set_consumer", "stream": "s", "consumer": "c", "seq": 1}),
-        json!({"op": "insert_events", "table": "e", "rows": [{"time": 1}]}),
-        json!({"op": "query_events", "table": "e", "from": 0, "to": "2026-01-01T00:00:00Z", "where": f,
-            "group_by": ["a"], "aggregates": {"n": {"fn": "count"}}, "order_by": ["n"], "limit": 5}),
-        json!({"op": "query_events", "table": "e", "from": 0, "to": 1, "columns": ["a"], "cursor": "c"}),
-        json!({"op": "delete_events", "table": "e", "from": 0, "to": 1, "where": f}),
+        json!({"get": {"key": "k"}}),
+        json!({"scan": {"prefix": "p", "start": "a", "end": "z", "limit": 10, "reverse": true,
+            "keys_only": true, "cursor": "c"}}),
+        json!({"put": {"key": "k", "value": "v", "ttl_ms": 1}}),
+        json!({"delete": {"key": "k"}}),
+        json!({"copy": {"from": "a", "to": "b", "ttl_ms": 1}}),
+        json!({"delete_range": {"prefix": "p"}}),
+        json!({"check": {"key": "k", "exists": true, "version": 1, "value": "v"}}),
+        json!({"increment": {"key": "k", "by": 2, "ttl_ms": 1}}),
+        json!({"get_row": {"table": "t", "pk": 1}}),
+        json!({"insert_row": {"table": "t", "row": {"a": 1}, "ttl_ms": 1}}),
+        json!({"upsert_row": {"table": "t", "row": {"a": 1}}}),
+        json!({"update_row": {"table": "t", "pk": 1, "set": {"a": 2}}}),
+        json!({"delete_row": {"table": "t", "pk": 1}}),
+        json!({"update_rows": {"table": "t", "where": {"filter": f}, "set": {"a": 2}, "limit": 5}}),
+        json!({"delete_rows": {"table": "t", "where": {}, "limit": 5}}),
+        json!({"query_rows": {"table": "t", "index": "i", "eq": [1], "range": {"gt": 1}, "filter": f,
+            "limit": 10, "reverse": true, "cursor": "c"}}),
+        json!({"append": {"stream": "s", "records": [{"value": "x"}], "expect_seq": 1, "create": true}}),
+        json!({"read_stream": {"stream": "s", "from_seq": 1, "until_seq": 9, "reverse": false, "limit": 5,
+            "max_bytes": 100, "filter": {"field": "a", "op": "eq", "value": 1}, "scan_limit": 10}}),
+        json!({"stream_info": {"stream": "s"}}),
+        json!({"trim_stream": {"stream": "s", "before_seq": 3}}),
+        json!({"get_consumer": {"stream": "s", "consumer": "c"}}),
+        json!({"set_consumer": {"stream": "s", "consumer": "c", "seq": 1}}),
+        json!({"insert_events": {"table": "e", "rows": [{"time": 1}]}}),
+        json!({"query_events": {"table": "e", "from": 0, "to": "2026-01-01T00:00:00Z", "where": f,
+            "group_by": ["a"], "aggregates": {"n": {"fn": "count"}}, "order_by": ["n"], "limit": 5}}),
+        json!({"query_events": {"table": "e", "from": 0, "to": 1, "columns": ["a"], "cursor": "c"}}),
+        json!({"delete_events": {"table": "e", "from": 0, "to": 1, "where": f}}),
     ];
     let rejected = [
-        json!({"op": "query_rows", "table": "t", "consistency": "strong"}),
-        json!({"op": "read_stream", "stream": "s", "encoding": "base64"}),
-        json!({"op": "query_events", "table": "e", "from": 0, "to": 1, "consistency": "strong"}),
-        json!({"op": "query_events", "table": "e", "from": 0, "to": 1, "nope": 1}),
+        json!({"query_rows": {"table": "t", "consistency": "strong"}}),
+        json!({"read_stream": {"stream": "s", "encoding": "base64"}}),
+        json!({"query_events": {"table": "e", "from": 0, "to": 1, "consistency": "strong"}}),
+        json!({"query_events": {"table": "e", "from": 0, "to": 1, "nope": 1}}),
     ];
     let schema = json!({"$ref": "#/components/schemas/Op"});
-    let parse = |op: &Value| -> Result<baserunna_storage::ops::Op, String> {
-        let mut request = OpsRequest::decode(json!({"ops": [op]}).to_string().into())?;
-        baserunna_storage::ops::Op::try_from(request.ops.remove(0)).map_err(|e| e.to_string())
+    let parse = |op: &Value| -> Result<(), String> {
+        let request = OpsRequest::decode(json!({"ops": [op]}).to_string().into())?;
+        if let Op::QueryEvents(query) = &request.ops[0] {
+            let mut query: Value = serde_json::from_str(query.get()).unwrap();
+            query.as_object_mut().unwrap().remove("table");
+            Query::parse(query).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     };
     for op in accepted {
         parse(&op).unwrap_or_else(|e| panic!("server rejects {op}: {e}"));

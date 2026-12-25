@@ -137,9 +137,9 @@ impl Owner {
         let k = KEYS[self.rng.usize(KEYS.len())].to_string();
         let data = format!("v{}", self.step);
         let ttl = self.ttl();
-        let mut op = json!({"op": "put", "key": k, "value": data});
+        let mut op = json!({"put": {"key": k, "value": data}});
         if let Some(t) = ttl {
-            op["ttl_ms"] = json!(t);
+            op["put"]["ttl_ms"] = json!(t);
         }
         let Some((r, t0)) = self.commit(json!([op])).await? else {
             self.model.insert(k, Val::uncertain());
@@ -156,7 +156,7 @@ impl Owner {
 
     async fn delete(&mut self) -> Result<(), String> {
         let k = KEYS[self.rng.usize(KEYS.len())].to_string();
-        let Some((r, _)) = self.commit(json!([{"op": "delete", "key": k}])).await? else {
+        let Some((r, _)) = self.commit(json!([{"delete": {"key": k}}])).await? else {
             self.model.insert(k, Val::uncertain());
             return Ok(());
         };
@@ -179,7 +179,7 @@ impl Owner {
 
     async fn get(&mut self) -> Result<(), String> {
         let k = KEYS[self.rng.usize(KEYS.len())];
-        let Some((j, r0, r1)) = self.read(json!([{"op": "get", "key": k}])).await? else { return Ok(()) };
+        let Some((j, r0, r1)) = self.read(json!([{"get": {"key": k}}])).await? else { return Ok(()) };
         let g = &j["results"][0];
         let got = (g["found"] == true).then(|| {
             (g["value"].as_str().unwrap_or_default(), g["version"].as_u64().unwrap_or(0), g["expires_at"].as_u64())
@@ -188,7 +188,7 @@ impl Owner {
     }
 
     async fn scan(&mut self) -> Result<(), String> {
-        let Some((j, r0, r1)) = self.read(json!([{"op": "scan", "prefix": "k/"}])).await? else { return Ok(()) };
+        let Some((j, r0, r1)) = self.read(json!([{"scan": {"prefix": "k/"}}])).await? else { return Ok(()) };
         let items = j["results"][0]["items"].as_array().ok_or("missing items")?;
         let got: BTreeMap<&str, &Json> = items.iter().map(|it| (it["key"].as_str().unwrap_or_default(), it)).collect();
         for k in KEYS {
@@ -227,7 +227,7 @@ impl Owner {
         let ttl = 200 + self.rng.below(3_000);
         let holders: Vec<(i64, Val)> =
             self.rows.iter().filter(|(_, (t, _))| *t == token).map(|(id, (_, v))| (*id, v.clone())).collect();
-        let op = json!({"op": "insert_row", "table": "sess", "row": {"id": id, "token": token}, "ttl_ms": ttl});
+        let op = json!({"insert_row": {"table": "sess", "row": {"id": id, "token": token}, "ttl_ms": ttl}});
         let Some((r, t0)) = self.commit(json!([op])).await? else {
             let max_expiry = self.c.sim.now_ms() + ttl + self.eps;
             self.rows.insert(id, (token, Val { expires: Some((0, max_expiry)), ..Val::uncertain() }));
@@ -260,7 +260,7 @@ impl Owner {
 
     async fn get_row(&mut self) -> Result<(), String> {
         let Some((&id, _)) = self.rows.iter().nth(self.rng.usize(self.rows.len().max(1))) else { return Ok(()) };
-        let Some((j, r0, r1)) = self.read(json!([{"op": "get_row", "table": "sess", "pk": id}])).await? else {
+        let Some((j, r0, r1)) = self.read(json!([{"get_row": {"table": "sess", "pk": id}}])).await? else {
             return Ok(());
         };
         let g = &j["results"][0];
@@ -274,7 +274,9 @@ impl Owner {
     async fn bulk(&mut self) -> Result<(), String> {
         let ttl = 3_000 + self.rng.below(5_000);
         let ops: Vec<Json> = (0..30)
-            .map(|i| json!({"op": "put", "key": format!("b/{}/{i:02}", self.step), "value": "x".repeat(150), "ttl_ms": ttl}))
+            .map(
+                |i| json!({"put": {"key": format!("b/{}/{i:02}", self.step), "value": "x".repeat(150), "ttl_ms": ttl}}),
+            )
             .collect();
         match self.commit(Json::Array(ops)).await? {
             Some((r, _)) if r.status != 200 => Err(format!("bulk: {} {}", r.status, r.json)),
@@ -361,7 +363,7 @@ async fn lock_txn(c: &Client, ops: Json, key: &str) -> Result<Result<(u64, Json)
 }
 
 async fn lock_expiry(c: &Client, version: u64) -> Option<u64> {
-    let r = c.call("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"op": "get", "key": "lock"}]}))).await;
+    let r = c.call("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"get": {"key": "lock"}}]}))).await;
     match r {
         Ok(r) if r.status == 200 && r.json["results"][0]["version"] == version => {
             r.json["results"][0]["expires_at"].as_u64()
@@ -374,16 +376,16 @@ async fn lock_expiry(c: &Client, version: u64) -> Option<u64> {
 async fn take_and_renew(c: &Client, me: &str, out: &Mutex<Vec<LockWrite>>) -> Result<(), String> {
     let held = format!("held/{me}");
     let acquire = json!([
-        {"op": "check", "key": held, "exists": false},
-        {"op": "check", "key": "lock", "exists": false},
-        {"op": "put", "key": "lock", "value": me, "ttl_ms": LOCK_TTL_MS},
-        {"op": "put", "key": held, "value": ""},
-        {"op": "increment", "key": "taken"},
+        {"check": {"key": held, "exists": false}},
+        {"check": {"key": "lock", "exists": false}},
+        {"put": {"key": "lock", "value": me, "ttl_ms": LOCK_TTL_MS}},
+        {"put": {"key": held, "value": ""}},
+        {"increment": {"key": "taken"}},
     ]);
     let version = match lock_txn(c, acquire, me).await? {
         Ok((version, _)) => version,
         Err(i @ (0 | OUTCOME_UNKNOWN)) => {
-            let r = c.call_retry("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"op": "get", "key": held}]}))).await;
+            let r = c.call_retry("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"get": {"key": held}}]}))).await;
             match r.json["results"][0]["version"].as_u64() {
                 Some(v) => v,
                 None if i == OUTCOME_UNKNOWN => return Ok(()),
@@ -397,9 +399,9 @@ async fn take_and_renew(c: &Client, me: &str, out: &Mutex<Vec<LockWrite>>) -> Re
     let d = LOCK_TTL_MS - 400 + c.rng().below(500);
     c.pause(d).await;
     let renew = json!([
-        {"op": "get", "key": "lock"},
-        {"op": "check", "key": "lock", "value": me},
-        {"op": "put", "key": "lock", "value": me, "ttl_ms": LOCK_TTL_MS},
+        {"get": {"key": "lock"}},
+        {"check": {"key": "lock", "value": me}},
+        {"put": {"key": "lock", "value": me, "ttl_ms": LOCK_TTL_MS}},
     ]);
     if let Ok((version, r)) = lock_txn(c, renew, &format!("{me}/renew")).await? {
         let seen = r["results"].get(0).and_then(|g| g["expires_at"].as_u64());
@@ -514,8 +516,7 @@ pub async fn run(sim: Arc<Sim>, owners: usize, steps: usize, chaos: bool) -> Res
     let writes = lock_writes.lock().clone();
     check_locks(&writes)?;
     let acquired = writes.iter().filter(|w| w.renewal.is_none()).count();
-    let r =
-        lockers.call_retry("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"op": "get", "key": "taken"}]}))).await;
+    let r = lockers.call_retry("POST", "/v1/dbs/locks/txn", Some(json!({"ops": [{"get": {"key": "taken"}}]}))).await;
     let taken: usize = r.json["results"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
     if taken != acquired {
         return Err(format!("the lock was taken {taken} times, {acquired} acquisitions were acknowledged"));

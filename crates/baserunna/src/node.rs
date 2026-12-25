@@ -1820,7 +1820,7 @@ mod tests {
             let home = (0..2).find(|&i| w.node(i).id == home_id).unwrap();
             let other = 1 - home;
             w.restart_node(home).await;
-            let put = Bytes::from(serde_json::json!({"ops": [{"op": "put", "key": "k", "value": "v"}]}).to_string());
+            let put = Bytes::from(serde_json::json!({"ops": [{"put": {"key": "k", "value": "v"}}]}).to_string());
             let r = w.call(other, "POST", "/v1/dbs/d/txn", &t, put).await;
             assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         });
@@ -1903,7 +1903,7 @@ mod tests {
             let node = world.node(0);
             let limits = world.json(0, "GET", "/v1/limits", "", serde_json::Value::Null).await;
             assert_eq!(limits["long_poll_max_ms"], crate::api::LONG_POLL_MAX_MS, "{limits}");
-            assert_eq!(limits["txn_max_ops"], baserunna_storage::ops::MAX_TXN_OPS);
+            assert_eq!(limits["txn_max_ops"], baserunna_api::TXN_MAX_OPS);
             assert_eq!(limits["scan_limit_max"], baserunna_api::PAGE_MAX);
             assert_eq!(limits["value_inline_max"], node.engine.shared.cfg.value_inline_max);
             assert_eq!(limits["txn_max_write_bytes"], node.engine.shared.cfg.txn_max_write_bytes);
@@ -1911,6 +1911,7 @@ mod tests {
             assert_eq!(limits["txn_max_open_per_user"], node.cfg.txns_per_user);
             assert_eq!(limits["json_value_max"], node.cfg.json_value_max);
             assert_eq!(limits["json_body_max"], node.cfg.max_json_body);
+            assert_eq!(limits["parsed_json_max"], baserunna_storage::ops::PARSED_JSON_MAX_BYTES);
             assert_eq!(limits["blob_stage_ttl_ms"], node.engine.shared.cfg.blob_stage_ttl_ms);
         });
     }

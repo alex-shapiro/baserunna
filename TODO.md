@@ -37,22 +37,33 @@ only.
       110 MiB to 152 MiB, so 32 parts need about 5 GiB (extrapolated). Test:
       `long_string_queries_respect_memory_limit` in
       `tests/event_query_limits.rs`.
-- [ ] [blocker · Tenant resource exhaustion] **Stream JSON request bodies and
-      charge bulk insert memory to `MemoryGate`.** Reserve memory from
-      `Content-Length` before the server parses a body. These steps use many
-      times the body size without a memory charge:
+- [ ] [blocker · Tenant resource exhaustion] **Charge request parsing and bulk
+      insert memory to `MemoryGate`.** Reserve memory before the server parses a
+      body. These steps use many times the body size without a memory charge:
 
-      - **Transaction parsing:** `JsonBody` parses all operations except
-        `insert_events` into JSON trees before a handler checks a limit. A
-        32 MiB body used 1,746 MiB for `insert_row` and 1,705 MiB for `append`.
+      - **Keys, filters, and queries:** A 512 KiB value can use about 130 MiB
+        after parsing. The server limits each value but not the total for
+        concurrent requests.
       - **Bulk inserts:** The row buffer and the flush use 7 to 44 times the
         body size. Four concurrent inserts used 2 GiB. The node budget was
         768 MiB.
       - **Transactional event commits:** The commit of `insert_events` uses
         about 1.7 KiB for each event. A commit of 66,575 events used 113 MiB.
 
-      Tests: `txn_row_and_stream_parse_stays_near_body_size` and
-      `concurrent_bulk_inserts_respect_node_memory_budget` in
+      Test: `concurrent_bulk_inserts_respect_node_memory_budget` in
+      `tests/event_ingest_limits.rs`.
+- [ ] [blocker · Tenant resource exhaustion] **Compare large JSON documents
+      without a tree.** A filter that compares a JSON column with an object or
+      an array, or that uses `contains`, parses the document of each row into a
+      tree of values. A document with 4.5 MiB of small objects uses about
+      415 MiB. Three such columns in one row use about 1,190 MiB.
+- [ ] [blocker · Tenant resource exhaustion] **Return stored JSON as text.** The
+      server builds a tree of JSON values for each response. Reading a 15 MiB
+      row of small JSON objects used 2,498 MiB. Reading 14 MiB of stream records
+      used 1,194 MiB. Copy the stored text into the response instead. Responses
+      then preserve client key order and duplicate keys. First decide if the
+      server keeps or rejects duplicate keys.
+      Test: `stored_json_read_memory_stays_near_response_size` in
       `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Time out stalled request
       bodies.** Enforce a read timeout while receiving request bodies. The
@@ -115,6 +126,14 @@ only.
       a metric in `/v1/admin/metrics`. Test:
       `persistent_segment_corruption_is_reported_and_backed_off` in
       `tests/store_integrity.rs`.
+- [ ] [blocker · Wrong data] **Store an explicit `null` in columns that have a
+      default.** `encode_row` omits `null`, and `load_row` then puts the default
+      in the column. A client that inserts `null` reads the default instead. If
+      the column has an index, a later update deletes the index entry for the
+      default value. That entry can belong to another row, so a unique index
+      then accepts duplicate values. Test:
+      `explicit_null_does_not_become_the_default` in `src/table/tests.rs` of
+      `baserunna-storage`.
 - [ ] [blocker · Lost acknowledged write] **Reject binds if a target column was
       dropped after validation.** Include column IDs in `Bind` and return a
       retryable conflict if any target column was dropped. `Db::bind` checks

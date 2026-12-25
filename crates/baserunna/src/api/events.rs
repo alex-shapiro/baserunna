@@ -9,6 +9,7 @@ use axum::Router;
 use axum::extract::{Extension, Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use baserunna_api::json::array_items;
 use baserunna_storage::engine::{Committed, Consistency};
 use baserunna_storage::events::exec;
 use baserunna_storage::events::query::{Filter, Query};
@@ -178,14 +179,15 @@ fn parse_bulk_body<'a>(content_type: &str, data: &'a [u8]) -> Result<(&'a str, O
 
     baserunna_util::json::reject_inexact_integers(data).map_err(Error::invalid)?;
     let invalid = |e: serde_json::Error| Error::invalid(format!("invalid JSON body: {e}"));
+    let items = |events| array_items(events).ok_or_else(|| Error::invalid("rows must be an array of events"));
     match content_type {
         "" | "application/json" => {
             let body: &RawValue = serde_json::from_slice(data).map_err(invalid)?;
             if body.get().starts_with('[') {
-                return Ok((events::array_items(body)?, None));
+                return Ok((items(body)?, None));
             }
             let body: BulkBody = serde_json::from_str(body.get()).map_err(invalid)?;
-            Ok((events::array_items(body.rows)?, body.idempotency_key))
+            Ok((items(body.rows)?, body.idempotency_key))
         }
         "application/x-ndjson" | "application/jsonl" | "application/json-lines" => {
             let text = std::str::from_utf8(data).map_err(|_| Error::invalid("NDJSON must be UTF-8"))?;

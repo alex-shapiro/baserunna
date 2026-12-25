@@ -252,7 +252,7 @@ async fn append(sim: Arc<Sim>, db: Db, i: usize, steps: usize) -> Result<(), Str
     for step in 0..steps as u64 {
         sim.sleep(sim.rand_below(500)).await;
         let append = api::AppendRequest {
-            records: vec![api::NewRecord { json: Some(step.into()), ..Default::default() }],
+            records: api::raw_json(&[api::NewRecord { json: Some(api::raw_json(&step)), ..Default::default() }]),
             create: true,
             idempotency_key: Some(format!("log{i}-{step}")),
             ..Default::default()

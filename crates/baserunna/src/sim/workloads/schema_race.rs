@@ -96,7 +96,7 @@ async fn interactive(
     row: &Row,
     rejected: &[(u16, &str)],
 ) -> Result<Applied, String> {
-    let ops = json!([{"op": "upsert_row", "table": "items", "row": row_json(pk, row)}]);
+    let ops = json!([{"upsert_row": {"table": "items", "row": row_json(pk, row)}}]);
     let r = c.call("POST", &format!("{BASE}/transactions"), Some(json!({"isolation": isolation}))).await;
     let Ok(r) = r else { return Ok(Applied::No) };
     if r.status != 201 {
@@ -158,18 +158,18 @@ async fn writer(c: Client, w: i64, steps: usize) -> Result<BTreeMap<i64, Row>, S
                 let pivot = rng.below(9) as i64;
                 let (op, hit): (Json, Vec<i64>) = match rng.chance(0.6) {
                     true => (
-                        json!({"op": "update_rows", "table": "items",
+                        json!({"update_rows": {"table": "items",
                             "where": {"range": mine, "filter": {"col": "n", "op": "lt", "value": pivot}},
-                            "set": {"n": row.n, "tag": format!("t{}", row.n % 3)}}),
+                            "set": {"n": row.n, "tag": format!("t{}", row.n % 3)}}}),
                         model.iter().filter(|(_, m)| m.n < pivot).map(|(i, _)| *i).collect(),
                     ),
                     false => (
-                        json!({"op": "delete_rows", "table": "items",
-                            "where": {"range": mine, "filter": {"col": "n", "op": "gt", "value": pivot}}}),
+                        json!({"delete_rows": {"table": "items",
+                            "where": {"range": mine, "filter": {"col": "n", "op": "gt", "value": pivot}}}}),
                         model.iter().filter(|(_, m)| m.n > pivot).map(|(i, _)| *i).collect(),
                     ),
                 };
-                let delete = op["op"] == "delete_rows";
+                let delete = op.get("delete_rows").is_some();
                 let body = json!({"ops": [op], "isolation": isolation, "idempotency_key": format!("w{w}-{step}")});
                 let applied = one_shot(&c, body, ROW_REJECTIONS).await.map_err(|e| format!("{ctx}: {e}"))?;
                 if let Applied::Unknown = applied {
@@ -201,9 +201,9 @@ async fn writer(c: Client, w: i64, steps: usize) -> Result<BTreeMap<i64, Row>, S
             }
             1 | 2 => {
                 // If `scratch` has been dropped, the insert fails and aborts the whole transaction.
-                let mut ops = vec![json!({"op": "upsert_row", "table": "items", "row": row_json(id, &row)})];
+                let mut ops = vec![json!({"upsert_row": {"table": "items", "row": row_json(id, &row)}})];
                 if rng.chance(0.4) {
-                    ops.push(json!({"op": "upsert_row", "table": "scratch", "row": {"k": id, "v": step as i64}}));
+                    ops.push(json!({"upsert_row": {"table": "scratch", "row": {"k": id, "v": step as i64}}}));
                 }
                 let body = json!({"ops": ops, "isolation": isolation, "idempotency_key": format!("w{w}-{step}")});
                 match one_shot(&c, body, ROW_REJECTIONS).await.map_err(|e| format!("{ctx}: {e}"))? {

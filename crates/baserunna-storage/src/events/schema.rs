@@ -390,7 +390,7 @@ pub const DEFAULT_MAX_BYTES: usize = 1024;
 /// Supported millisecond timestamp range from year 0000 through year 9999.
 pub const TIME_RANGE: std::ops::RangeInclusive<i64> = -62_167_219_200_000..=253_402_300_799_999;
 
-/// Converts JSON value `v` to a [`Datum`] matching column `c`'s type.
+/// Converts JSON value `v` to a [`Datum`] matching column `c`'s type and normalizes JSON objects.
 pub fn datum(c: &EvColumn, v: &Json) -> Result<Datum> {
     if v.is_null() {
         return Ok(Datum::Null);
@@ -429,7 +429,12 @@ pub fn datum(c: &EvColumn, v: &Json) -> Result<Datum> {
         }
         EvType::Bool => Datum::Bool(v.as_bool().ok_or_else(bad)?),
         EvType::Json => match v {
-            Json::Object(_) => Datum::Json(v.clone()),
+            Json::Object(_) => {
+                let invalid = |m: String| Error::invalid(format!("column {:?}: {m}", c.name));
+                let mut v = v.clone();
+                super::json::normalize(&mut v).map_err(invalid)?;
+                Datum::Json(v.try_into().map_err(|e: serde_json::Error| invalid(e.to_string()))?)
+            }
             _ => return Err(Error::invalid(format!("column {:?} expects a JSON object, got {v}", c.name))),
         },
     })

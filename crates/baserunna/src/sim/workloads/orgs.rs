@@ -127,7 +127,7 @@ async fn permissions(sim: &Arc<Sim>, owner: &User, u: &User, other: &User) -> Re
         let write = answer(role, Role::can_write, 200);
         let r = u.c.call_settled("PUT", &format!("/v1/dbs/acme.main/kv/by-{tag}"), None).await;
         expect(r.status == write, format!("{tag}: write {} (want {write})", r.status))?;
-        let txn = json!({"ops": [{"op": "put", "key": format!("txn-by-{tag}"), "value": "v"}]});
+        let txn = json!({"ops": [{"put": {"key": format!("txn-by-{tag}"), "value": "v"}}]});
         let r = u.c.call_settled("POST", "/v1/dbs/acme.main/txn", Some(txn)).await;
         expect(r.status == write, format!("{tag}: txn {}", r.status))?;
         let r = u.c.call_retry("GET", "/v1/dbs/acme.main/kv?limit=5", None).await;

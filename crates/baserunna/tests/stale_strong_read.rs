@@ -263,8 +263,8 @@ fn event_table() -> Json {
 
 fn commit_body(value: &str, user: &str, idempotency_key: Option<&str>) -> Json {
     let mut b = json!({"ops": [
-        {"op": "put", "key": "k", "value": value},
-        {"op": "insert_events", "table": "ev", "rows": [{"time": 1_749_000_000_000i64, "user": user}]},
+        {"put": {"key": "k", "value": value}},
+        {"insert_events": {"table": "ev", "rows": [{"time": 1_749_000_000_000i64, "user": user}]}},
     ]});
     if let Some(k) = idempotency_key {
         b["idempotency_key"] = json!(k);
@@ -307,7 +307,7 @@ async fn late_commit(home: Home) -> LateCommit {
                 .find(|(_, id)| c.home_seen_by(joined, id) == joined)
                 .expect("setup: the joined node is the home node of a database");
             // Renew the lease on the first node.
-            let renew = json!({"ops": [{"op": "put", "key": "k", "value": "old"}]});
+            let renew = json!({"ops": [{"put": {"key": "k", "value": "old"}}]});
             let r = c.call(0, "POST", &format!("/v1/dbs/{db}/txn"), &token, renew).await;
             assert_eq!(r.status, 200, "{}", excerpt(&r));
             (c, token, db, db_id)

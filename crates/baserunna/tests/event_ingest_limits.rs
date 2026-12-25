@@ -6,6 +6,7 @@ mod counting_alloc;
 
 use baserunna::node::NodeConfig;
 use baserunna::sim::cost::{Resp, World, call_router};
+use baserunna_storage::ops::PARSED_JSON_MAX_BYTES;
 use baserunna_util::probe::{self, Probe};
 use baserunna_util::run_paused;
 use bytes::Bytes;
@@ -180,9 +181,9 @@ const ROW_SHAPES: &[RowShape] = &[
 
 /// Body of a `/txn` request with an `insert_events` op whose rows fill at most `max_bytes`.
 fn txn_insert_body(table: &str, max_bytes: usize, row: fn(usize) -> String) -> (String, usize) {
-    let head = format!(r#"{{"ops":[{{"op":"insert_events","table":"{table}","rows":"#);
+    let head = format!(r#"{{"ops":[{{"insert_events":{{"table":"{table}","rows":"#);
     let (rows, n) = json_rows(max_bytes - head.len() - 3, row);
-    (format!("{head}{rows}}}]}}"), n)
+    (format!("{head}{rows}}}}}]}}"), n)
 }
 
 /// Maximum heap bytes that the commit uses for each event.
@@ -259,28 +260,319 @@ fn oversized_event_memory_stays_near_body_size() {
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
         let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
         let rows = format!(r#"[{{"event":{items}}}]"#);
-        let txn = format!(r#"{{"ops":[{{"op":"insert_events","table":"ev","rows":{rows}}}]}}"#);
+        let txn = format!(r#"{{"ops":[{{"insert_events":{{"table":"ev","rows":{rows}}}}}]}}"#);
         assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", txn).await;
         assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/events/ev/rows", rows).await;
         w.shutdown();
     });
 }
 
+/// Sends `body` to a database `route` and returns the response and the peak heap growth.
+async fn post_measured(w: &World, token: &str, route: &str, body: String) -> (Resp, usize) {
+    let body_bytes = body.len();
+    let before = reset_peak_bytes();
+    let r = post(w, token, &format!("/v1/dbs/d/{route}"), body).await;
+    let peak = peak_growth_bytes(before);
+    eprintln!(
+        "{route}: {:.1} MiB body, status {}, heap peak +{:.0} MiB: {}",
+        mib(body_bytes),
+        r.status,
+        mib(peak),
+        excerpt(&r)
+    );
+    (r, peak)
+}
+
+const JSON_ITEMS: [&str; 5] = [r#"{"a":1}"#, "{}", "[1]", "1", r#""a""#];
+
 #[test]
-#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate"]
-fn txn_row_and_stream_parse_stays_near_body_size() {
+fn parsed_json_memory_is_bounded() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, production_limits).await;
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
-        let max_bytes = w.node(0).cfg.max_json_body - 200;
-        let (items, _) = json_rows(max_bytes, ROW_SHAPES[1].1);
-        let (records, _) = json_rows(max_bytes, |_| r#"{"json":{"a":1}}"#.to_string());
-        let insert_row = format!(r#"{{"ops":[{{"op":"insert_row","table":"t","row":{{"items":{items}}}}}]}}"#);
-        let append = format!(r#"{{"ops":[{{"op":"append","stream":"s","records":{records}}}]}}"#);
-        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", insert_row).await;
-        assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", append).await;
+        let table = json!({"name": "docs", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        for item in JSON_ITEMS {
+            let array = |bytes: usize| json_rows(bytes, |_| item.to_string()).0;
+            for (bytes, is_accepted) in [(PARSED_JSON_MAX_BYTES - 100, true), (16 * MIB, false)] {
+                for (route, body) in [
+                    ("txn", format!(r#"{{"ops":[{{"get_row":{{"table":"t","pk":{}}}}}]}}"#, array(bytes))),
+                    ("tables/t/rows/get", format!(r#"{{"pk":{}}}"#, array(bytes))),
+                    (
+                        "txn",
+                        format!(
+                            r#"{{"ops":[{{"query_rows":{{"table":"docs","filter":{{"col":"v","op":"eq","value":{}}}}}}}]}}"#,
+                            array(bytes - 100)
+                        ),
+                    ),
+                    ("tables/t/rows/update", format!(r#"{{"set":{{}},"pk":{}}}"#, array(bytes))),
+                ] {
+                    let (r, peak) = post_measured(&w, &t, route, body).await;
+                    assert_eq!(r.status == 413, !is_accepted, "{route}: {}", excerpt(&r));
+                    assert!(peak <= 192 * MIB, "{route} with {item}: {:.0} MiB", mib(peak));
+                }
+            }
+        }
+        let field = json_rows(PARSED_JSON_MAX_BYTES - 100, |_| r#"{"a":1}"#.to_string()).0;
+        let combined = format!(
+            r#"{{"ops":[{{"query_rows":{{"table":"docs","eq":{field},"range":{{"gt":{field}}},"filter":{{"col":"v","op":"eq","value":{field}}}}}}}]}}"#
+        );
+        let (r, peak) = post_measured(&w, &t, "txn", combined).await;
+        assert_eq!(r.status, 413, "{}", excerpt(&r));
+        assert!(peak <= 32 * MIB, "{:.1} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+fn row_and_record_memory_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        for (i, item) in JSON_ITEMS.iter().enumerate() {
+            let (value, _) = json_rows(15 * MIB, |_| item.to_string());
+            let (record_items, _) = json_rows(MIB - 100, |_| item.to_string());
+            let records = vec![format!(r#"{{"json":{record_items}}}"#); 14].join(",");
+            for (route, body) in [
+                ("txn", format!(r#"{{"ops":[{{"insert_row":{{"table":"t","row":{{"id":{i},"v":{value}}}}}}}]}}"#)),
+                ("tables/t/rows", format!(r#"{{"upsert":true,"rows":[{{"id":{i},"v":{value}}}]}}"#)),
+                ("txn", format!(r#"{{"ops":[{{"update_row":{{"table":"t","pk":{i},"set":{{"v":{value}}}}}}}]}}"#)),
+                ("tables/t/rows/update", format!(r#"{{"pk":{i},"set":{{"v":{value}}}}}"#)),
+                ("txn", format!(r#"{{"ops":[{{"append":{{"stream":"s","records":[{records}]}}}}]}}"#)),
+                ("streams/s/records", format!(r#"{{"records":[{records}]}}"#)),
+            ] {
+                let body_bytes = body.len();
+                let (r, peak) = post_measured(&w, &t, route, body).await;
+                assert_eq!(r.status, 200, "{route} with {item}: {}", excerpt(&r));
+                // The commit and background flushes also hold copies of the text. Trees of JSON values use
+                // 40 to 100 times the text.
+                assert!(peak <= 15 * body_bytes, "{route} with {item}: {:.0} MiB", mib(peak));
+            }
+        }
+        w.shutdown();
+    });
+}
+
+#[test]
+fn rejected_row_and_record_memory_stays_near_body_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}], "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (ops, _) = json_rows(16 * MIB, |_| r#"{"get":{"key":"k"}}"#.to_string());
+        let ops_body = format!(r#"{{"ops":{ops}}}"#);
+        let ops_bytes = ops_body.len();
+        let (r, peak) = post_measured(&w, &t, "txn", ops_body).await;
+        assert_eq!(r.status, 400, "{}", excerpt(&r));
+        assert!(peak <= 3 * ops_bytes, "{:.0} MiB", mib(peak));
+        let (objects, _) = json_rows(31 * MIB, |_| r#"{"a":1}"#.to_string());
+        let (records, _) = json_rows(31 * MIB, |_| r#"{"json":1}"#.to_string());
+        let (columns, _) = json_rows(31 * MIB, |i| format!(r#""{i}":1"#));
+        let columns = &columns[1..columns.len() - 1];
+        let headers = columns.replace(":1", r#":"""#);
+        let headers = &headers[..headers[..31 * MIB].rfind(',').unwrap()];
+        for (route, body) in [
+            ("tables/t/rows", format!(r#"{{"rows":{objects}}}"#)),
+            ("tables/t/rows", format!(r#"{{"row":{{"id":{objects}}}}}"#)),
+            ("txn", format!(r#"{{"ops":[{{"insert_row":{{"table":"t","row":{objects}}}}}]}}"#)),
+            ("txn", format!(r#"{{"ops":[{{"append":{{"stream":"s","records":{records}}}}}]}}"#)),
+        ] {
+            let (r, peak) = post_measured(&w, &t, route, body).await;
+            assert!((400..500).contains(&r.status), "{route}: {}", excerpt(&r));
+            assert!(peak <= 384 * MIB, "{route}: {:.0} MiB", mib(peak));
+        }
+        for (route, body) in [
+            ("tables/t/rows", format!(r#"{{"row":{{{columns}}}}}"#)),
+            (
+                "txn",
+                format!(
+                    r#"{{"ops":[{{"append":{{"stream":"s","records":[{{"json":1,"headers":{{{headers}}}}}]}}}}]}}"#
+                ),
+            ),
+        ] {
+            let (r, peak) = post_measured(&w, &t, route, body).await;
+            assert_eq!(r.status, 400, "{route}: {}", excerpt(&r));
+            assert!(peak <= 128 * MIB, "{route}: {:.0} MiB", mib(peak));
+        }
+        let headed_body = {
+            let short_headers = (0..32).map(|i| format!(r#""{i}":"0""#)).collect::<Vec<_>>().join(",");
+            let record = format!(r#"{{"json":1,"headers":{{{short_headers}}}}}"#);
+            let mut body = String::with_capacity(100_000 * (record.len() + 1) + 128);
+            body.push_str(r#"{"ops":[{"append":{"stream":"s","create":true,"records":["#);
+            for i in 0..100_000 {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&record);
+            }
+            body.push_str("]}}]}");
+            body
+        };
+        let (r, peak) = post_measured(&w, &t, "txn", headed_body).await;
+        assert_eq!(r.status, 413, "txn headed append: {}", excerpt(&r));
+        assert!(peak <= 128 * MIB, "txn headed append: {:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+fn filter_parses_a_json_column_once() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (value, _) = json_rows(MIB, |_| r#"{"a":1}"#.to_string());
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", format!(r#"{{"row":{{"id":1,"v":{value}}}}}"#)).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let mut elapsed = Vec::new();
+        for terms in [1, 200] {
+            let filter: Vec<Json> = (0..terms).map(|i| json!({"col": "v", "op": "eq", "value": [i]})).collect();
+            let started = std::time::Instant::now();
+            let r = post(&w, &t, "/v1/dbs/d/tables/t/rows/query", json!({"filter": {"or": filter}}).to_string()).await;
+            elapsed.push(started.elapsed());
+            assert_eq!((r.status, &r.json()["rows"]), (200, &json!([])), "{}", excerpt(&r));
+        }
+        eprintln!("filter with 1 term: {:?}, 200 terms: {:?}", elapsed[0], elapsed[1]);
+        assert!(elapsed[1] < 20 * elapsed[0].max(Duration::from_millis(10)), "{elapsed:?}");
+        w.shutdown();
+    });
+}
+
+#[test]
+fn filtered_write_frees_parsed_documents() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (value, _) = json_rows(3 * MIB / 2, |_| r#"{"a":1}"#.to_string());
+        for id in 0..5 {
+            let row = format!(r#"{{"row":{{"id":{id},"v":{value}}}}}"#);
+            let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", row).await;
+            assert_eq!(r.status, 201, "{}", excerpt(&r));
+        }
+        let delete = r#"{"where":{"filter":{"col":"v","op":"contains","value":{"a":1}}}}"#;
+        let (r, peak) = post_measured(&w, &t, "tables/t/rows/delete", delete.to_string()).await;
+        assert_eq!((r.status, &r.json()["count"]), (200, &json!(5)), "{}", excerpt(&r));
+        assert!(peak <= 200 * MIB, "{:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "TODO blocker: return stored JSON as text"]
+fn stored_json_read_memory_stays_near_response_size() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let table = json!({"name": "t", "columns": [{"name": "id", "type": "int"}, {"name": "v", "type": "json"}],
+            "primary_key": ["id"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (value, _) = json_rows(15 * MIB, |_| r#"{"a":1}"#.to_string());
+        let r = post(&w, &t, "/v1/dbs/d/tables/t/rows", format!(r#"{{"row":{{"id":1,"v":{value}}}}}"#)).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let (r, peak) = post_measured(&w, &t, "tables/t/rows/get", r#"{"pk":1}"#.into()).await;
+        assert_eq!(r.status, 200, "{}", excerpt(&r));
+        assert!(peak <= 10 * r.body.len(), "{:.0} MiB", mib(peak));
+        w.shutdown();
+    });
+}
+
+#[test]
+fn ndjson_append_stops_at_record_limit() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        for (lines, status) in [(100_000, 200), (8 * MIB, 413)] {
+            let body = "1\n".repeat(lines);
+            let body_bytes = body.len();
+            let request = http::Request::post("/v1/dbs/d/streams/s/records")
+                .header("authorization", format!("Bearer {t}"))
+                .header("content-type", "application/x-ndjson")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let before = reset_peak_bytes();
+            let r = tower::ServiceExt::oneshot(w.node(0).router().unwrap(), request).await.unwrap();
+            let peak = peak_growth_bytes(before);
+            assert_eq!(r.status(), status, "{lines} lines");
+            assert!(status == 200 || peak <= 3 * body_bytes, "{:.0} MiB for {lines} lines", mib(peak));
+        }
+        w.shutdown();
+    });
+}
+
+#[test]
+fn large_batches_are_accepted() {
+    let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
+    run_paused(async {
+        let w = World::with_config(1, 0, production_limits).await;
+        let t = w.signup(0, "d1@ingest.test").await;
+        w.create_db(0, &t, "d").await;
+        let columns: Vec<Json> = (0..50).map(|c| json!({"name": format!("c{c}"), "type": "int"})).collect();
+        let table = json!({"name": "t", "columns": columns, "primary_key": ["c0"]});
+        let r = post(&w, &t, "/v1/dbs/d/tables", table.to_string()).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let r = post(&w, &t, "/v1/dbs/d/streams", r#"{"name":"s"}"#).await;
+        assert_eq!(r.status, 201, "{}", excerpt(&r));
+        let mut event_table = defaulted_time_table("ev");
+        event_table["columns"].as_array_mut().unwrap().extend(columns[..10].iter().cloned());
+        create_event_table(&w, &t, "d", event_table).await;
+
+        let row = |i: usize, column_count: usize| {
+            let columns: Vec<String> = (0..column_count).map(|c| format!(r#""c{c}":{}"#, i + c)).collect();
+            format!("{{{}}}", columns.join(","))
+        };
+        let batch = |count: usize, item: &dyn Fn(usize) -> String| {
+            format!("[{}]", (0..count).map(item).collect::<Vec<_>>().join(","))
+        };
+        let rows = batch(10_000, &|i| row(i, 50));
+        let records = batch(100_000, &|i| format!(r#"{{"json":{}}}"#, row(i, 6)));
+        let events = batch(100_000, &|i| row(i, 10));
+        for (route, body) in [
+            ("tables/t/rows", format!(r#"{{"rows":{rows}}}"#)),
+            ("streams/s/records", format!(r#"{{"records":{records}}}"#)),
+            (
+                "txn",
+                format!(
+                    r#"{{"ops":[{{"insert_events":{{"table":"ev","rows":{events}}}}},{{"append":{{"stream":"s","records":[{{"json":1}}]}}}}]}}"#
+                ),
+            ),
+        ] {
+            let r = post(&w, &t, &format!("/v1/dbs/d/{route}"), body).await;
+            assert!(r.status < 300, "{route}: {} {}", r.status, excerpt(&r));
+        }
         w.shutdown();
     });
 }

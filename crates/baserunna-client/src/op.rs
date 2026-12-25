@@ -2,7 +2,7 @@
 
 use crate::OpResult;
 pub use crate::api::Expect;
-use crate::api::{self, b64};
+use crate::api::{self, b64, raw_json};
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -18,7 +18,7 @@ pub trait Row: Serialize + DeserializeOwned {
 /// Transaction operation.
 ///
 /// Constructors that accept serializable rows or keys panic if JSON serialization fails.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Op {
     Get {
         key: Bytes,
@@ -346,22 +346,29 @@ impl Op {
                 api::Op::Check { key: k(&key), exists: None, version: Some(v), value: None }
             }
             Op::Increment { key, by } => api::Op::Increment { key: k(&key), by, ttl_ms: None },
-            Op::GetRow { table, pk } => api::Op::GetRow { table, pk },
-            Op::InsertRow { table, row, ttl_ms } => api::Op::InsertRow { table, row, ttl_ms },
-            Op::UpsertRow { table, row } => api::Op::UpsertRow { table, row, ttl_ms: None },
-            Op::UpdateRow { table, pk, set } => api::Op::UpdateRow { table, pk, set, ttl_ms: None },
-            Op::DeleteRow { table, pk } => api::Op::DeleteRow { table, pk },
+            Op::GetRow { table, pk } => api::Op::GetRow { table, pk: raw_json(&pk) },
+            Op::InsertRow { table, row, ttl_ms } => api::Op::InsertRow { table, row: raw_json(&row), ttl_ms },
+            Op::UpsertRow { table, row } => api::Op::UpsertRow { table, row: raw_json(&row), ttl_ms: None },
+            Op::UpdateRow { table, pk, set } => {
+                api::Op::UpdateRow { table, pk: raw_json(&pk), set: raw_json(&set), ttl_ms: None }
+            }
+            Op::DeleteRow { table, pk } => api::Op::DeleteRow { table, pk: raw_json(&pk) },
             Op::UpdateRows { table, selection, set } => {
+                let (selection, set) = (raw_json(&selection), raw_json(&set));
                 api::Op::UpdateRows { table, selection, set, ttl_ms: None, limit: None }
             }
-            Op::DeleteRows { table, selection } => api::Op::DeleteRows { table, selection, limit: None },
+            Op::DeleteRows { table, selection } => {
+                api::Op::DeleteRows { table, selection: raw_json(&selection), limit: None }
+            }
             Op::QueryRows { table, selection, limit, reverse, cursor } => {
                 let api::Selection { index, eq, range, filter } = selection;
+                let (range, filter) = (range.as_ref().map(raw_json), filter.as_ref().map(raw_json));
+                let eq = (!eq.is_empty()).then(|| raw_json(&eq));
                 api::Op::QueryRows { table, index, eq, range, filter, limit: Some(limit), reverse, cursor }
             }
             Op::Append { stream, records, create } => {
-                let records = records.into_iter().map(new_record).collect();
-                api::Op::Append { stream, records, expect_seq: None, create }
+                let records: Vec<_> = records.into_iter().map(new_record).collect();
+                api::Op::Append { stream, records: raw_json(&records), expect_seq: None, create }
             }
             Op::ReadStream(r) => api::Op::ReadStream(r),
             Op::SetConsumer { stream, consumer, seq } => api::Op::SetConsumer { stream, consumer, seq },
@@ -374,7 +381,7 @@ impl Op {
 
 fn new_record(NewRecord { body, headers }: NewRecord) -> api::NewRecord {
     match body {
-        NewBody::Json(j) => api::NewRecord { json: Some(j), value: None, headers },
+        NewBody::Json(j) => api::NewRecord { json: Some(raw_json(&j)), value: None, headers },
         NewBody::Bytes(b) => api::NewRecord { json: None, value: Some(b64::encode(&b)), headers },
     }
 }

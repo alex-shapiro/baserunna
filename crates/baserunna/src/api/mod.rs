@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use baserunna_api::{self as api, Body as _, Endpoint};
 use baserunna_storage::engine::{Committed, Consistency, Db, Txn};
+use baserunna_storage::ops::PARSED_JSON_MAX_BYTES;
 use baserunna_storage::timing;
 use baserunna_util::access::Access;
 use baserunna_util::error::{Error, Result};
@@ -1092,7 +1093,7 @@ async fn healthz(State(node): State<Arc<Node>>) -> Response {
 async fn limits(State(node): State<Arc<Node>>, _: Req<api::GetLimits>) -> Result<Reply<api::GetLimits>> {
     let engine_cfg = &node.engine.shared.cfg;
     Ok(Reply::new(api::Limits {
-        txn_max_ops: baserunna_storage::ops::MAX_TXN_OPS as u64,
+        txn_max_ops: api::TXN_MAX_OPS as u64,
         txn_max_write_bytes: engine_cfg.txn_max_write_bytes as u64,
         txn_max_read_bytes: engine_cfg.txn_max_read_bytes as u64,
         txn_max_open_per_user: node.cfg.txns_per_user as u64,
@@ -1101,6 +1102,7 @@ async fn limits(State(node): State<Arc<Node>>, _: Req<api::GetLimits>) -> Result
         long_poll_max_ms: LONG_POLL_MAX_MS,
         json_value_max: node.cfg.json_value_max,
         json_body_max: node.cfg.max_json_body as u64,
+        parsed_json_max: PARSED_JSON_MAX_BYTES as u64,
         blob_max: engine_cfg.blob_max,
         blob_stage_ttl_ms: engine_cfg.blob_stage_ttl_ms,
     }))
@@ -1119,6 +1121,7 @@ pub fn router(node: Arc<Node>) -> Router {
     let db_routes = data::routes()
         .merge(streams::routes())
         .merge(events::routes())
+        .merge(data::write_routes().layer(DefaultBodyLimit::max(node.cfg.max_json_body)))
         .route_layer(middleware::from_fn_with_state(node.clone(), db_routing));
     let internal = Router::new()
         .route("/internal/v1/meta", post(account::internal_meta).layer(DefaultBodyLimit::max(META_BODY_MAX)))
@@ -1136,11 +1139,11 @@ pub fn router(node: Arc<Node>) -> Router {
         .merge(meta_routes)
         .merge(db_routes)
         .merge(internal)
-        .merge(crate::console::routes())
+        .merge(crate::console::routes(node.cfg.max_json_body))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(node.clone(), dedup_forwarded))
         .layer(middleware::from_fn_with_state(node.clone(), tag_client))
-        .layer(DefaultBodyLimit::max(node.cfg.max_json_body))
+        .layer(DefaultBodyLimit::max(PARSED_JSON_MAX_BYTES.min(node.cfg.max_json_body)))
         .layer(middleware::from_fn_with_state(node.clone(), request_context))
         .layer(middleware::from_fn(close_if_body_unread))
         .with_state(node.clone());

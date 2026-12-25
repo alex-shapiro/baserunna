@@ -6,9 +6,11 @@ use baserunna_api as api;
 use baserunna_api::b64;
 use baserunna_util::codec::{DResult, DecodeError, Reader, Writer};
 use baserunna_util::error::{Error, Result};
+use baserunna_util::json::{compact, reject_reserved_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Stored column type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +120,50 @@ pub struct TableSchema {
     pub next_index_id: u32,
 }
 
+/// JSON column value stored as text and parsed on the first call to `value`.
+#[derive(Clone, Debug)]
+pub struct JsonDoc {
+    text: String,
+    value: OnceLock<Json>,
+}
+
+impl JsonDoc {
+    /// Validates `text` and removes its whitespace.
+    pub fn parse(text: &str) -> serde_json::Result<JsonDoc> {
+        Ok(JsonDoc { text: compact(text)?, value: OnceLock::new() })
+    }
+
+    /// Returns `true` for an object or an array. Does not parse the text.
+    pub fn is_container(&self) -> bool {
+        self.text.starts_with(['{', '['])
+    }
+
+    pub fn value(&self) -> &Json {
+        self.value.get_or_init(|| serde_json::from_str(&self.text).expect("rows contain only valid JSON"))
+    }
+
+    /// Frees the parsed value and keeps the text.
+    pub fn free_value(&mut self) {
+        self.value.take();
+    }
+}
+
+impl TryFrom<Json> for JsonDoc {
+    type Error = serde_json::Error;
+
+    fn try_from(value: Json) -> serde_json::Result<JsonDoc> {
+        let text = value.to_string();
+        reject_reserved_key(&text)?;
+        Ok(JsonDoc { text, value: value.into() })
+    }
+}
+
+impl PartialEq for JsonDoc {
+    fn eq(&self, other: &JsonDoc) -> bool {
+        self.value() == other.value()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Datum {
     Null,
@@ -126,7 +172,7 @@ pub enum Datum {
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
-    Json(Json),
+    Json(JsonDoc),
     Blob(BlobRef),
 }
 
@@ -166,7 +212,7 @@ impl Datum {
             Datum::Float(f) => json!(f),
             Datum::Str(s) => json!(s),
             Datum::Bytes(b) => json!(b64::encode(b)),
-            Datum::Json(j) => j.clone(),
+            Datum::Json(j) => j.value().clone(),
             Datum::Blob(r) => blob_json(r),
         }
     }
@@ -195,9 +241,21 @@ pub fn datum_from_json(ty: ColType, v: &Json, col: &str) -> Result<Datum> {
         }
         ColType::Bool => Datum::Bool(v.as_bool().ok_or_else(bad)?),
         ColType::Bytes => Datum::Bytes(b64::decode(v.as_str().ok_or_else(bad)?).ok_or_else(bad)?),
-        ColType::Json => Datum::Json(v.clone()),
+        ColType::Json => Datum::Json(v.clone().try_into().map_err(|e| Error::invalid(format!("column {col:?}: {e}")))?),
         ColType::Blob => Datum::Str(v.as_str().ok_or_else(bad)?.to_string()),
     })
+}
+
+/// Converts the JSON text of a column value to a datum of `ty`.
+pub fn datum_from_text(ty: ColType, text: &str, col: &str) -> Result<Datum> {
+    let invalid = |e: serde_json::Error| Error::invalid(format!("column {col:?}: invalid JSON: {e}"));
+    if ty == ColType::Json && text != "null" {
+        return JsonDoc::parse(text).map(Datum::Json).map_err(invalid);
+    }
+    if text.starts_with(['{', '[']) {
+        return Err(Error::invalid(format!("column {col:?} expects {ty:?}, got an object or an array")));
+    }
+    datum_from_json(ty, &serde_json::from_str(text).map_err(invalid)?, col)
 }
 
 /// Convert a JSON value to an indexable [`Key`] for `ty`.
@@ -215,6 +273,8 @@ pub fn valid_ident(s: &str) -> bool {
         && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+pub(crate) const MAX_COLUMNS: usize = 256;
+
 impl TableSchema {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
@@ -228,8 +288,8 @@ impl TableSchema {
         if !valid_ident(&self.name) {
             return Err(Error::invalid(format!("invalid table name {:?}", self.name)));
         }
-        if self.columns.is_empty() || self.columns.len() > 256 {
-            return Err(Error::invalid("a table needs 1..=256 columns"));
+        if self.columns.is_empty() || self.columns.len() > MAX_COLUMNS {
+            return Err(Error::invalid(format!("a table needs 1..={MAX_COLUMNS} columns")));
         }
         let mut seen = std::collections::BTreeSet::new();
         for c in &self.columns {
@@ -358,7 +418,7 @@ pub fn encode_row(row: &Row) -> Vec<u8> {
             }
             Datum::Json(j) => {
                 w.u8(D_JSON);
-                w.str(&j.to_string());
+                w.str(&j.text);
             }
             Datum::Null | Datum::Blob(_) => unreachable!("filtered above"),
         }
@@ -381,7 +441,7 @@ pub fn decode_row(data: &[u8]) -> DResult<Row> {
             D_FLOAT => Datum::Float(f64::from_bits(r.u64()?)),
             D_STR => Datum::Str(r.string()?),
             D_BYTES => Datum::Bytes(r.bytes()?.to_vec()),
-            D_JSON => Datum::Json(serde_json::from_str(r.str()?).map_err(|_| DecodeError("bad json"))?),
+            D_JSON => Datum::Json(JsonDoc { text: r.string()?, value: OnceLock::new() }),
             _ => return Err(DecodeError("bad datum tag")),
         };
         row.insert(id, d);
@@ -416,7 +476,7 @@ mod tests {
         row.insert(2, Datum::Str("héllo".into()));
         row.insert(3, Datum::Float(1.5));
         row.insert(4, Datum::Bytes(vec![0, 1, 255]));
-        row.insert(5, Datum::Json(json!({"a": [1, 2]})));
+        row.insert(5, Datum::Json(json!({"a": [1, 2]}).try_into().unwrap()));
         row.insert(6, Datum::Bool(true));
         row.insert(7, Datum::Null);
         let enc = encode_row(&row);

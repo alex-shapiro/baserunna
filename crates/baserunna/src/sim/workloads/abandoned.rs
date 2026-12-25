@@ -35,14 +35,14 @@ async fn run_txn(c: &Client, marker: &str, isolation: &str, fate: Fate, tally: &
     let id = r.json["txn_id"].as_str().unwrap_or_default().to_string();
     let cid = r.json["commit_id"].as_str().unwrap_or_default().to_string();
     let ops_path = format!("{BASE}/transactions/{id}/ops");
-    let read = c.call("POST", &ops_path, Some(json!({"ops": [{"op": "get", "key": "ctr"}]}))).await;
+    let read = c.call("POST", &ops_path, Some(json!({"ops": [{"get": {"key": "ctr"}}]}))).await;
     let n: i64 = match read {
         Ok(r) if r.ok() => r.json["results"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0),
         _ => return Ok(()),
     };
     let write = json!({"ops": [
-        {"op": "put", "key": "ctr", "value": (n + 1).to_string()},
-        {"op": "put", "key": marker, "value": "x"},
+        {"put": {"key": "ctr", "value": (n + 1).to_string()}},
+        {"put": {"key": marker, "value": "x"}},
     ]});
     let fate = match c.call("POST", &ops_path, Some(write)).await {
         Ok(r) if r.ok() => fate,
@@ -152,7 +152,7 @@ pub async fn run(sim: Arc<Sim>, clients: usize, txns: usize, chaos: bool) -> Res
             "markers differ from commits: uncommitted but visible {ghosts:?}, committed but missing {lost:?}"
         ));
     }
-    let r = owner.call_retry("POST", &format!("{BASE}/txn"), Some(json!({"ops": [{"op": "get", "key": "ctr"}]}))).await;
+    let r = owner.call_retry("POST", &format!("{BASE}/txn"), Some(json!({"ops": [{"get": {"key": "ctr"}}]}))).await;
     let ctr: usize = r.json["results"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
     if ctr != committed.len() {
         return Err(format!("lost update: counter is {ctr} after {} committed increments", committed.len()));

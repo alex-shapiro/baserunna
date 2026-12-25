@@ -22,7 +22,7 @@ pub fn stored_len(row: &Row) -> usize {
     let flat: usize = row
         .values()
         .map(|d| match d {
-            Datum::Json(Json::Object(o)) => json::flattened_len(o),
+            Datum::Json(j) => j.value().as_object().map_or(0, json::flattened_len),
             _ => 0,
         })
         .sum();
@@ -343,11 +343,10 @@ impl RowsSource {
             let per_row: Vec<BTreeMap<String, Json>> = rows
                 .iter()
                 .map(|r| match r.row.get(&c.id) {
-                    Some(Datum::Json(Json::Object(o))) => {
-                        json::flatten(o).into_iter().map(|(k, v)| (k, v.clone())).collect()
-                    }
-                    _ => BTreeMap::new(),
+                    Some(Datum::Json(j)) => j.value().as_object().map(json::flatten).unwrap_or_default(),
+                    _ => Vec::new(),
                 })
+                .map(|leaves| leaves.into_iter().map(|(k, v)| (k, v.clone())).collect())
                 .collect();
             let mut stats: BTreeMap<String, (u64, JType)> = BTreeMap::new();
             for m in &per_row {

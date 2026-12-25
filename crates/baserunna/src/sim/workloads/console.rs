@@ -210,7 +210,7 @@ pub async fn run(sim: Arc<Sim>) -> Result<(), String> {
 /// Verifies that the transaction runner renders results directly on the page
 /// rather than redirecting with the transaction or its result in the URL.
 async fn transactions(b: &mut Browser) -> Result<(), String> {
-    let txn = r#"{"ops":[{"op":"increment","key":"hits","by":3}]}"#;
+    let txn = r#"{"ops":[{"increment":{"key":"hits","by":3}}]}"#;
     let r = b.post("/console/dbs/webdb", "/console/dbs/webdb/txn", &[("body", txn)]).await?;
     let page = String::from_utf8_lossy(&r.body);
     expect(r.status == 200, format!("running a transaction returned {}", r.status))?;
@@ -243,7 +243,7 @@ async fn keys(b: &mut Browser, evil: &str) -> Result<(), String> {
 
 /// Verifies pagination across default and custom page sizes.
 async fn pagination(b: &mut Browser) -> Result<(), String> {
-    let ops: Vec<_> = (0..55).map(|i| json!({"op": "put", "key": format!("p/{i:03}"), "value": "v"})).collect();
+    let ops: Vec<_> = (0..55).map(|i| json!({"put": {"key": format!("p/{i:03}"), "value": "v"}})).collect();
     let body = json!({"ops": ops, "idempotency_key": "pagination"});
     let r = b.api("pager").call_settled("POST", "/v1/dbs/webdb/txn", Some(body)).await;
     expect(r.status == 200, format!("writing 55 keys: {} {}", r.status, r.json))?;
@@ -321,7 +321,7 @@ async fn streams(b: &mut Browser, evil: &str) -> Result<(), String> {
 
 /// Verifies multipart file uploads and attachment download headers.
 async fn files(sim: &Arc<Sim>, b: &mut Browser) -> Result<(), String> {
-    let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
     expect(data.len() > sim.cfg.engine.value_inline_max, "the upload is too small to become a blob")?;
     let boundary = "----sim0boundary";
     let ct = format!("multipart/form-data; boundary={boundary}");

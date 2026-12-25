@@ -83,7 +83,8 @@ async fn client(c: Client, k: usize, dbs: usize, steps: usize) -> Result<(Model,
             1..=4 => {
                 let key = format!("k{}", rng.below(6));
                 let value = format!("v{step}");
-                let body = json!({"ops": [{"op": "put", "key": key, "value": value}], "idempotency_key": format!("c{k}s{step}")});
+                let body =
+                    json!({"ops": [{"put": {"key": key, "value": value}}], "idempotency_key": format!("c{k}s{step}")});
                 let r = txn(&c, &db, body).await?;
                 if r.status != 200 {
                     return Err(format!("{ctx}: put into {db}: {} {}", r.status, r.json));
@@ -94,7 +95,7 @@ async fn client(c: Client, k: usize, dbs: usize, steps: usize) -> Result<(Model,
             }
             5 => {
                 let key = format!("k{}", rng.below(6));
-                let body = json!({"ops": [{"op": "delete", "key": key}], "idempotency_key": format!("c{k}s{step}")});
+                let body = json!({"ops": [{"delete": {"key": key}}], "idempotency_key": format!("c{k}s{step}")});
                 let r = txn(&c, &db, body).await?;
                 if r.status != 200 {
                     return Err(format!("{ctx}: delete in {db}: {} {}", r.status, r.json));
@@ -105,7 +106,7 @@ async fn client(c: Client, k: usize, dbs: usize, steps: usize) -> Result<(Model,
             }
             6 | 7 => {
                 let key = format!("k{}", rng.below(6));
-                let r = txn(&c, &db, json!({"ops": [{"op": "get", "key": key}]})).await?;
+                let r = txn(&c, &db, json!({"ops": [{"get": {"key": key}}]})).await?;
                 let want = model[&db].as_ref().and_then(|m| m.get(&key));
                 let got = r.json["results"][0]["value"].as_str();
                 if r.status != 200 || got != want.map(|s| s.as_str()) {

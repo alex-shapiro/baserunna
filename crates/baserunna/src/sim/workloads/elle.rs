@@ -176,18 +176,18 @@ fn record_event(state: &Mutex<WorkloadState>, sim: &Sim, kind: EventKind, proces
 
 fn read_op_json(key: u64) -> Json {
     match is_stream_key(key) {
-        true => json!({"op": "read_stream", "stream": format!("s{key}"), "from_seq": 0, "limit": 1000}),
-        false => json!({"op": "get", "key": format!("k{key}")}),
+        true => json!({"read_stream": {"stream": format!("s{key}"), "from_seq": 0, "limit": 1000}}),
+        false => json!({"get": {"key": format!("k{key}")}}),
     }
 }
 
 fn append_op_json(key: u64, value: u64) -> Json {
-    json!({"op": "append", "stream": format!("s{key}"), "records": [{"value": value.to_string()}]})
+    json!({"append": {"stream": format!("s{key}"), "records": [{"value": value.to_string()}]}})
 }
 
 fn put_op_json(key: u64, list: &[u64]) -> Json {
     let value = list.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    json!({"op": "put", "key": format!("k{key}"), "value": value})
+    json!({"put": {"key": format!("k{key}"), "value": value}})
 }
 
 /// Parses the integer list from a `get` or `read_stream` operation result.

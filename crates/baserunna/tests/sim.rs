@@ -215,7 +215,7 @@ fn optimistic_txn_revalidation() {
 
         let reader = client_on(holder, "reader");
         let read_task = tokio::spawn(async move {
-            reader.call("POST", "/v1/dbs/t/txn", Some(json!({"ops": [{"op": "get", "key": "k"}]}))).await
+            reader.call("POST", "/v1/dbs/t/txn", Some(json!({"ops": [{"get": {"key": "k"}}]}))).await
         });
         let cas_client = client_on(holder, "cas");
         let cas_task = tokio::spawn(async move {

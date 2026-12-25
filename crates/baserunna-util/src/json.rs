@@ -1,6 +1,7 @@
 //! Validation of JSON text without a tree of values.
 
-use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
@@ -131,29 +132,8 @@ impl<'de> DeserializeSeed<'de> for SeqItem<'_> {
 }
 
 /// Borrows unescaped JSON object keys directly from the input slice.
-struct KeyStr<'de>(Cow<'de, str>);
-
-impl<'de> Deserialize<'de> for KeyStr<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyVisitor;
-        impl<'de> Visitor<'de> for KeyVisitor {
-            type Value = KeyStr<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string")
-            }
-
-            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(KeyStr(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(KeyStr(Cow::Owned(v.to_owned())))
-            }
-        }
-        deserializer.deserialize_str(KeyVisitor)
-    }
-}
+#[derive(Deserialize)]
+struct KeyStr<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// Tracks seen keys for one JSON object without heap allocation up to `SMALL_OBJECT_KEYS`.
 enum SeenKeys<'de> {
@@ -341,5 +321,14 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn key_str_borrows_unescaped_and_owns_escaped_strings() {
+        let KeyStr(plain) = serde_json::from_str::<KeyStr<'_>>(r#""plain""#).unwrap();
+        assert!(matches!(plain, Cow::Borrowed("plain")));
+
+        let KeyStr(escaped) = serde_json::from_str::<KeyStr<'_>>(r#""a\nb""#).unwrap();
+        assert!(matches!(escaped, Cow::Owned(ref s) if s == "a\nb"));
     }
 }

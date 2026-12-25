@@ -2,9 +2,8 @@
 
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
-use std::collections::hash_map::RandomState;
+use std::collections::HashSet;
 use std::fmt;
-use std::hash::BuildHasher;
 
 const RESERVED_KEY: &str = "$serde_json::private::RawValue";
 const SMALL_OBJECT_KEYS: usize = 8;
@@ -13,18 +12,14 @@ const SMALL_OBJECT_KEYS: usize = 8;
 /// object keys and the object key reserved by `serde_json`.
 pub fn compact(text: &str) -> serde_json::Result<String> {
     let mut out = Vec::with_capacity(text.len());
-    let mut keys = Vec::new();
-    let hasher = RandomState::new();
     let mut parser = serde_json::Deserializer::from_str(text);
-    CompactSeed { out: &mut out, keys: &mut keys, hasher: &hasher }.deserialize(&mut parser)?;
+    CompactSeed { out: &mut out }.deserialize(&mut parser)?;
     parser.end()?;
     Ok(String::from_utf8(out).expect("JSON text is UTF-8"))
 }
 
 struct CompactSeed<'a> {
     out: &'a mut Vec<u8>,
-    keys: &'a mut Vec<u8>,
-    hasher: &'a RandomState,
 }
 
 impl<'de> DeserializeSeed<'de> for CompactSeed<'_> {
@@ -71,28 +66,18 @@ impl<'de> Visitor<'de> for CompactSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         self.out.push(b'[');
         let mut first = true;
-        while seq
-            .next_element_seed(SeqItem {
-                first: &mut first,
-                seed: CompactSeed { out: self.out, keys: self.keys, hasher: self.hasher },
-            })?
-            .is_some()
-        {}
+        while seq.next_element_seed(SeqItem { first: &mut first, out: self.out })?.is_some() {}
         self.out.push(b']');
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         self.out.push(b'{');
-        let keys_start = self.keys.len();
-        let mut seen = KeySet::new();
+        let mut seen = SeenKeys::new();
         let mut first = true;
         while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
             if key == RESERVED_KEY {
                 return Err(A::Error::custom("the object key $serde_json::private::RawValue is reserved"));
-            }
-            if !seen.insert(self.keys, self.hasher, key.as_bytes()).map_err(A::Error::custom)? {
-                return Err(A::Error::custom(format!("duplicate JSON object key {key:?}")));
             }
             if !first {
                 self.out.push(b',');
@@ -100,9 +85,11 @@ impl<'de> Visitor<'de> for CompactSeed<'_> {
             first = false;
             serde_json::to_writer(&mut *self.out, key.as_ref()).map_err(A::Error::custom)?;
             self.out.push(b':');
-            map.next_value_seed(CompactSeed { out: self.out, keys: self.keys, hasher: self.hasher })?;
+            if let Err(dup) = seen.insert(key) {
+                return Err(A::Error::custom(format!("duplicate JSON object key {dup:?}")));
+            }
+            map.next_value_seed(CompactSeed { out: self.out })?;
         }
-        self.keys.truncate(keys_start);
         self.out.push(b'}');
         Ok(())
     }
@@ -110,7 +97,7 @@ impl<'de> Visitor<'de> for CompactSeed<'_> {
 
 struct SeqItem<'a> {
     first: &'a mut bool,
-    seed: CompactSeed<'a>,
+    out: &'a mut Vec<u8>,
 }
 
 impl<'de> DeserializeSeed<'de> for SeqItem<'_> {
@@ -118,10 +105,10 @@ impl<'de> DeserializeSeed<'de> for SeqItem<'_> {
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         if !*self.first {
-            self.seed.out.push(b',');
+            self.out.push(b',');
         }
         *self.first = false;
-        self.seed.deserialize(deserializer)
+        CompactSeed { out: self.out }.deserialize(deserializer)
     }
 }
 
@@ -150,92 +137,42 @@ impl<'de> Deserialize<'de> for KeyStr<'de> {
     }
 }
 
-/// Tracks seen keys for one JSON object by storing offsets into a shared byte arena.
-struct KeySet {
-    count: usize,
-    small: [u32; SMALL_OBJECT_KEYS],
-    table: Vec<u32>,
+/// Tracks seen keys for one JSON object without heap allocation up to `SMALL_OBJECT_KEYS`.
+enum SeenKeys<'de> {
+    Small { keys: [Cow<'de, str>; SMALL_OBJECT_KEYS], len: usize },
+    Large(HashSet<Cow<'de, str>>),
 }
 
-impl KeySet {
+impl<'de> SeenKeys<'de> {
     fn new() -> Self {
-        Self { count: 0, small: [u32::MAX; SMALL_OBJECT_KEYS], table: Vec::new() }
+        Self::Small { keys: [const { Cow::Borrowed("") }; SMALL_OBJECT_KEYS], len: 0 }
     }
 
-    fn key_at<'a>(arena: &'a [u8], offset: u32) -> &'a [u8] {
-        let start = offset as usize;
-        let len = u32::from_le_bytes(arena[start..start + 4].try_into().expect("key length header")) as usize;
-        &arena[start + 4..start + 4 + len]
-    }
-
-    fn insert(&mut self, arena: &mut Vec<u8>, hasher: &RandomState, key: &[u8]) -> Result<bool, &'static str> {
-        if self.table.is_empty() {
-            for &off in &self.small[..self.count] {
-                if Self::key_at(arena, off) == key {
-                    return Ok(false);
+    fn insert(&mut self, key: Cow<'de, str>) -> Result<(), Cow<'de, str>> {
+        match self {
+            Self::Small { keys, len } => {
+                if keys[..*len].iter().any(|existing| existing == &key) {
+                    return Err(key);
                 }
-            }
-            let off = push_key(arena, key)?;
-            if self.count < SMALL_OBJECT_KEYS {
-                self.small[self.count] = off;
-                self.count += 1;
-                return Ok(true);
-            }
-            self.table = vec![u32::MAX; 32];
-            for existing in self.small {
-                Self::place(&mut self.table, arena, hasher, existing);
-            }
-            Self::place(&mut self.table, arena, hasher, off);
-            self.count += 1;
-            return Ok(true);
-        }
-
-        if self.count * 2 >= self.table.len() {
-            let mut grown = vec![u32::MAX; self.table.len() * 2];
-            for &existing in &self.table {
-                if existing != u32::MAX {
-                    Self::place(&mut grown, arena, hasher, existing);
+                if *len < SMALL_OBJECT_KEYS {
+                    keys[*len] = key;
+                    *len += 1;
+                    return Ok(());
                 }
+                let mut set = HashSet::with_capacity(SMALL_OBJECT_KEYS * 2);
+                for slot in keys.iter_mut() {
+                    set.insert(std::mem::take(slot));
+                }
+                set.insert(key);
+                *self = Self::Large(set);
+                Ok(())
             }
-            self.table = grown;
-        }
-
-        let mask = self.table.len() - 1;
-        let mut slot = (hasher.hash_one(key) as usize) & mask;
-        loop {
-            let off = self.table[slot];
-            if off == u32::MAX {
-                let new_off = push_key(arena, key)?;
-                self.table[slot] = new_off;
-                self.count += 1;
-                return Ok(true);
-            }
-            if Self::key_at(arena, off) == key {
-                return Ok(false);
-            }
-            slot = (slot + 1) & mask;
+            Self::Large(set) => match set.replace(key) {
+                None => Ok(()),
+                Some(dup) => Err(dup),
+            },
         }
     }
-
-    fn place(table: &mut [u32], arena: &[u8], hasher: &RandomState, offset: u32) {
-        let mask = table.len() - 1;
-        let mut slot = (hasher.hash_one(Self::key_at(arena, offset)) as usize) & mask;
-        while table[slot] != u32::MAX {
-            slot = (slot + 1) & mask;
-        }
-        table[slot] = offset;
-    }
-}
-
-fn push_key(arena: &mut Vec<u8>, key: &[u8]) -> Result<u32, &'static str> {
-    let off = u32::try_from(arena.len()).map_err(|_| "JSON object keys exceed size limit")?;
-    let len = u32::try_from(key.len()).map_err(|_| "JSON object key exceeds size limit")?;
-    if off == u32::MAX {
-        return Err("JSON object keys exceed size limit");
-    }
-    arena.extend_from_slice(&len.to_le_bytes());
-    arena.extend_from_slice(key);
-    Ok(off)
 }
 
 /// Rejects JSON text that contains an integer literal outside the `i64` and `u64`
@@ -309,9 +246,12 @@ mod tests {
     fn compact_rejects_duplicate_object_keys() {
         for dup in [
             r#"{"a":1,"a":2}"#,
+            r#"{"":1,"":2}"#,
             r#"{"\u0061":1,"a":2}"#,
             r#"{"outer":{"x":1,"y":2,"x":3}}"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"a":9}"#,
             r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"a":10}"#,
+            r#"{"\u0061":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"a":10}"#,
         ] {
             let err = compact(dup).unwrap_err();
             assert!(err.to_string().contains("duplicate JSON object key"), "{dup}: {err}");
@@ -320,6 +260,9 @@ mod tests {
         for ok in [
             r#"[{"a":1},{"a":2}]"#,
             r#"{"a":{"a":{"a":1}}}"#,
+            r#"{"":1,"a":2}"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8}"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"":9}"#,
             &format!("{{{}}}", (0..40).map(|i| format!(r#""k{i}":{i}"#)).collect::<Vec<_>>().join(",")),
         ] {
             assert!(compact(ok).is_ok(), "{ok}");

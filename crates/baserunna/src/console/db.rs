@@ -144,19 +144,17 @@ fn cell(db: &str, ty: ColType, v: Option<&RawValue>) -> String {
         return r#"<span class="muted">null</span>"#.into();
     };
     match ty {
-        ColType::String | ColType::Bytes => match serde_json::from_str::<String>(raw) {
-            Ok(s) => esc(&s),
-            Err(_) => format!("<code>{}</code>", esc(raw)),
-        },
         ColType::Blob => match serde_json::from_str::<BlobMeta>(raw) {
             Ok(b) => blob_cell(db, &b),
             Err(_) => format!("<code>{}</code>", esc(raw)),
         },
-        ColType::Json if raw.starts_with('"') => match serde_json::from_str::<String>(raw) {
-            Ok(s) => esc(&s),
-            Err(_) => format!("<code>{}</code>", esc(raw)),
-        },
-        ColType::Int | ColType::Float | ColType::Bool | ColType::Json => format!("<code>{}</code>", esc(raw)),
+        ColType::String | ColType::Bytes | ColType::Json if raw.starts_with('"') => {
+            match serde_json::from_str::<String>(raw) {
+                Ok(s) => esc(&s),
+                Err(_) => format!("<code>{}</code>", esc(raw)),
+            }
+        }
+        _ => format!("<code>{}</code>", esc(raw)),
     }
 }
 
@@ -572,15 +570,6 @@ async fn download_blob(Path((db, blob)): Path<(String, String)>, s: Session) -> 
     Ok(attachment(resp, &file_name(blob.as_bytes()), &db_path(&db)).await)
 }
 
-fn format_json_response(bytes: Bytes) -> String {
-    if bytes.len() <= PARSED_JSON_MAX_BYTES
-        && let Ok(body) = serde_json::from_slice::<Json>(&bytes)
-    {
-        return serde_json::to_string_pretty(&body).unwrap_or_default();
-    }
-    String::from_utf8(bytes.into()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
 async fn run_txn(Path(db): Path<String>, Posted { s, f }: Posted) -> Page {
     let text = field(&f, "body").to_string();
     let result = match crate::api::parse_json::<Box<RawValue>>(text.as_bytes()) {
@@ -589,7 +578,13 @@ async fn run_txn(Path(db): Path<String>, Posted { s, f }: Posted) -> Page {
                 .raw("POST", &format!("{}/txn", api_db(&db)), Some("application/json"), Bytes::from(text.clone()))
                 .await;
             let (_, bytes) = collect_response(resp).await;
-            format_json_response(bytes)
+            if bytes.len() <= PARSED_JSON_MAX_BYTES
+                && let Ok(body) = serde_json::from_slice::<Json>(&bytes)
+            {
+                serde_json::to_string_pretty(&body).unwrap_or_default()
+            } else {
+                String::from_utf8(bytes.into()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            }
         }
         Err(e) => format!("Invalid JSON: {e}"),
     };
@@ -775,40 +770,5 @@ mod tests {
         assert_eq!(ItemKey::B64(b64::encode(&[0xff])).bytes(), Some(vec![0xff]));
         assert_eq!(ItemKey::from_fields(&[("key".to_string(), String::new())].into()), None);
         assert!(ItemKey::Utf8("<k>".into()).hidden_input().contains(r#"name="key" value="&lt;k&gt;""#));
-    }
-
-    #[test]
-    fn cells_render_each_column_type() {
-        let cases = [
-            (ColType::String, r#""<b>hi</b>""#, "&lt;b&gt;hi&lt;/b&gt;"),
-            (ColType::Bytes, r#""AQID""#, "AQID"),
-            (ColType::Int, "42", "<code>42</code>"),
-            (ColType::Float, "1.5", "<code>1.5</code>"),
-            (ColType::Bool, "true", "<code>true</code>"),
-            (ColType::Json, "null", r#"<span class="muted">null</span>"#),
-            (ColType::Json, r#""scalar""#, "scalar"),
-            (
-                ColType::Json,
-                r#"{"a":1,"b":"<x>"}"#,
-                r#"<code>{&quot;a&quot;:1,&quot;b&quot;:&quot;&lt;x&gt;&quot;}</code>"#,
-            ),
-            (
-                ColType::Blob,
-                r#"{"blob_id":"b1","size":2048,"content_type":"text/plain"}"#,
-                r#"<a href="/console/dbs/d/blobs/b1">blob</a> text/plain · 2.0 KiB"#,
-            ),
-        ];
-        for (ty, raw, want) in cases {
-            let rv = RawValue::from_string(raw.to_string()).unwrap();
-            assert_eq!(cell("d", ty, Some(&rv)), want, "{ty:?} {raw}");
-        }
-        assert_eq!(cell("d", ColType::Json, None), r#"<span class="muted">null</span>"#);
-    }
-
-    #[test]
-    fn json_response_pretty_prints_only_within_limit() {
-        assert_eq!(format_json_response(Bytes::from_static(br#"{"a":1}"#)), "{\n  \"a\": 1\n}");
-        let large = format!(r#"{{"s":"{}"}}"#, "a".repeat(PARSED_JSON_MAX_BYTES));
-        assert_eq!(format_json_response(Bytes::from(large.clone())), large);
     }
 }

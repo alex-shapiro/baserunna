@@ -299,7 +299,8 @@ async fn get_measured(w: &World, token: &str, route: &str) -> (Resp, usize) {
     (r, peak)
 }
 
-fn console_request(token: &str, method: &str, path: &str, form: Option<String>) -> http::Request<axum::body::Body> {
+/// Sends a console request with a session cookie.
+async fn console(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> Resp {
     let mut b = http::Request::builder()
         .method(method)
         .uri(path)
@@ -311,12 +312,7 @@ fn console_request(token: &str, method: &str, path: &str, form: Option<String>) 
         }
         None => Bytes::new(),
     };
-    b.body(axum::body::Body::from(body)).expect("request")
-}
-
-/// Sends a console request with a session cookie.
-async fn console(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> Resp {
-    let req = console_request(token, method, path, form);
+    let req = b.body(axum::body::Body::from(body)).expect("request");
     let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
     let (parts, body) = resp.into_parts();
     let body = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
@@ -325,19 +321,16 @@ async fn console(w: &World, token: &str, method: &str, path: &str, form: Option<
 
 /// Sends a console request with a session cookie and returns the response and the peak heap growth.
 async fn console_measured(w: &World, token: &str, method: &str, path: &str, form: Option<String>) -> (Resp, usize) {
-    let req = console_request(token, method, path, form);
     let before = reset_peak_bytes();
-    let resp = tower::ServiceExt::oneshot(w.node(0).router().expect("router"), req).await.unwrap();
-    let (parts, body) = resp.into_parts();
-    let body = http_body_util::BodyExt::collect(body).await.map(|b| b.to_bytes()).unwrap_or_default();
+    let r = console(w, token, method, path, form).await;
     let peak = peak_growth_bytes(before);
     eprintln!(
         "{method} {path}: status {}, {:.1} MiB response, heap peak +{:.0} MiB",
-        parts.status.as_u16(),
-        mib(body.len()),
-        mib(peak),
+        r.status,
+        mib(r.body.len()),
+        mib(peak)
     );
-    (Resp { status: parts.status.as_u16(), headers: parts.headers, body }, peak)
+    (r, peak)
 }
 
 const JSON_ITEMS: [&str; 5] = [r#"{"a":1}"#, "{}", "[1]", "1", r#""a""#];

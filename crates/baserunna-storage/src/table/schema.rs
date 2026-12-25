@@ -135,11 +135,6 @@ impl JsonDoc {
         Ok(JsonDoc { text, value: OnceLock::new() })
     }
 
-    /// Returns the stored compact JSON text.
-    pub fn raw(&self) -> &RawValue {
-        &self.text
-    }
-
     /// Returns `true` for an object or an array. Does not parse the text.
     pub fn is_container(&self) -> bool {
         self.text.get().starts_with(['{', '['])
@@ -192,7 +187,7 @@ impl Serialize for Datum {
             Datum::Float(f) => serializer.serialize_f64(*f),
             Datum::Str(s) => serializer.serialize_str(s),
             Datum::Bytes(b) => serializer.serialize_str(&b64::encode(b)),
-            Datum::Json(j) => j.raw().serialize(serializer),
+            Datum::Json(j) => j.text.serialize(serializer),
             Datum::Blob(r) => crate::ops::blob_meta(r).serialize(serializer),
         }
     }

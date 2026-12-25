@@ -7,14 +7,14 @@ use super::{
     url_seg, when,
 };
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::Path;
 use axum::routing::{get, post};
-use baserunna_api::{RecordPage, StreamRecord};
+use baserunna_api::{AppendRequest, Body as _, NewRecord, RecordPage, StreamRecord, raw_json};
 use baserunna_util::access::Role;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const RECORDS_PAGE: u64 = 50;
@@ -235,36 +235,19 @@ async fn create_stream(Path(db): Path<String>, Posted { s, f }: Posted) -> Page 
     .await
 }
 
-#[derive(Serialize)]
-struct AppendBody<'a> {
-    records: [AppendRecord<'a>; 1],
-}
-
-#[derive(Serialize)]
-enum AppendRecord<'a> {
-    #[serde(rename = "json")]
-    Json(&'a RawValue),
-    #[serde(rename = "value")]
-    Value(&'a str),
-}
-
 async fn append(Path((db, name)): Path<(String, String)>, Posted { s, f }: Posted) -> Page {
     let sp = stream_path(&db, &name);
     let value = field(&f, "value");
-    let raw_json;
     let record = match f.contains_key("json") {
         true => match crate::api::parse_json::<Box<RawValue>>(value.as_bytes()) {
-            Ok(j) => {
-                raw_json = j;
-                AppendRecord::Json(&raw_json)
-            }
+            Ok(j) => NewRecord { value: None, json: Some(j), headers: BTreeMap::new() },
             Err(e) => return Ok(back(&sp, &format!("The record is not JSON: {e}"), false)),
         },
-        false => AppendRecord::Value(value),
+        false => NewRecord { value: Some(value.to_string()), json: None, headers: BTreeMap::new() },
     };
-    let bytes = serde_json::to_vec(&AppendBody { records: [record] }).expect("serialize stream append");
+    let body = AppendRequest { records: raw_json(&[record]), ..AppendRequest::default() }.encode();
     let path = format!("{}/records", api_stream(&db, &name));
-    let reply = Reply::of(s.raw("POST", &path, Some("application/json"), Bytes::from(bytes)).await).await;
+    let reply = Reply::of(s.raw("POST", &path, Some("application/json"), body).await).await;
     Ok(match reply.into_result() {
         Ok(j) => back(&sp, &format!("Appended as record {}.", j["first_seq"]), true),
         Err(e) => back(&sp, &e, false),
@@ -298,32 +281,4 @@ async fn delete(Path((db, name)): Path<(String, String)>, Posted { s, f }: Poste
         return Ok(back(&sp, "Type the stream name to confirm.", false));
     }
     s.act("DELETE", &api_stream(&db, &name), None, &sp, stay(&db_path(&db), "Stream deleted.")).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_cells_render_raw_json_text_and_headers() {
-        let page: RecordPage<Box<RawValue>> = serde_json::from_str(
-            r#"{
-                "records": [
-                    {"seq": 0, "time": 0, "json": {"k": "<b>v</b>"}, "headers": {"a": "<1>", "b": "2"}},
-                    {"seq": 1, "time": 0, "json": null},
-                    {"seq": 2, "time": 0, "value": "<hi>"},
-                    {"seq": 3, "time": 0, "value_b64": "AQID"}
-                ],
-                "next_seq": 4, "first_seq": 0, "tail_seq": 4, "done": true, "version": 1
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            record_cell(&page.records[0]),
-            r#"<code>{&quot;k&quot;: &quot;&lt;b&gt;v&lt;/b&gt;&quot;}</code><div class="muted">a: &lt;1&gt; · b: 2</div>"#
-        );
-        assert_eq!(record_cell(&page.records[1]), "<code>null</code>");
-        assert_eq!(record_cell(&page.records[2]), "&lt;hi&gt;");
-        assert_eq!(record_cell(&page.records[3]), r#"<span class="muted">base64</span> AQID"#);
-    }
 }

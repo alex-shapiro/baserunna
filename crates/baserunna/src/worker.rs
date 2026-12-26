@@ -28,6 +28,9 @@ pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 /// Internal response header set when the worker found a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
+/// Internal response header carrying a foreign lease holder discovered when opening a database.
+pub const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
+
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -39,6 +42,8 @@ pub struct WorkerContext {
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
+    #[serde(default)]
+    pub allow_redirect: bool,
 }
 
 impl WorkerContext {
@@ -473,6 +478,7 @@ mod tests {
                 rec: DbRecord { id: db_id, owner_id: owner, name: "d".into(), created_at: 0 },
                 access: Access { role: baserunna_util::access::Role::Owner, read_only_key: false },
                 org_name: None,
+                allow_redirect: false,
             }
             .encode_header()
             .unwrap();
@@ -695,6 +701,79 @@ mod tests {
             // Bob's write on the surviving node must succeed immediately without a stale lease.
             let r = world.call(other, "PUT", "/v1/dbs/b1/kv/k", &bob, Bytes::from_static(b"3")).await;
             assert_eq!(r.status, 200, "surviving node saw stale lease: {}", String::from_utf8_lossy(&r.body));
+        });
+    }
+
+    #[test]
+    fn cold_home_redirects_to_peer_lease_holder() {
+        run_paused(async {
+            let world = World::with_config(2, 1, |c| {
+                c.engine.value_inline_max = 1024;
+                c.engine.blob_chunk_size = 4096;
+            })
+            .await;
+            for i in 0..2 {
+                world.node(i).refresh_members().await.unwrap();
+            }
+            let token = world.signup(0, "cold@workers.test").await;
+            let db_id = world.create_db(0, &token, "d").await;
+            let live = world.node(0).live_members();
+            let home_id = cluster::rendezvous(&db_id, &live).unwrap().id.clone();
+            let home = (0..2).find(|&i| world.node(i).id == home_id).unwrap();
+            let other = 1 - home;
+
+            // Pin the initial write on `other` so `other` holds the lease while `home` is cold.
+            let init = Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/d/kv/init")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-baserunna-hops", "2")
+                .body(Body::from("1"))
+                .unwrap();
+            let resp = world.node(other).router().unwrap().oneshot(init).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert!(world.node(home).workers().is_empty());
+
+            // Starting an interactive transaction on cold `home` forwards to `other`, so follow-up
+            // ops and commit succeed instead of returning 404 txn_not_found.
+            let begun = world.call(home, "POST", "/v1/dbs/d/transactions", &token, Bytes::from("{}")).await;
+            assert_eq!(begun.status, 201, "{}", String::from_utf8_lossy(&begun.body));
+            let txn_id = begun.json()["txn_id"].as_str().unwrap().to_string();
+            let op = world
+                .call(
+                    home,
+                    "POST",
+                    &format!("/v1/dbs/d/transactions/{txn_id}/ops"),
+                    &token,
+                    Bytes::from(r#"{"ops":[{"put":{"key":"k","value":"v"}}]}"#),
+                )
+                .await;
+            assert_eq!(op.status, 200, "{}", String::from_utf8_lossy(&op.body));
+            let committed =
+                world.call(home, "POST", &format!("/v1/dbs/d/transactions/{txn_id}/commit"), &token, Bytes::from("{}")).await;
+            assert_eq!(committed.status, 200, "{}", String::from_utf8_lossy(&committed.body));
+            let got = world.call(home, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
+            assert_eq!((got.status, got.body.as_ref()), (200, b"v".as_slice()));
+
+            // Evict `d` on `home` so `home` is cold again, then send a streamed upload with unknown length.
+            let owner = world.node(0).db_owner(&db_id).await.unwrap().unwrap();
+            world.node(home).worker(&owner).unwrap().engine.forget(&db_id);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Bytes::from(vec![b'z'; 8192])).await.unwrap();
+            drop(tx);
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/d/kv/big")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::new(ChannelBody(rx)))
+                .unwrap();
+            let resp = world.node(home).router().unwrap().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            let blob_prefix = format!("dbs/{db_id}/blob/");
+            assert!(
+                world.mem.keys().into_iter().all(|k| !k.starts_with(&blob_prefix)),
+                "cold home uploaded orphan blob chunks before rejecting foreign-leased write"
+            );
         });
     }
 }

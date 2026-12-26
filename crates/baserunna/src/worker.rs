@@ -701,4 +701,47 @@ mod tests {
             assert!(timing_get.contains("store;dur=50.0;desc=1"), "Server-Timing: {timing_get}");
         });
     }
+
+    #[test]
+    fn shutdown_prevents_new_worker_unreleased_leases() {
+        run_paused(async {
+            let world = World::new(2, 200).await;
+            for i in 0..2 {
+                world.node(i).refresh_members().await.unwrap();
+            }
+            let alice = world.signup(0, "alice@shutdown.test").await;
+            let bob = world.signup(0, "bob@shutdown.test").await;
+            world.create_db(0, &alice, "a1").await;
+            world.create_db(0, &bob, "b1").await;
+            let r = world.call(0, "PUT", "/v1/dbs/a1/kv/k", &alice, Bytes::from_static(b"1")).await;
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+
+            // Start shutting down node 0 while an in-flight write for Bob arrives on node 0.
+            let n0 = world.node(0).clone();
+            let router0 = n0.router().unwrap();
+            let bob_token = bob.clone();
+            let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
+            let n0_sd = n0.clone();
+            world.node(1).env.spawn(async move {
+                let _ = sd_tx.send(n0_sd.shutdown().await);
+            });
+            // Let shutdown enter Leave/release_leases, then send Bob's write directly to node 0 with no forwarding.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/b1/kv/k")
+                .header("authorization", format!("Bearer {bob_token}"))
+                .header("x-baserunna-hops", "2")
+                .body(Body::from("2"))
+                .unwrap();
+            let inflight = router0.oneshot(req).await.unwrap();
+            assert_eq!(inflight.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            let _ = sd_rx.await.unwrap();
+            world.node(1).refresh_members().await.unwrap();
+
+            // Bob's write on surviving node 1 must succeed immediately without a stale lease from node 0.
+            let r = world.call(1, "PUT", "/v1/dbs/b1/kv/k", &bob, Bytes::from_static(b"3")).await;
+            assert_eq!(r.status, 200, "surviving node saw stale lease: {}", String::from_utf8_lossy(&r.body));
+        });
+    }
 }

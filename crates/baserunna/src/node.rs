@@ -312,6 +312,7 @@ pub struct Node {
     hash_slots: tokio::sync::Semaphore,
     draining: AtomicBool,
     waits_ended: AtomicBool,
+    stopping: AtomicBool,
     stopped: AtomicBool,
     workers: Mutex<BTreeMap<String, Arc<Worker>>>,
     worker_transport: OnceLock<Arc<dyn Transport>>,
@@ -368,6 +369,7 @@ impl Node {
             hash_slots: tokio::sync::Semaphore::new(cfg.limits.hash_concurrency.max(1)),
             draining: AtomicBool::new(false),
             waits_ended: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             worker_transport: OnceLock::new(),
@@ -391,13 +393,13 @@ impl Node {
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
-    /// Returns `None` once the node has stopped.
+    /// Returns `None` once the node starts shutting down or has stopped.
     pub fn worker(&self, owner_id: &str) -> Option<Arc<Worker>> {
         let mut workers = self.workers.lock();
         if let Some(w) = workers.get(owner_id) {
             return Some(w.clone());
         }
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst) || self.stopped.load(Ordering::SeqCst) {
             return None;
         }
         let me = self.me.upgrade()?;
@@ -707,11 +709,24 @@ impl Node {
     pub async fn shutdown(&self) -> Vec<String> {
         self.drain();
         self.end_waits();
+        let workers: Vec<Arc<Worker>> = {
+            let g = self.workers.lock();
+            self.stopping.store(true, Ordering::SeqCst);
+            let list: Vec<Arc<Worker>> = g.values().cloned().collect();
+            for w in &list {
+                w.engine.begin_stopping();
+            }
+            list
+        };
         let leave = self.run_meta(MetaCmd::Leave { id: self.id.clone() });
         let _ = tokio::time::timeout(Duration::from_secs(2), leave).await;
         let mut released = self.engine.release_leases(Duration::from_secs(2)).await;
-        for w in self.workers() {
-            released.extend(w.engine.release_leases(Duration::from_secs(2)).await);
+        let releases = futures_util::future::join_all(
+            workers.iter().map(|w| w.engine.release_leases(Duration::from_secs(2))),
+        )
+        .await;
+        for r in releases {
+            released.extend(r);
         }
         self.stop();
         released

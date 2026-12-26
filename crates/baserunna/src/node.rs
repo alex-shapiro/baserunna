@@ -11,6 +11,7 @@ use crate::meta::{
 use crate::worker::{Worker, WorkerTransport};
 use axum::body::Body;
 use baserunna_storage::engine::{Consistency, Db, Engine, EngineConfig, Isolation, Txn};
+use baserunna_storage::queries::Queries;
 use baserunna_storage::store::DynStore;
 use baserunna_storage::table::BlobResolver;
 use baserunna_storage::txns::TxnLimits;
@@ -288,6 +289,8 @@ pub struct Node {
     pub cfg: NodeConfig,
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
+    raw_store: DynStore,
+    pub(crate) queries: Arc<Queries>,
     pub services: Services,
     members: Mutex<Vec<NodeRecord>>,
     members_refreshed_on_demand: Mutex<Option<Instant>>,
@@ -337,13 +340,16 @@ impl Node {
             return Err(Error::invalid("node name must not contain '/'"));
         }
         let id = format!("{}-{}", cfg.name, env.random_hex(4));
-        let engine = Engine::new(store, env.clone(), cfg.engine.clone(), id.clone());
+        let engine = Engine::new(store.clone(), env.clone(), cfg.engine.clone(), id.clone());
         engine.mark_system(SYS_DB);
+        let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
         let node = Arc::new_cyclic(|me| Node {
             id,
             started_ms: engine.shared.time_ms(),
             env,
             engine,
+            raw_store: store,
+            queries,
             services,
             members: Mutex::new(Vec::new()),
             members_refreshed_on_demand: Mutex::new(None),
@@ -368,10 +374,20 @@ impl Node {
             me: me.clone(),
             cfg,
         });
+        let weak = Arc::downgrade(&node);
+        node.engine.set_reclaim_hook(Box::new(move || {
+            let Some(n) = weak.upgrade() else { return };
+            let engines: Vec<Arc<Engine>> = n.workers().into_iter().map(|w| w.engine.clone()).collect();
+            Engine::unload_idle_across(&engines);
+        }));
         let _ = node.worker_transport.set(Arc::new(WorkerTransport::new(&node)));
         node.bootstrap().await?;
         node.spawn_background();
         Ok(node)
+    }
+
+    pub(crate) fn raw_store(&self) -> DynStore {
+        self.raw_store.clone()
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
@@ -1618,31 +1634,20 @@ impl Node {
     }
 
     pub fn status_json(&self) -> Json {
-        let workers = self.workers();
-        let mut used_bytes = self.engine.shared.memory.used();
-        let mut cache_bytes = self.engine.shared.cache.stats().bytes;
-        let mut cache_hits = self.engine.shared.cache.stats().hits;
-        let mut cache_misses = self.engine.shared.cache.stats().misses;
-        for w in &workers {
-            used_bytes += w.engine.shared.memory.used();
-            let c = w.engine.shared.cache.stats();
-            cache_bytes += c.bytes;
-            cache_hits += c.hits;
-            cache_misses += c.misses;
-        }
+        let cache = self.engine.shared.cache.stats();
         json!({
             "node_id": self.id,
             "addr": self.cfg.addr,
             "open_databases": self.open_db_count(),
             "open_transactions": self.open_txns_count(),
             "memory": {
-                "used_bytes": used_bytes,
+                "used_bytes": self.engine.shared.memory.used(),
                 "limit_bytes": self.engine.shared.memory.limit(),
             },
             "cache": {
-                "bytes": cache_bytes,
-                "hits": cache_hits,
-                "misses": cache_misses,
+                "bytes": cache.bytes,
+                "hits": cache.hits,
+                "misses": cache.misses,
             },
         })
     }

@@ -55,3 +55,14 @@ The smallest change that solves the problem adds `Worker` and `WorkerTransport`,
   - `POST /internal/v1/notice` and `POST /internal/v1/events/bind` route from the node server to the matching owner's worker via `WorkerTransport`.
   - `create_db` interrupted-deletion checks and `delete_account` manifest deletion route through the owner's worker via internal worker routes so the server's `Engine` never opens tenant databases.
 - **Simulated nodes:** `SimNode` uses `Node` directly, so every simulated node runs owner workers automatically. `Sim::check_oracles` inspects open databases across both the system engine and all workers, and `Sim::stop` checks released leases using `node_id_of`.
+
+## 3. Review Triage (Round 1)
+
+- Correctness #1 (unsynced `StoreClock` on new workers causes event data loss, bulk insert rejection, and blocked lease takeover): **Accepted** — proven by 3 failing tests; fixed by sharing the node's `StoreClock` across in-process workers.
+- Correctness #2 (double-wrapped `TimedStore` doubles `/v1/admin/metrics`, `Server-Timing`, and logs): **Accepted** — proven by 2 failing tests; fixed by passing the unwrapped `DynStore` from `Node` to `Worker::start`.
+- Correctness #3 (`Node::shutdown` allows in-flight requests to start new workers with unreleased leases): **Accepted** — proven by failing test; fixed by blocking new workers on `stopping`, marking all engines stopping before awaiting, and releasing worker leases concurrently.
+- Design #1 (per-worker `Engine` multiplies node memory, cache, concurrency, and clock-sync costs): **Accepted** — verified in code; share node-wide `Memory`, `Cache`, `StoreClock`, `compaction_slots`, and `Queries` across in-process workers while keeping per-worker `Engine`s, lease identities, open DB handles, transactions, buffers, maintainer, and `Env::child`.
+- Design #2 (peer forwarding in worker spawns workers on non-home nodes and couples workers to cluster secrets): **Accepted** — verified in code; move peer forwarding to `db_proxy` using `node.lease_holder(&rec.id)` + `node.peer_target`, deleting `Worker::route` and `WORKER_FORWARDED_TO_HEADER`.
+- Design Q5 #1 (unused fields in `WorkerPrincipal`): **Accepted** — verified by grep; replace `WorkerPrincipal` with `user_id: String` in `WorkerContext`.
+- Design #3 (replace `Weak<Node>` with `WorkerHost` trait and serialize timing/deadline/logging across headers): **Rejected** — adds speculative abstraction and header duplication before the crate split and process split, and replacing `db_exists` with `may_create` breaks first writes to newly created DBs resolved via non-strong reads.
+- Design #4 (buffer small writes in `db_proxy` for transparent stale-name re-resolution): **Rejected** — buffering writes undermines request body streaming for a rare delete-and-recreate race; retryable `503` (`outcome_unknown: false`) is safe.

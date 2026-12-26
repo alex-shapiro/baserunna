@@ -33,32 +33,62 @@ pub use txn::{CommitRequest, Isolation, Put, ReadItem, ReadValue, Ttl, Txn, TxnC
 pub use types::{BlobRef, Entry, Seq, Value};
 pub use version::{Change, ChangeCursor, ChangePage, ChangePos, KeyRange, Snapshot, Version};
 
-/// State shared by every database handle on a node.
+/// Node-wide resources shared across in-process worker [`Engine`] instances.
+#[derive(Clone)]
+pub struct SharedResources {
+    pub cache: Arc<cache::Cache>,
+    pub compaction_slots: Arc<Semaphore>,
+    pub clock: Arc<clock::StoreClock>,
+    pub memory: Arc<memory::Memory>,
+    access_seq: Arc<std::sync::atomic::AtomicU64>,
+    unload_failed_at: Arc<Mutex<Option<tokio::time::Instant>>>,
+    reclaim_hook: Arc<std::sync::OnceLock<ReclaimHook>>,
+}
+
+impl SharedResources {
+    pub fn new(cfg: &EngineConfig) -> SharedResources {
+        SharedResources {
+            cache: Arc::new(cache::Cache::new(cfg.cache_bytes)),
+            compaction_slots: Arc::new(Semaphore::new(cfg.compaction_concurrency.max(1))),
+            clock: Arc::new(clock::StoreClock::new()),
+            memory: Arc::new(memory::Memory::new(cfg.memory_bytes)),
+            access_seq: Arc::new(0.into()),
+            unload_failed_at: Arc::new(Mutex::new(None)),
+            reclaim_hook: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+}
+
+/// Callback invoked to unload idle databases across all engines sharing [`SharedResources`].
+pub type ReclaimHook = Box<dyn Fn() + Send + Sync>;
+
+/// State shared by every database handle in an [`Engine`].
 pub struct Shared {
     pub store: DynStore,
     pub env: Arc<Env>,
     pub cfg: EngineConfig,
-    pub cache: cache::Cache,
-    /// Unique lease identity of this node process.
+    pub cache: Arc<cache::Cache>,
+    /// Unique lease identity of this engine.
     pub node_id: String,
     pub retry: Retry,
-    pub compaction_slots: Semaphore,
+    pub compaction_slots: Arc<Semaphore>,
     /// Store clock used to generate garbage collection timestamps.
-    pub clock: clock::StoreClock,
+    pub clock: Arc<clock::StoreClock>,
     /// Latest observed foreign lease `(holder, write_seq, first_seen)` per
     /// database, retained across `Db` handle evictions.
     pub(crate) observed_leases: Mutex<DetHashMap<String, (String, u64, tokio::time::Instant)>>,
     system: Mutex<std::collections::BTreeSet<String>>,
     pub memory: Arc<memory::Memory>,
     engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
-    unload_failed_at: Mutex<Option<tokio::time::Instant>>,
-    access_seq: std::sync::atomic::AtomicU64,
+    unload_failed_at: Arc<Mutex<Option<tokio::time::Instant>>>,
+    access_seq: Arc<std::sync::atomic::AtomicU64>,
+    reclaim_hook: Arc<std::sync::OnceLock<ReclaimHook>>,
     pub metrics: Arc<crate::metrics::StoreMetrics>,
-    /// True once the node begins releasing leases for shutdown.
+    /// True once the engine begins releasing leases for shutdown.
     stopping: std::sync::atomic::AtomicBool,
     /// True once [`Engine::end_waits`] is called.
     waits_ended: std::sync::atomic::AtomicBool,
-    /// Called with a database id and version after this node commits a new data version.
+    /// Called with a database id and version after this engine commits a new data version.
     commit_hook: std::sync::OnceLock<CommitHook>,
     event_hook: std::sync::OnceLock<EventHook>,
 }
@@ -66,7 +96,7 @@ pub struct Shared {
 /// Callback invoked on the lease holder after a commit modifies event table rows or parts (SPEC §5.13).
 pub type EventHook = Box<dyn Fn(&Arc<Db>, std::collections::BTreeSet<u32>) + Send + Sync>;
 
-/// Callback invoked with `(db_id, version)` after this node commits a new data version.
+/// Callback invoked with `(db_id, version)` after this engine commits a new data version.
 pub type CommitHook = Box<dyn Fn(&str, u64) + Send + Sync>;
 
 impl Shared {
@@ -110,9 +140,12 @@ impl Shared {
     }
 
     pub(crate) fn unload_idle(&self) {
-        if self.memory.is_exceeded()
-            && let Some(e) = self.engine.get().and_then(std::sync::Weak::upgrade)
-        {
+        if !self.memory.is_exceeded() {
+            return;
+        }
+        if let Some(h) = self.reclaim_hook.get() {
+            h();
+        } else if let Some(e) = self.engine.get().and_then(std::sync::Weak::upgrade) {
             e.unload_idle();
         }
     }
@@ -278,24 +311,37 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(store: DynStore, env: Arc<Env>, cfg: EngineConfig, node_id: String) -> Arc<Engine> {
+        let resources = SharedResources::new(&cfg);
+        Engine::with_resources(store, env, cfg, node_id, resources)
+    }
+
+    /// Creates an engine that shares node-wide cache, memory, clock, and compaction limits with
+    /// other in-process engines while keeping its own database handles, metrics, and lease ID.
+    pub fn with_resources(
+        store: DynStore,
+        env: Arc<Env>,
+        cfg: EngineConfig,
+        node_id: String,
+        resources: SharedResources,
+    ) -> Arc<Engine> {
         let metrics = Arc::new(crate::metrics::StoreMetrics::default());
-        let memory = Arc::new(memory::Memory::new(cfg.memory_bytes));
         let shared = Arc::new(Shared {
             store: Arc::new(crate::timing::TimedStore { inner: store, metrics: metrics.clone() }),
             metrics,
-            cache: cache::Cache::new(cfg.cache_bytes),
-            compaction_slots: Semaphore::new(cfg.compaction_concurrency.max(1)),
+            cache: resources.cache,
+            compaction_slots: resources.compaction_slots,
             cfg,
             env,
             node_id,
             retry: Retry::default(),
-            clock: clock::StoreClock::new(),
+            clock: resources.clock,
             observed_leases: Mutex::new(DetHashMap::default()),
             system: Mutex::new(Default::default()),
-            memory,
+            memory: resources.memory,
             engine: std::sync::OnceLock::new(),
-            unload_failed_at: Mutex::new(None),
-            access_seq: 0.into(),
+            unload_failed_at: resources.unload_failed_at,
+            access_seq: resources.access_seq,
+            reclaim_hook: resources.reclaim_hook,
             stopping: false.into(),
             waits_ended: false.into(),
             commit_hook: std::sync::OnceLock::new(),
@@ -304,6 +350,24 @@ impl Engine {
         let engine = Arc::new(Engine { shared, dbs: Mutex::new(DetHashMap::default()) });
         let _ = engine.shared.engine.set(Arc::downgrade(&engine));
         engine
+    }
+
+    /// Returns a handle to this engine's shareable node-wide resources.
+    pub fn shared_resources(&self) -> SharedResources {
+        SharedResources {
+            cache: self.shared.cache.clone(),
+            compaction_slots: self.shared.compaction_slots.clone(),
+            clock: self.shared.clock.clone(),
+            memory: self.shared.memory.clone(),
+            access_seq: self.shared.access_seq.clone(),
+            unload_failed_at: self.shared.unload_failed_at.clone(),
+            reclaim_hook: self.shared.reclaim_hook.clone(),
+        }
+    }
+
+    /// Sets the callback invoked to reclaim idle databases across engines sharing resources.
+    pub fn set_reclaim_hook(&self, h: ReclaimHook) {
+        let _ = self.shared.reclaim_hook.set(h);
     }
 
     pub fn env(&self) -> &Arc<Env> {
@@ -327,7 +391,7 @@ impl Engine {
         self.dbs.lock().get(id).cloned()
     }
 
-    /// Sets the callback invoked after this node commits a new data version.
+    /// Sets the callback invoked after this engine commits a new data version.
     pub fn set_commit_hook(&self, h: CommitHook) {
         let _ = self.shared.commit_hook.set(h);
     }
@@ -348,6 +412,11 @@ impl Engine {
         }
     }
 
+    /// Prevents this engine from acquiring new database leases.
+    pub fn begin_stopping(&self) {
+        self.shared.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Returns currently open database handles sorted by ID.
     pub fn open_dbs(&self) -> Vec<Arc<Db>> {
         let g = self.dbs.lock();
@@ -357,10 +426,10 @@ impl Engine {
     }
 
     /// Releases leases for all open databases with a timeout of `per_db` per database, and
-    /// prevents this node from acquiring new leases. Returns the IDs of databases whose leases
+    /// prevents this engine from acquiring new leases. Returns the IDs of databases whose leases
     /// were released.
     pub async fn release_leases(&self, per_db: Duration) -> Vec<String> {
-        self.shared.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.begin_stopping();
         let mut released = Vec::new();
         for db in self.open_dbs() {
             if let Ok(Ok(true)) = tokio::time::timeout(per_db, db.release_lease()).await {
@@ -370,11 +439,11 @@ impl Engine {
         released
     }
 
-    /// Unloads least-recently-used idle databases until memory usage is at or below 7/8 of the
-    /// budget, and removes unreferenced unloaded handles. If a pass fails to bring usage within
-    /// the budget, subsequent passes are skipped for 50 ms.
-    pub(crate) fn unload_idle(&self) {
-        let shared = &self.shared;
+    /// Unloads least-recently-used idle databases across `engines` until shared memory usage is at
+    /// or below 7/8 of the budget, and removes unreferenced unloaded handles.
+    pub fn unload_idle_across(engines: &[Arc<Engine>]) {
+        let Some(first) = engines.first() else { return };
+        let shared = &first.shared;
         {
             let failed = shared.unload_failed_at.lock();
             if failed.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
@@ -382,10 +451,15 @@ impl Engine {
             }
         }
         let target = shared.memory.limit() / 8 * 7;
-        let mut candidates: Vec<(u64, Arc<Db>)> = {
-            let g = self.dbs.lock();
-            g.values().filter(|d| !shared.is_system(&d.id)).map(|d| (d.last_access_seq(), d.clone())).collect()
-        };
+        let mut candidates: Vec<(u64, Arc<Db>)> = Vec::new();
+        for engine in engines {
+            let g = engine.dbs.lock();
+            for db in g.values() {
+                if !engine.shared.is_system(&db.id) {
+                    candidates.push((db.last_access_seq(), db.clone()));
+                }
+            }
+        }
         candidates.sort_by_key(|(at, _)| *at);
         for (_, db) in &candidates {
             if shared.memory.used() <= target {
@@ -394,9 +468,19 @@ impl Engine {
             db.unload();
         }
         drop(candidates);
-        self.dbs.lock().retain(|_, db| Arc::strong_count(db) > 1 || db.current().is_some());
+        for engine in engines {
+            engine.dbs.lock().retain(|_, db| Arc::strong_count(db) > 1 || db.current().is_some());
+        }
         let mut failed = shared.unload_failed_at.lock();
         *failed = shared.memory.is_exceeded().then(tokio::time::Instant::now);
+    }
+
+    /// Unloads least-recently-used idle databases until memory usage is at or below 7/8 of the
+    /// budget, and removes unreferenced unloaded handles.
+    pub(crate) fn unload_idle(&self) {
+        if let Some(me) = self.shared.engine.get().and_then(std::sync::Weak::upgrade) {
+            Engine::unload_idle_across(&[me]);
+        }
     }
 
     /// Drops unreferenced handles that have been idle for `idle_ms`.

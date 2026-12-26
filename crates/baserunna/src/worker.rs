@@ -111,12 +111,22 @@ impl Worker {
     pub(crate) fn start(node: &Arc<Node>, owner_id: String) -> Arc<Worker> {
         let env = node.env.child();
         let id = format!("{}/{}", node.id, env.random_hex(6));
-        let engine = Engine::new(node.engine.shared.store.clone(), env.clone(), node.cfg.engine.clone(), id.clone());
+        let engine = Engine::with_resources(
+            node.raw_store(),
+            env.clone(),
+            node.cfg.engine.clone(),
+            id.clone(),
+            node.engine.shared_resources(),
+        );
         if node.waits_ended() {
             engine.end_waits();
         }
-        let queries = Queries::new(node.cfg.query_concurrency, engine.shared.memory.clone());
+        let queries = node.queries.clone();
         let txns = OpenTxns::new(engine.clone(), node.cfg.txn_limits(), queries.clone());
+        let host = Arc::downgrade(node);
+        txns.set_peers(Arc::new(move || {
+            host.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
+        }));
         let worker = Arc::new(Worker {
             id,
             owner_id,
@@ -157,7 +167,6 @@ impl Worker {
             }
         }));
         *worker.router.lock() = Some(crate::api::worker_router(worker.clone()));
-        worker.engine.shared.refresh_clock();
         worker.spawn_background();
         worker
     }
@@ -173,10 +182,9 @@ impl Worker {
         });
     }
 
-    /// Runs periodic worker housekeeping: idle database eviction, clock refresh, and transaction expiry.
+    /// Runs periodic worker housekeeping: idle database eviction and transaction expiry.
     pub(crate) fn housekeeping(&self) {
         self.engine.evict_idle(self.cfg.db_idle_evict_ms);
-        self.engine.shared.refresh_clock();
         self.txns.expire();
     }
 
@@ -622,6 +630,75 @@ mod tests {
                 }
             }
             assert!(saw_record, "SSE frame did not stream live through worker transport");
+        });
+    }
+
+    #[test]
+    fn fresh_worker_uses_synchronized_store_clock_and_exact_metrics() {
+        run_paused(async {
+            let world = World::new(1, 50).await;
+            let node = world.node(0).clone();
+            // Skew local wall clock 30 minutes behind object storage after bootstrap synced the clock.
+            node.env.step_clock(-1_800_000);
+            let token = world.signup(0, "clock@workers.test").await;
+            world.create_db(0, &token, "d").await;
+
+            // Create an event table with 10-minute retention and insert an event without an explicit timestamp.
+            let table = world
+                .call(
+                    0,
+                    "POST",
+                    "/v1/dbs/d/events",
+                    &token,
+                    Bytes::from(
+                        r#"{"name":"clicks","retention_ms":600000,"columns":[{"name":"time","type":"time","default":"now"}],"time_column":"time","order_by":["time"]}"#,
+                    ),
+                )
+                .await;
+            assert_eq!(table.status, 201, "{}", String::from_utf8_lossy(&table.body));
+            let ins = world
+                .call(0, "POST", "/v1/dbs/d/events/clicks/rows", &token, Bytes::from(r#"{"rows":[{}]}"#))
+                .await;
+            assert_eq!(ins.status, 201, "{}", String::from_utf8_lossy(&ins.body));
+            // Give maintenance time to run; the event must survive because it was stamped with store time.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let q = world
+                .call(
+                    0,
+                    "POST",
+                    "/v1/dbs/d/events/clicks/rows/query",
+                    &token,
+                    Bytes::from(r#"{"from":0,"to":"2100-01-01","consistency":"strong"}"#),
+                )
+                .await;
+            assert_eq!(q.status, 200, "{}", String::from_utf8_lossy(&q.body));
+            assert_eq!(q.json()["rows"].as_array().map(Vec::len), Some(1), "{}", q.json());
+
+            // Verify store metrics and Server-Timing count each tenant object-store call once.
+            let reset = world.call(0, "DELETE", "/v1/admin/metrics", &token, Bytes::new()).await;
+            assert_eq!(reset.status, 200, "{}", String::from_utf8_lossy(&reset.body));
+            let before = world.store.total();
+            let put = world.call(0, "PUT", "/v1/dbs/d/kv/k", &token, Bytes::from_static(b"v")).await;
+            assert_eq!(put.status, 200, "{}", String::from_utf8_lossy(&put.body));
+            let delta = world.store.total().minus(&before);
+            let actual_puts = delta.puts as u64;
+            assert!(actual_puts >= 1);
+
+            let metrics = world.json(0, "GET", "/v1/admin/metrics", &token, serde_json::Value::Null).await;
+            let reported_puts = metrics["store"]["manifest.put"]["count"].as_u64().unwrap_or(0)
+                + metrics["store"]["segment.put"]["count"].as_u64().unwrap_or(0);
+            assert_eq!(reported_puts, actual_puts, "metrics={metrics}");
+
+            let timing_get = {
+                tokio::time::sleep(Duration::from_millis(node.cfg.engine.read_lease_ms + 1_000)).await;
+                let before_get = world.store.total();
+                let get = world.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
+                assert_eq!(get.status, 200, "{}", String::from_utf8_lossy(&get.body));
+                let delta_get = world.store.total().minus(&before_get);
+                assert_eq!(delta_get.gets as u64, 1);
+                get.headers.get("server-timing").and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+            };
+            assert!(timing_get.contains("store;dur=50.0;desc=1"), "Server-Timing: {timing_get}");
         });
     }
 }

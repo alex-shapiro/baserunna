@@ -48,6 +48,9 @@ impl OpenTxn {
     }
 }
 
+/// Returns all active [`OpenTxns`] instances sharing a node memory budget.
+pub type PeerTxnsFn = Arc<dyn Fn() -> Vec<Arc<OpenTxns>> + Send + Sync>;
+
 pub struct OpenTxns {
     engine: Arc<Engine>,
     limits: TxnLimits,
@@ -56,6 +59,7 @@ pub struct OpenTxns {
     aborted: TtlCache<String, &'static str>,
     /// Maps each committing transaction ID to its commit ID.
     started_commits: TtlCache<String, u64>,
+    peers: std::sync::OnceLock<PeerTxnsFn>,
 }
 
 impl OpenTxns {
@@ -67,7 +71,13 @@ impl OpenTxns {
             open: Mutex::new(DetHashMap::default()),
             aborted: TtlCache::new(limits.lifetime, 100_000),
             started_commits: TtlCache::new(limits.lifetime, 100_000),
+            peers: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Links this registry to peer [`OpenTxns`] instances sharing the same memory budget.
+    pub fn set_peers(&self, f: PeerTxnsFn) {
+        let _ = self.peers.set(f);
     }
 
     /// Admits an event query for `user_id`.
@@ -144,8 +154,9 @@ impl OpenTxns {
         };
         for i in victims {
             match &holders[i] {
-                MemoryHolder::Txn(t) => {
-                    if self.abort(t, "it was aborted to free node memory for other users") {
+                MemoryHolder::Txn(owner, t) => {
+                    let target = owner.as_deref().unwrap_or(self);
+                    if target.abort(t, "it was aborted to free node memory for other users") {
                         baserunna_util::probe::hit(baserunna_util::probe::Probe::TxnEvicted);
                     }
                 }
@@ -155,13 +166,23 @@ impl OpenTxns {
         true
     }
 
+    fn other_user_txns(&self, user_id: &str) -> usize {
+        let Some(peers) = self.peers.get() else { return 0 };
+        peers()
+            .into_iter()
+            .filter(|p| !std::ptr::eq(Arc::as_ptr(p), self))
+            .map(|p| p.open.lock().values().filter(|t| t.user_id == user_id).count())
+            .sum()
+    }
+
     pub fn admit_begin(&self, user_id: &str, db_id: &str) -> Result<()> {
-        self.check_per_user(&self.open.lock(), user_id)?;
+        let other = self.other_user_txns(user_id);
+        self.check_per_user(&self.open.lock(), user_id, other)?;
         self.admit(user_id, db_id)
     }
 
-    fn check_per_user(&self, open: &DetHashMap<String, Arc<OpenTxn>>, user_id: &str) -> Result<()> {
-        if open.values().filter(|t| t.user_id == user_id).count() < self.limits.per_user {
+    fn check_per_user(&self, open: &DetHashMap<String, Arc<OpenTxn>>, user_id: &str, other: usize) -> Result<()> {
+        if open.values().filter(|t| t.user_id == user_id).count() + other < self.limits.per_user {
             return Ok(());
         }
         Err(Error::RateLimited {
@@ -196,8 +217,9 @@ impl OpenTxns {
             txn: Arc::new(tokio::sync::Mutex::new(Some(txn))),
         });
         let guard = open.txn.clone().try_lock_owned().map_err(|_| Error::internal("a new transaction is in use"))?;
+        let other = self.other_user_txns(user_id);
         let mut g = self.open.lock();
-        self.check_per_user(&g, user_id)?;
+        self.check_per_user(&g, user_id, other)?;
         g.insert(id, open.clone());
         Ok(TxnGuard { txns: self, open, guard, finished: false })
     }
@@ -301,13 +323,24 @@ impl OpenTxns {
     /// newest to oldest.
     fn held_memory(&self) -> Vec<(MemoryHolder, Held<String>)> {
         let idle_since = |t: &OpenTxn| t.txn.try_lock().ok().filter(|g| g.is_some()).map(|_| t.last_used());
-        let mut open: Vec<(Option<Instant>, Arc<OpenTxn>)> =
-            self.open.lock().values().map(|t| (idle_since(t), t.clone())).collect();
-        open.sort_by(|a, b| (a.0.is_none(), a.0, &a.1.id).cmp(&(b.0.is_none(), b.0, &b.1.id)));
+        let mut open: Vec<(Option<Instant>, Option<Arc<OpenTxns>>, Arc<OpenTxn>)> = Vec::new();
+        if let Some(peers) = self.peers.get() {
+            for peer in peers() {
+                for t in peer.open.lock().values() {
+                    open.push((idle_since(t), Some(peer.clone()), t.clone()));
+                }
+            }
+        } else {
+            for t in self.open.lock().values() {
+                open.push((idle_since(t), None, t.clone()));
+            }
+        }
+        open.sort_by(|a, b| (a.0.is_none(), a.0, &a.2.id).cmp(&(b.0.is_none(), b.0, &b.2.id)));
         let pinned: Vec<Option<Arc<Version>>> = open
             .iter()
-            .map(|(_, t)| {
-                let current = self.engine.db_if_open(&t.db_id).and_then(|d| d.current());
+            .map(|(_, owner, t)| {
+                let engine = owner.as_ref().map_or(&self.engine, |o| &o.engine);
+                let current = engine.db_if_open(&t.db_id).and_then(|d| d.current());
                 t.snapshot.upgrade().filter(|v| !current.is_some_and(|c| Arc::ptr_eq(&c, v)))
             })
             .collect();
@@ -317,14 +350,14 @@ impl OpenTxns {
         }
         open.into_iter()
             .zip(&pinned)
-            .map(|((idle, t), v)| {
+            .map(|((idle, owner, t), v)| {
                 let held = Held {
                     holder: t.user_id.clone(),
                     bytes: t.memory.load(Relaxed)
                         + v.as_ref().map_or(0, |v| v.memory_bytes() / readers[&Arc::as_ptr(v)]),
                     evictable: idle.is_some(),
                 };
-                (MemoryHolder::Txn(t), held)
+                (MemoryHolder::Txn(owner, t), held)
             })
             .chain(self.queries.active_queries().into_iter().map(|q| {
                 let held = Held { holder: q.user_id.clone(), bytes: q.charged_bytes(), evictable: true };
@@ -336,7 +369,7 @@ impl OpenTxns {
 
 /// An open transaction or running query that holds node memory.
 enum MemoryHolder {
-    Txn(Arc<OpenTxn>),
+    Txn(Option<Arc<OpenTxns>>, Arc<OpenTxn>),
     Query(Arc<QueryMemory>),
 }
 

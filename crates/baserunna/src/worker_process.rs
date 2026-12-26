@@ -831,7 +831,7 @@ pub fn run_worker_main() -> std::result::Result<(), String> {
         serde_json::from_str(line.trim()).map_err(|e| format!("parse worker start config: {e}"))?;
     let shutdown = Arc::new(Latch::new());
     let eof_notify = shutdown.clone();
-    // Monitor stdin on a dedicated OS thread so parent death triggers exit even under Tokio saturation.
+    // Monitor stdin on a dedicated OS thread so parent death forces exit even under Tokio saturation.
     std::thread::Builder::new()
         .name("parent-watch".into())
         .spawn(move || {
@@ -840,7 +840,8 @@ pub fn run_worker_main() -> std::result::Result<(), String> {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
                         eof_notify.trigger();
-                        return;
+                        std::thread::sleep(Duration::from_secs(2));
+                        std::process::exit(0);
                     }
                     Ok(_) => {}
                 }
@@ -859,6 +860,12 @@ pub fn run_worker_main() -> std::result::Result<(), String> {
 
 async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<Latch>) -> std::result::Result<(), String> {
     baserunna_util::log::set_process_node(&start.worker_id);
+    // Catch SIGTERM and SIGINT so process-group signals let the parent server drain and release leases.
+    #[cfg(unix)]
+    let _signals = (
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+    );
     let store = store_from_url(&start.store_url)?;
     if let Some((dir, budget)) = &start.disk_cache {
         let owner_dir = dir.join("owners").join(&start.owner_id);

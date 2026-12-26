@@ -10,7 +10,7 @@ use crate::meta::{
 };
 use crate::worker::{Worker, WorkerTransport};
 use axum::body::Body;
-use baserunna_storage::engine::{Consistency, Db, Engine, EngineConfig, Isolation, Txn};
+use baserunna_storage::engine::{Consistency, Engine, EngineConfig, Isolation, Txn};
 use baserunna_storage::queries::Queries;
 use baserunna_storage::store::DynStore;
 use baserunna_storage::table::BlobResolver;

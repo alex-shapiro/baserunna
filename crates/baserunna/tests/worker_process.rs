@@ -408,14 +408,25 @@ async fn graceful_shutdown_releases_leases_and_cleans_runtime_dir() {
     let app1 = baserunna::api::router(n1.clone());
     let (alice, alice_id) = signup(&app1, "alice@shut.test").await;
     let db_id = create_db(&app1, &alice, "app").await;
+    let (bob, bob_id) = signup(&app1, "bob@shut.test").await;
+    let _bob_db = create_db(&app1, &bob, "app").await;
 
     let (s, _, _) = call_app(&app1, "PUT", "/v1/dbs/app/kv/k", &alice, Bytes::from("v1")).await;
     assert_eq!(s, 200);
 
     let pw1 = n1.process_workers().unwrap();
     let worker_pid = pw1.worker_pid(&alice_id).expect("worker pid");
+    assert_eq!(pw1.worker_pid(&bob_id), None, "bob's worker must still be cold");
     let runtime_dir = pw1.runtime_dir().to_path_buf();
     assert!(runtime_dir.exists());
+
+    // A cold worker spawned after drain and end_waits must not block long polls.
+    n1.drain();
+    n1.end_waits();
+    let t_wait = Instant::now();
+    let (s, _, _) = call_app(&app1, "GET", "/v1/dbs/app/changes?after=0&wait_ms=30000", &bob, Bytes::new()).await;
+    assert_eq!(s, 200);
+    assert!(t_wait.elapsed() < Duration::from_secs(3), "cold worker long poll stalled: {:?}", t_wait.elapsed());
 
     let released = n1.shutdown().await;
     assert!(released.contains(&db_id), "expected {db_id} in released leases: {released:?}");

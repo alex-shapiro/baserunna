@@ -94,6 +94,8 @@ struct WorkerStartConfig {
     disk_cache: Option<(PathBuf, u64)>,
     clock_seed: Option<(u64, u64)>,
     worker_threads: usize,
+    draining: bool,
+    waits_ended: bool,
     cfg: WorkerConfig,
 }
 
@@ -416,6 +418,8 @@ impl ProcessWorkers {
         let worker_id = format!("{}/{suffix}", node.id);
         let clock_seed =
             node.engine.shared.clock.snapshot(Duration::from_millis(node.cfg.engine.clock_sync_max_age_ms));
+        let start_draining = node.draining();
+        let start_waits_ended = node.engine.shared.waits_ended();
         let start_cfg = WorkerStartConfig {
             owner_id: owner_id.to_string(),
             worker_id,
@@ -425,6 +429,8 @@ impl ProcessWorkers {
             disk_cache: self.cfg.disk_cache.clone(),
             clock_seed,
             worker_threads: self.cfg.worker_threads.max(1),
+            draining: start_draining,
+            waits_ended: start_waits_ended,
             cfg: WorkerConfig::from_node(&node.cfg),
         };
         let (mut child, stdin) = self.spawn_child(&start_cfg).await?;
@@ -436,7 +442,7 @@ impl ProcessWorkers {
             stdin: Mutex::new(Some(stdin)),
             exited: Latch::new(),
         });
-        {
+        let (post_draining, post_waits_ended) = {
             let mut g = self.running.lock();
             if self.stopping.load(Ordering::SeqCst) {
                 worker.close_stdin();
@@ -445,7 +451,8 @@ impl ProcessWorkers {
                 return Err(TransportError { message: "node is shutting down".into(), maybe_delivered: false });
             }
             g.insert(owner_id.to_string(), worker.clone());
-        }
+            (node.draining(), node.engine.shared.waits_ended())
+        };
         let weak_node = Arc::downgrade(&node);
         let owner = owner_id.to_string();
         let tracked = worker.clone();
@@ -465,6 +472,17 @@ impl ProcessWorkers {
                 baserunna_util::warn!("worker {owner} (pid {pid}) exited with {s}");
             }
         });
+        if (post_draining && !start_draining) || (post_waits_ended && !start_waits_ended) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.client.post_json(
+                    &worker.authority,
+                    "/internal/v1/worker/drain",
+                    &json!({"draining": post_draining, "end_waits": post_waits_ended}),
+                ),
+            )
+            .await;
+        }
         Ok(worker)
     }
 
@@ -631,8 +649,8 @@ impl ProcessWorkers {
         Ok(())
     }
 
-    /// Notifies all running worker processes to drain, and optionally wake active change waiters.
-    pub(crate) fn notify_drain(&self, end_waits: bool) {
+    /// Notifies all running worker processes of drain and wait-end state changes.
+    pub(crate) fn notify_drain(&self, draining: bool, end_waits: bool) {
         let workers: Vec<Arc<RunningWorker>> = self.running.lock().values().cloned().collect();
         let client = self.client.clone();
         self.env.spawn(async move {
@@ -641,7 +659,11 @@ impl ProcessWorkers {
                 async move {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
-                        client.post_json(&w.authority, "/internal/v1/worker/drain", &json!({"end_waits": end_waits})),
+                        client.post_json(
+                            &w.authority,
+                            "/internal/v1/worker/drain",
+                            &json!({"draining": draining, "end_waits": end_waits}),
+                        ),
                     )
                     .await;
                 }
@@ -870,12 +892,22 @@ async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<Latch>) ->
     }
     let env = Arc::new(Env::real());
     let engine = Engine::new(store, env.clone(), start.cfg.engine.clone(), start.worker_id.clone());
+    if start.waits_ended {
+        engine.end_waits();
+    }
     if let Some((now_ms, err_ms)) = start.clock_seed {
         engine.shared.clock.seed(now_ms, err_ms);
     }
     let host: Arc<dyn WorkerHost> = Arc::new(HttpWorkerHost::new(&start.host_socket_path).map_err(|e| e.to_string())?);
-    let worker =
-        Worker::start_standalone(start.worker_id.clone(), start.owner_id.clone(), start.cfg, env, engine, host);
+    let worker = Worker::start_standalone(
+        start.worker_id.clone(),
+        start.owner_id.clone(),
+        start.cfg,
+        env,
+        engine,
+        host,
+        start.draining,
+    );
     let app = crate::api::standalone_worker_router(worker.clone(), shutdown.clone());
     let _ = std::fs::remove_file(&start.socket_path);
     let listener = UnixListener::bind(&start.socket_path)

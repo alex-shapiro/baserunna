@@ -245,10 +245,11 @@ impl Worker {
         env: Arc<Env>,
         engine: Arc<Engine>,
         host: Arc<dyn WorkerHost>,
+        draining: bool,
     ) -> Arc<Worker> {
         let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
         let txns = OpenTxns::new(engine.clone(), cfg.txn_limits(), queries);
-        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, false, true);
+        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, draining, true);
         worker.spawn_background();
         worker
     }

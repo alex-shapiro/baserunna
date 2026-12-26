@@ -639,7 +639,7 @@ impl Node {
             w.drain();
         }
         if let Some(pw) = self.process_workers.get() {
-            pw.notify_drain(false);
+            pw.notify_drain(true, false);
         }
     }
 
@@ -655,7 +655,7 @@ impl Node {
             w.engine.end_waits();
         }
         if let Some(pw) = self.process_workers.get() {
-            pw.notify_drain(true);
+            pw.notify_drain(self.draining(), true);
         }
     }
 

@@ -731,7 +731,7 @@ mod requests {
             let p = "/v1/dbs/d/events/ev/rows";
             let a_body = format!(r#"[{{"event": "a", "user": "{}"}}]"#, "a".repeat(2_500));
             let b_body = format!(r#"[{{"event": "b", "user": "{}"}}]"#, "b".repeat(2_500));
-            let pending = |i: usize| w.node(i).workers().iter().map(|w| w.event_buffers().pending()).sum::<usize>();
+            let pending = |i: usize| w.node(i).workers().iter().map(|w| w.event_buffers.pending()).sum::<usize>();
             let a = send(&w, 0, &t, "POST", p, &[], &a_body);
             let b = async {
                 while pending(0) == 0 {
@@ -766,7 +766,7 @@ mod requests {
             let insert =
                 send(&w, n, &t, "POST", "/v1/dbs/d/events/ev/rows", &[("idempotency-key", "k")], r#"[{"event": "a"}]"#);
             let resolve = async {
-                while w.node(n).workers().iter().map(|w| w.event_buffers().pending()).sum::<usize>() == 0 {
+                while w.node(n).workers().iter().map(|w| w.event_buffers.pending()).sum::<usize>() == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let (s, r) = send(&w, h, &t, "GET", "/v1/dbs/d/commits/key:k", &[], "").await;

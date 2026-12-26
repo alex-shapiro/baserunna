@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -289,7 +289,6 @@ pub struct Node {
     pub cfg: NodeConfig,
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
-    raw_store: DynStore,
     pub queries: Arc<Queries>,
     pub services: Services,
     members: Mutex<Vec<NodeRecord>>,
@@ -313,7 +312,7 @@ pub struct Node {
     draining: AtomicBool,
     stopping: AtomicBool,
     workers: Mutex<BTreeMap<String, Arc<Worker>>>,
-    worker_transport: OnceLock<Arc<dyn Transport>>,
+    pub(crate) worker_transport: Arc<dyn Transport>,
     me: Weak<Node>,
 }
 
@@ -339,7 +338,7 @@ impl Node {
             return Err(Error::invalid("node name must not contain '/'"));
         }
         let id = format!("{}-{}", cfg.name, env.random_hex(4));
-        let engine = Engine::new(store.clone(), env.clone(), cfg.engine.clone(), id.clone());
+        let engine = Engine::new(store, env.clone(), cfg.engine.clone(), id.clone());
         engine.mark_system(SYS_DB);
         let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
         let node = Arc::new_cyclic(|me| Node {
@@ -347,7 +346,6 @@ impl Node {
             started_ms: engine.shared.time_ms(),
             env,
             engine,
-            raw_store: store,
             queries,
             services,
             members: Mutex::new(Vec::new()),
@@ -368,7 +366,7 @@ impl Node {
             draining: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
-            worker_transport: OnceLock::new(),
+            worker_transport: Arc::new(WorkerTransport { node: me.clone() }),
             me: me.clone(),
             cfg,
         });
@@ -378,14 +376,9 @@ impl Node {
             let engines: Vec<Arc<Engine>> = n.workers().into_iter().map(|w| w.engine.clone()).collect();
             Engine::unload_idle_across(&engines);
         }));
-        let _ = node.worker_transport.set(Arc::new(WorkerTransport::new(&node)));
         node.bootstrap().await?;
         node.spawn_background();
         Ok(node)
-    }
-
-    pub(crate) fn raw_store(&self) -> DynStore {
-        self.raw_store.clone()
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
@@ -415,11 +408,6 @@ impl Node {
         self.workers.lock().values().cloned().collect()
     }
 
-    /// Returns the transport used to forward requests to local owner workers.
-    pub(crate) fn worker_transport(&self) -> &Arc<dyn Transport> {
-        self.worker_transport.get().expect("worker transport is set at start")
-    }
-
     /// Returns the total count of open databases across the system engine and all active workers.
     pub fn open_db_count(&self) -> usize {
         self.engine.open_count() + self.workers().iter().map(|w| w.engine.open_count()).sum::<usize>()
@@ -437,51 +425,6 @@ impl Node {
     pub async fn db_owner(&self, db_id: &str) -> Result<Option<String>> {
         let mut t = self.sys_read_strong().await?;
         Ok(meta::get_db(&mut t, db_id).await?.map(|r| r.owner_id))
-    }
-
-    /// Returns the organization display name for `owner_id`, or `None` for personal owners.
-    pub(crate) async fn org_name_for(&self, owner_id: &str) -> Result<Option<String>> {
-        if !meta::is_org_id(owner_id) {
-            return Ok(None);
-        }
-        let mut t = self.sys_read().await?;
-        let org = meta::get_org(&mut t, owner_id).await?;
-        Ok(Some(org.ok_or_else(|| Error::internal(format!("database owner {owner_id} is missing")))?.name))
-    }
-
-    async fn call_worker_json<T: serde::Serialize>(&self, owner_id: &str, path: &str, body: &T) -> Result<Json> {
-        let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(e.to_string()))?;
-        let req = Request::post(path)
-            .header("content-type", "application/json")
-            .body(Body::from(bytes))
-            .map_err(|e| Error::internal(e.to_string()))?;
-        let resp = self
-            .worker_transport()
-            .call(owner_id, req)
-            .await
-            .map_err(|e| Error::unavailable(format!("worker call failed: {}", e.message)))?;
-        let status = resp.status();
-        let out = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?
-            .to_bytes();
-        let j: Json = serde_json::from_slice(&out).unwrap_or(Json::Null);
-        if !status.is_success() {
-            return Err(crate::api::error_from_json(status.as_u16(), &j));
-        }
-        Ok(j)
-    }
-
-    /// Returns true if `rec`'s manifest is marked deleted in the owner's worker.
-    pub(crate) async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
-        let j = self.call_worker_json(&rec.owner_id, "/internal/v1/worker/is-deleted", rec).await?;
-        Ok(j["deleted"].as_bool().unwrap_or(false))
-    }
-
-    /// Marks `db_id`'s manifest deleted and forgets its handle in `owner_id`'s worker.
-    async fn mark_db_deleted_in_worker(&self, owner_id: &str, db_id: &str) -> Result<()> {
-        let _ = self.call_worker_json(owner_id, "/internal/v1/worker/mark-deleted", &json!({"db": db_id})).await?;
-        Ok(())
     }
 
     /// Returns the address of the rendezvous home node for `db` if the home node is a remote peer.
@@ -781,16 +724,23 @@ impl Node {
 
     /// Returns the `(node_id, addr)` of the peer that should handle a request for `db_id`.
     ///
-    /// Returns `None` if this node should handle the request locally. Extracts the node ID from
-    /// `lease_holder` if known. Otherwise selects the rendezvous home node from live members.
-    pub(crate) async fn peer_target(&self, db_id: &str, lease_holder: Option<&str>) -> Option<(String, String)> {
-        let target = match lease_holder {
-            Some(h) => cluster::node_id_of(h).to_string(),
-            None => {
-                let live = self.live_members();
-                cluster::rendezvous(db_id, &live)?.id.clone()
-            }
+    /// Returns `None` if this node should handle the request locally.
+    pub(crate) async fn route(&self, owner_id: &str, db_id: &str, is_long_poll: bool) -> Option<(String, String)> {
+        let live = self.live_members();
+        let open_db = self.worker_if_running(owner_id).and_then(|w| w.engine.db_if_open(db_id));
+        let holder = (!is_long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();
+        let mut target = match holder {
+            Some(h) => cluster::node_id_of(&h).to_string(),
+            None => cluster::rendezvous(db_id, &live)?.id.clone(),
         };
+        if target == self.id && !is_long_poll && open_db.is_none() && live.iter().any(|m| m.id != self.id) {
+            let w = self.worker(owner_id)?;
+            let db = w.engine.db(db_id);
+            let _ = db.open(false).await;
+            if let Some(h) = db.lease_holder() {
+                target = cluster::node_id_of(&h).to_string();
+            }
+        }
         if target == self.id {
             return None;
         }
@@ -848,18 +798,8 @@ impl Node {
                     break;
                 }
             }
-            let forward_to = match sys.lease_holder() {
-                Some(h) => {
-                    let peer = cluster::node_id_of(&h);
-                    if peer != self.id {
-                        self.addr_of_or_refresh(peer)
-                            .await
-                            .filter(|a| *a != self.cfg.addr)
-                            .map(|a| (a, peer.to_string()))
-                    } else {
-                        None
-                    }
-                }
+            let forward_to = match sys.lease_holder().filter(|h| *h != self.id) {
+                Some(h) => self.addr_of_or_refresh(&h).await.filter(|a| *a != self.cfg.addr).map(|a| (a, h)),
                 None => None,
             };
             if let Some((addr, holder)) = forward_to {
@@ -1275,8 +1215,14 @@ impl Node {
             let deletion: UserDeletion = self.run_meta_as(MetaCmd::DeleteUser { user_id: user.id.clone() }).await?;
             // Mark each database manifest as deleted so cached handles stop serving it.
             for id in deletion.deleted_db_ids {
-                if let Err(e) = self.mark_db_deleted_in_worker(&user.id, &id).await {
-                    baserunna_util::warn!("flagging database {id} of a deleted account: {e}");
+                if let Some(worker) = self.worker(&user.id) {
+                    let db = worker.engine.db(&id);
+                    if db.open(false).await.is_ok()
+                        && let Err(e) = db.mark_deleted().await
+                    {
+                        baserunna_util::warn!("flagging database {id} of a deleted account: {e}");
+                    }
+                    worker.engine.forget(&id);
                 }
             }
             if !deletion.more {
@@ -1706,7 +1652,7 @@ mod tests {
             let homed = (0..)
                 .map(|i| format!("db{i}"))
                 .find(|d| super::cluster::rendezvous(d, &both).unwrap().id == "earlier-run");
-            assert_eq!(a.peer_target(&homed.unwrap(), None).await, None);
+            assert_eq!(a.route("", &homed.unwrap(), false).await, None);
         });
     }
 

@@ -85,7 +85,7 @@ fn op_ctx<'a>(worker: &'a Worker, ctx: &'a DbCtx, enc: api::Encoding) -> OpCtx<'
     }
 }
 
-async fn org_name(t: &mut Txn, owner_id: &str) -> Result<Option<String>> {
+pub(super) async fn org_name(t: &mut Txn, owner_id: &str) -> Result<Option<String>> {
     if !meta::is_org_id(owner_id) {
         return Ok(None);
     }
@@ -155,7 +155,12 @@ pub async fn create_db(
         Err(Error::AlreadyExists(m)) => {
             // If a prior deletion stopped after marking the manifest deleted, finish it and retry.
             let (existing, _) = node.resolve_db_strong(&p, &DbRef::format(c.org.as_deref(), &c.name)).await?;
-            if !node.is_db_manifest_deleted(&existing).await? {
+            let worker =
+                node.worker(&existing.owner_id).ok_or_else(|| Error::unavailable("this node is shutting down"))?;
+            let db = worker.open_db(&existing).await?;
+            let deleted =
+                db.read_version(Consistency::Strong).await.is_err() && db.current().is_some_and(|v| v.m.is_deleted());
+            if !deleted {
                 return Err(Error::AlreadyExists(m));
             }
             node.run_meta(MetaCmd::DeleteDb { id: existing.id.clone(), actor: p.user.id.clone() }).await?;

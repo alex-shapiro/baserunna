@@ -33,35 +33,7 @@ pub use txn::{CommitRequest, Isolation, Put, ReadItem, ReadValue, Ttl, Txn, TxnC
 pub use types::{BlobRef, Entry, Seq, Value};
 pub use version::{Change, ChangeCursor, ChangePage, ChangePos, KeyRange, Snapshot, Version};
 
-/// Node-wide resources shared across in-process worker [`Engine`] instances.
-#[derive(Clone)]
-pub struct SharedResources {
-    pub cache: Arc<cache::Cache>,
-    pub compaction_slots: Arc<Semaphore>,
-    pub clock: Arc<clock::StoreClock>,
-    pub memory: Arc<memory::Memory>,
-    pub metrics: Arc<crate::metrics::StoreMetrics>,
-    access_seq: Arc<std::sync::atomic::AtomicU64>,
-    unload_failed_at: Arc<Mutex<Option<tokio::time::Instant>>>,
-    reclaim_hook: Arc<std::sync::OnceLock<ReclaimHook>>,
-}
-
-impl SharedResources {
-    pub fn new(cfg: &EngineConfig) -> SharedResources {
-        SharedResources {
-            cache: Arc::new(cache::Cache::new(cfg.cache_bytes)),
-            compaction_slots: Arc::new(Semaphore::new(cfg.compaction_concurrency.max(1))),
-            clock: Arc::new(clock::StoreClock::new()),
-            memory: Arc::new(memory::Memory::new(cfg.memory_bytes)),
-            metrics: Arc::new(crate::metrics::StoreMetrics::default()),
-            access_seq: Arc::new(0.into()),
-            unload_failed_at: Arc::new(Mutex::new(None)),
-            reclaim_hook: Arc::new(std::sync::OnceLock::new()),
-        }
-    }
-}
-
-/// Callback that unloads idle databases across all engines sharing [`SharedResources`].
+/// Callback that unloads idle databases across all engines sharing resources.
 pub type ReclaimHook = Box<dyn Fn() + Send + Sync>;
 
 /// State shared by every database handle in an [`Engine`].
@@ -313,37 +285,24 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(store: DynStore, env: Arc<Env>, cfg: EngineConfig, node_id: String) -> Arc<Engine> {
-        let resources = SharedResources::new(&cfg);
-        Engine::with_resources(store, env, cfg, node_id, resources)
-    }
-
-    /// Creates an engine that shares node-wide resources with other in-process engines.
-    ///
-    /// The engine keeps its own database handles and lease ID.
-    pub fn with_resources(
-        store: DynStore,
-        env: Arc<Env>,
-        cfg: EngineConfig,
-        node_id: String,
-        resources: SharedResources,
-    ) -> Arc<Engine> {
+        let metrics = Arc::new(crate::metrics::StoreMetrics::default());
         let shared = Arc::new(Shared {
-            store: Arc::new(crate::timing::TimedStore { inner: store, metrics: resources.metrics.clone() }),
-            metrics: resources.metrics,
-            cache: resources.cache,
-            compaction_slots: resources.compaction_slots,
+            store: Arc::new(crate::timing::TimedStore { inner: store, metrics: metrics.clone() }),
+            metrics,
+            cache: Arc::new(cache::Cache::new(cfg.cache_bytes)),
+            compaction_slots: Arc::new(Semaphore::new(cfg.compaction_concurrency.max(1))),
+            memory: Arc::new(memory::Memory::new(cfg.memory_bytes)),
             cfg,
             env,
             node_id,
             retry: Retry::default(),
-            clock: resources.clock,
+            clock: Arc::new(clock::StoreClock::new()),
             observed_leases: Mutex::new(DetHashMap::default()),
             system: Mutex::new(Default::default()),
-            memory: resources.memory,
             engine: std::sync::OnceLock::new(),
-            unload_failed_at: resources.unload_failed_at,
-            access_seq: resources.access_seq,
-            reclaim_hook: resources.reclaim_hook,
+            unload_failed_at: Arc::new(Mutex::new(None)),
+            access_seq: Arc::new(0.into()),
+            reclaim_hook: Arc::new(std::sync::OnceLock::new()),
             stopping: false.into(),
             waits_ended: false.into(),
             commit_hook: std::sync::OnceLock::new(),
@@ -354,18 +313,35 @@ impl Engine {
         engine
     }
 
-    /// Returns a handle to this engine's shareable node-wide resources.
-    pub fn shared_resources(&self) -> SharedResources {
-        SharedResources {
+    /// Creates an engine that shares this engine's node-wide resources.
+    ///
+    /// The new engine keeps its own database handles and lease ID.
+    pub fn fork_shared(&self, env: Arc<Env>, cfg: EngineConfig, node_id: String) -> Arc<Engine> {
+        let shared = Arc::new(Shared {
+            store: self.shared.store.clone(),
+            metrics: self.shared.metrics.clone(),
             cache: self.shared.cache.clone(),
             compaction_slots: self.shared.compaction_slots.clone(),
+            cfg,
+            env,
+            node_id,
+            retry: Retry::default(),
             clock: self.shared.clock.clone(),
+            observed_leases: Mutex::new(DetHashMap::default()),
+            system: Mutex::new(Default::default()),
             memory: self.shared.memory.clone(),
-            metrics: self.shared.metrics.clone(),
-            access_seq: self.shared.access_seq.clone(),
+            engine: std::sync::OnceLock::new(),
             unload_failed_at: self.shared.unload_failed_at.clone(),
+            access_seq: self.shared.access_seq.clone(),
             reclaim_hook: self.shared.reclaim_hook.clone(),
-        }
+            stopping: false.into(),
+            waits_ended: false.into(),
+            commit_hook: std::sync::OnceLock::new(),
+            event_hook: std::sync::OnceLock::new(),
+        });
+        let engine = Arc::new(Engine { shared, dbs: Mutex::new(DetHashMap::default()) });
+        let _ = engine.shared.engine.set(Arc::downgrade(&engine));
+        engine
     }
 
     /// Sets the callback that reclaims idle databases across engines sharing resources.

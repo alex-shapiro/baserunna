@@ -238,7 +238,7 @@ async fn insert(
         return Err(Error::invalid("insert at least one event"));
     }
     let c = worker
-        .event_buffers()
+        .event_buffers
         .submit(ctx.db.clone(), schema, valid, commit_id, ctx.deadline.instant())
         .await
         .map_err(|e| super::naming_commit(e, commit_id))?;

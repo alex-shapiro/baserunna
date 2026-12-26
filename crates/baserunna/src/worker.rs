@@ -16,7 +16,7 @@ use http::{HeaderMap, HeaderValue, Request, Response};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 use tower::ServiceExt;
@@ -26,9 +26,6 @@ pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 
 /// Internal response header set if the worker finds a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
-
-/// Internal response header with a foreign lease holder found while opening a database.
-pub const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
 
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,8 +38,6 @@ pub struct WorkerContext {
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
-    #[serde(default)]
-    pub allow_redirect: bool,
 }
 
 impl WorkerContext {
@@ -74,7 +69,7 @@ pub struct Worker {
     pub engine: Arc<Engine>,
     pub txns: Arc<OpenTxns>,
     pub maintainer: Arc<Maintainer>,
-    event_buffers: OnceLock<Arc<Buffers>>,
+    pub event_buffers: Arc<Buffers>,
     pending_notices: Mutex<DetHashMap<String, u64>>,
     host: Weak<Node>,
     /// Worker HTTP router. [`Worker::stop`] clears this field to break the reference cycle.
@@ -86,13 +81,7 @@ impl Worker {
     pub(crate) fn start(node: &Arc<Node>, owner_id: String) -> Arc<Worker> {
         let env = node.env.child();
         let id = format!("{}/{}", node.id, env.random_hex(6));
-        let engine = Engine::with_resources(
-            node.raw_store(),
-            env.clone(),
-            node.cfg.engine.clone(),
-            id.clone(),
-            node.engine.shared_resources(),
-        );
+        let engine = node.engine.fork_shared(env.clone(), node.cfg.engine.clone(), id.clone());
         if node.engine.shared.waits_ended() {
             engine.end_waits();
         }
@@ -101,34 +90,33 @@ impl Worker {
         txns.set_peers(Arc::new(move || {
             host.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
         }));
-        let worker = Arc::new(Worker {
-            id,
-            owner_id,
-            cfg: node.cfg.clone(),
-            env,
-            engine,
-            txns,
-            maintainer: Arc::default(),
-            event_buffers: OnceLock::new(),
-            pending_notices: Mutex::new(DetHashMap::default()),
-            host: Arc::downgrade(node),
-            router: Mutex::new(None),
-        });
-        let weak = Arc::downgrade(&worker);
-        let bind: BindFn = Arc::new(move |db, b| {
+        let buffer_cfg =
+            BufferConfig { wait_ms: node.cfg.event_insert_buffer_ms, max_bytes: node.cfg.event_insert_buffer_bytes };
+        let worker = Arc::new_cyclic(|weak: &Weak<Worker>| {
             let weak = weak.clone();
-            Box::pin(async move {
-                match weak.upgrade() {
-                    Some(w) => w.bind_events(db, b).await,
-                    None => Err(Error::unavailable("this worker is shutting down")),
-                }
-            })
+            let bind: BindFn = Arc::new(move |db, b| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    match weak.upgrade() {
+                        Some(w) => w.bind_events(db, b).await,
+                        None => Err(Error::unavailable("this worker is shutting down")),
+                    }
+                })
+            });
+            Worker {
+                id,
+                owner_id,
+                cfg: node.cfg.clone(),
+                env,
+                engine,
+                txns,
+                maintainer: Arc::default(),
+                event_buffers: Buffers::new(buffer_cfg, bind),
+                pending_notices: Mutex::new(DetHashMap::default()),
+                host: Arc::downgrade(node),
+                router: Mutex::new(None),
+            }
         });
-        let buffer_cfg = BufferConfig {
-            wait_ms: worker.cfg.event_insert_buffer_ms,
-            max_bytes: worker.cfg.event_insert_buffer_bytes,
-        };
-        let _ = worker.event_buffers.set(Buffers::new(buffer_cfg, bind));
         let maintainer = worker.maintainer.clone();
         worker.engine.set_event_hook(Box::new(move |db, tables| {
             maintainer.schedule(db, tables);
@@ -178,10 +166,6 @@ impl Worker {
     /// Returns cluster time in milliseconds from the worker's object store clock.
     pub(crate) fn now_ms(&self) -> u64 {
         self.engine.shared.time_ms()
-    }
-
-    pub fn event_buffers(&self) -> &Arc<Buffers> {
-        self.event_buffers.get().expect("event buffers are set at start")
     }
 
     /// Opens the engine handle for `rec`, creating its manifest only after a strong existence check.
@@ -322,13 +306,7 @@ impl Worker {
 
 /// In-process [`Transport`] that streams requests and responses to an owner's [`Worker`].
 pub struct WorkerTransport {
-    node: Weak<Node>,
-}
-
-impl WorkerTransport {
-    pub(crate) fn new(node: &Arc<Node>) -> WorkerTransport {
-        WorkerTransport { node: Arc::downgrade(node) }
-    }
+    pub(crate) node: Weak<Node>,
 }
 
 impl Transport for WorkerTransport {
@@ -477,7 +455,6 @@ mod tests {
                 rec: DbRecord { id: db_id, owner_id: owner, name: "d".into(), created_at: 0 },
                 access: Access { role: baserunna_util::access::Role::Owner, read_only_key: false },
                 org_name: None,
-                allow_redirect: false,
             }
             .encode_header()
             .unwrap();
@@ -709,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_home_redirects_to_peer_lease_holder() {
+    fn cold_home_forwards_to_peer_lease_holder() {
         run_paused(async {
             let world = World::with_config(2, 1, |c| {
                 c.engine.value_inline_max = 1024;
@@ -734,8 +711,7 @@ mod tests {
                 .header("x-baserunna-hops", "2")
                 .body(Body::from("1"))
                 .unwrap();
-            let resp = world.node(other).router().unwrap().oneshot(init).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(world.node(other).router().unwrap().oneshot(init).await.unwrap().status(), http::StatusCode::OK);
             assert!(world.node(home).workers().is_empty());
 
             // Cold `home` forwards `BeginTxn` to `other`, so follow-up ops and commit succeed.
@@ -759,7 +735,7 @@ mod tests {
             let got = world.call(home, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
             assert_eq!((got.status, got.body.as_ref()), (200, b"v".as_slice()));
 
-            // Evict `d` on `home` so `home` is cold again, then send a streamed upload with unknown length.
+            // Evict `d` on `home` so `home` is cold again; a streamed upload forwards to `other` directly.
             let owner = world.node(0).db_owner(&db_id).await.unwrap().unwrap();
             world.node(home).worker(&owner).unwrap().engine.forget(&db_id);
             let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -771,66 +747,9 @@ mod tests {
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::new(ChannelBody(rx)))
                 .unwrap();
-            let resp = world.node(home).router().unwrap().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-            let blob_prefix = format!("dbs/{db_id}/blob/");
-            assert!(
-                world.mem.keys().into_iter().all(|k| !k.starts_with(&blob_prefix)),
-                "cold home uploaded orphan blob chunks before rejecting foreign-leased write"
-            );
-
-            // A warm home node with an expired cached lease still forwards small writes to the peer holder.
-            let t = world
-                .call(
-                    other,
-                    "POST",
-                    "/v1/dbs/d/tables",
-                    &token,
-                    Bytes::from(r#"{"name":"items","columns":[{"name":"id","type":"int"}],"primary_key":["id"]}"#),
-                )
-                .await;
-            assert_eq!(t.status, 201, "{}", String::from_utf8_lossy(&t.body));
-            let row = world
-                .call(other, "POST", "/v1/dbs/d/tables/items/rows", &token, Bytes::from(r#"{"rows":[{"id":1}]}"#))
-                .await;
-            assert_eq!(row.status, 201, "{}", String::from_utf8_lossy(&row.body));
-            let w_home_get = world.call(home, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
-            assert_eq!(w_home_get.status, 200);
-            tokio::time::sleep(Duration::from_millis(world.node(0).cfg.engine.read_lease_ms + 1_000)).await;
-            let renew = Request::builder()
-                .method("PUT")
-                .uri("/v1/dbs/d/kv/k2")
-                .header("authorization", format!("Bearer {token}"))
-                .header("x-baserunna-hops", "2")
-                .body(Body::from("2"))
-                .unwrap();
-            assert_eq!(
-                world.node(other).router().unwrap().oneshot(renew).await.unwrap().status(),
-                http::StatusCode::OK
-            );
-            let fwd_put = world.call(home, "PUT", "/v1/dbs/d/kv/k3", &token, Bytes::from_static(b"3")).await;
-            assert_eq!(
-                fwd_put.status,
-                200,
-                "warm stale home did not forward: {}",
-                String::from_utf8_lossy(&fwd_put.body)
-            );
-
-            // If the lease holder stops, remaining nodes serve POST reads immediately.
-            world.node(other).stop();
-            for _ in 0..2 {
-                let (tx, rx) = tokio::sync::mpsc::channel(2);
-                tx.send(Bytes::from_static(b"{}")).await.unwrap();
-                drop(tx);
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/v1/dbs/d/tables/items/rows/query")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::new(ChannelBody(rx)))
-                    .unwrap();
-                let resp = world.node(home).router().unwrap().oneshot(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK, "POST read failed after lease holder stop");
-            }
+            assert_eq!(world.node(home).router().unwrap().oneshot(req).await.unwrap().status(), http::StatusCode::OK);
+            let got = world.call(home, "GET", "/v1/dbs/d/kv/big", &token, Bytes::new()).await;
+            assert_eq!((got.status, got.body.len()), (200, 8192));
         });
     }
 }

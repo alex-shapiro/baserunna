@@ -1008,7 +1008,11 @@ async fn check_integrity(sim: &Arc<Sim>) -> Result<(), String> {
     let c = Client::login(sim, "integrity", "streams@streams.test", "password-123").await?;
     let r = c.call_retry("GET", DB, None).await;
     let id = r.json["id"].as_str().ok_or("missing database id")?.to_string();
-    let db = node.engine.db(&id);
+    let owner = crate::node::retry_unavailable(|| node.db_owner(&id))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("database owner missing")?;
+    let db = node.worker(&owner).ok_or("node is stopped")?.engine.db(&id);
     // Storage faults are still active, so retry transient read errors.
     crate::node::retry_unavailable(|| async {
         let mut t = db

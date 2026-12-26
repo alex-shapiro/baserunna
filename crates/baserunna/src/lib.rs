@@ -13,3 +13,4 @@ pub mod mail;
 pub mod meta;
 pub mod node;
 pub mod sim;
+pub mod worker;

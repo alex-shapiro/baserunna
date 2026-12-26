@@ -104,47 +104,53 @@ fn api_endpoint(name: &str) -> (String, &'static str) {
     }
 }
 
+fn file_routes(path: &Path) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let text = std::fs::read_to_string(path).unwrap();
+    let text = text.split("\n#[cfg(test)]").next().unwrap();
+    let consts: HashMap<&str, &str> = text
+        .lines()
+        .filter_map(|l| l.split_once("const ")?.1.split_once(": &str = \""))
+        .map(|(name, v)| (name, v.trim_end_matches("\";")))
+        .collect();
+    for chunk in text.split(".endpoint::<api::").skip(1) {
+        let name: String = chunk.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let (method, route) = api_endpoint(&name);
+        out.insert((route.to_string(), method));
+    }
+    for chunk in text.split(".route(").skip(1) {
+        let (arg, rest) = chunk.split_once(',').unwrap_or((chunk, ""));
+        let arg = arg.trim();
+        let typed = arg.strip_prefix("api::").and_then(|a| a.strip_suffix("::ROUTE"));
+        let Some(path) = arg
+            .strip_prefix('"')
+            .map(|a| a.trim_end_matches('"'))
+            .or_else(|| consts.get(arg).copied())
+            .or_else(|| typed.map(|name| api_endpoint(name).1))
+        else {
+            continue;
+        };
+        let path = path.replace("{*key}", "{key}");
+        if path.starts_with("/internal") {
+            continue;
+        }
+        let rest: String = rest.chars().take_while(|c| *c != '\n').collect();
+        for m in ["get", "post", "put", "patch", "delete"] {
+            if rest.contains(&format!("{m}(")) {
+                out.insert((path.clone(), m.to_string()));
+            }
+        }
+    }
+    out
+}
+
 fn router_routes() -> BTreeSet<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = BTreeSet::new();
     let mut files: Vec<_> = std::fs::read_dir(root.join("src/api")).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "rs")) {
-        let text = std::fs::read_to_string(f).unwrap();
-        let text = text.split("\n#[cfg(test)]").next().unwrap();
-        let consts: HashMap<&str, &str> = text
-            .lines()
-            .filter_map(|l| l.split_once("const ")?.1.split_once(": &str = \""))
-            .map(|(name, v)| (name, v.trim_end_matches("\";")))
-            .collect();
-        for chunk in text.split(".endpoint::<api::").skip(1) {
-            let name: String = chunk.chars().take_while(|c| c.is_alphanumeric()).collect();
-            let (method, route) = api_endpoint(&name);
-            out.insert((route.to_string(), method));
-        }
-        for chunk in text.split(".route(").skip(1) {
-            let (arg, rest) = chunk.split_once(',').unwrap_or((chunk, ""));
-            let arg = arg.trim();
-            let typed = arg.strip_prefix("api::").and_then(|a| a.strip_suffix("::ROUTE"));
-            let Some(path) = arg
-                .strip_prefix('"')
-                .map(|a| a.trim_end_matches('"'))
-                .or_else(|| consts.get(arg).copied())
-                .or_else(|| typed.map(|name| api_endpoint(name).1))
-            else {
-                continue;
-            };
-            let path = path.replace("{*key}", "{key}");
-            if path.starts_with("/internal") {
-                continue;
-            }
-            let rest: String = rest.chars().take_while(|c| *c != '\n').collect();
-            for m in ["get", "post", "put", "patch", "delete"] {
-                if rest.contains(&format!("{m}(")) {
-                    out.insert((path.clone(), m.to_string()));
-                }
-            }
-        }
+        out.extend(file_routes(f));
     }
     out
 }
@@ -164,6 +170,18 @@ fn documented_routes_match_router() {
     let extra: Vec<_> = documented.difference(&routed).collect();
     assert!(missing.is_empty(), "undocumented routes: {missing:?}");
     assert!(extra.is_empty(), "nonexistent documented routes: {extra:?}");
+
+    let api_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let is_db_route = |(p, _): &(String, String)| p.starts_with("/v1/dbs/{db}");
+    let server_db: BTreeSet<_> = file_routes(&api_dir.join("mod.rs")).into_iter().filter(is_db_route).collect();
+    let mut worker_db = BTreeSet::new();
+    for name in ["data.rs", "streams.rs", "events.rs"] {
+        worker_db.extend(file_routes(&api_dir.join(name)).into_iter().filter(is_db_route));
+    }
+    let missing_on_server: Vec<_> = worker_db.difference(&server_db).collect();
+    let extra_on_server: Vec<_> = server_db.difference(&worker_db).collect();
+    assert!(missing_on_server.is_empty(), "worker DB routes missing from db_proxy_routes: {missing_on_server:?}");
+    assert!(extra_on_server.is_empty(), "db_proxy_routes has routes missing from worker: {extra_on_server:?}");
 }
 
 fn resp(status: u16, body: Value) -> SimResponse {

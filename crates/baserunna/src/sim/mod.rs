@@ -690,7 +690,7 @@ impl Sim {
                 continue;
             };
             let lease = baserunna_storage::engine::manifest::Manifest::decode(&g.data).ok().and_then(|m| m.lease);
-            if lease.is_some_and(|l| l.node == n.node.id) {
+            if lease.is_some_and(|l| crate::cluster::node_id_of(&l.node) == n.node.id) {
                 let e = format!("n{i} released its lease on {db} as it stopped, but storage still holds it");
                 self.trace.event(&format!("oracle: {e}"));
                 self.violation.lock().get_or_insert(e);
@@ -709,16 +709,22 @@ impl Sim {
         }
     }
 
-    /// Verifies that at most one node holds an active lease per database.
-    /// Also checks that any leased node without an in-flight manifest write
+    /// Verifies that at most one engine holds an active lease per database.
+    /// Also checks that any leased engine without an in-flight manifest write
     /// matches the latest manifest in object storage.
     fn check_oracles(&self) -> Result<(), String> {
-        let mut holders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for i in self.up_nodes() {
             let Some(n) = self.node(i) else { continue };
-            for db in n.node.engine.open_dbs() {
+            let open_dbs = n
+                .node
+                .engine
+                .open_dbs()
+                .into_iter()
+                .chain(n.node.workers().into_iter().flat_map(|w| w.engine.open_dbs()));
+            for db in open_dbs {
                 let Some((write_seq, etag, in_flight)) = db.leased_view() else { continue };
-                holders.entry(db.id.clone()).or_default().push(i);
+                holders.entry(db.id.clone()).or_default().push(format!("n{i}({})", db.shared().node_id));
                 if in_flight {
                     continue;
                 }
@@ -728,14 +734,15 @@ impl Sim {
                 {
                     let ws = baserunna_storage::engine::manifest::Manifest::decode(&g.data).map_or(0, |m| m.write_seq);
                     return Err(format!(
-                        "n{i} holds lease on {} at write {write_seq}, but store has write {ws}",
+                        "n{i} ({}) holds lease on {} at write {write_seq}, but store has write {ws}",
+                        db.shared().node_id,
                         db.id
                     ));
                 }
             }
         }
         match holders.into_iter().find(|(_, ns)| ns.len() > 1) {
-            Some((db, ns)) => Err(format!("multiple nodes {ns:?} hold an active lease on {db}")),
+            Some((db, ns)) => Err(format!("multiple holders {ns:?} hold an active lease on {db}")),
             None => Ok(()),
         }
     }

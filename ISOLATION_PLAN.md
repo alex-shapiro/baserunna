@@ -138,7 +138,8 @@ Each node runs a pool of workers. A worker serves the databases of a single
 owner on that node. The node server forwards each database request to the
 owner's worker over HTTP through the `Transport` trait in `cluster.rs`. Nodes
 already use `Transport` to forward requests to peers. Peers see only nodes.
-Each worker forwards requests to peers and holds leases as a node does today.
+The node server forwards requests to peers, and each worker holds leases as a
+node does today.
 
 Each worker creates a lease identity by adding a new suffix to the node ID on
 startup. That suffix meets invariant 1. Peers still find the owning node from
@@ -152,7 +153,7 @@ node is killed.
 
 - [x] Move shared modules into `baserunna-util`. Move the storage engine and
       database features into `baserunna-storage`.
-- [ ] Route each database request to an in-process worker for its owner. Give
+- [x] Route each database request to an in-process worker for its owner. Give
       each worker its own `Engine`, lease identity, and background jobs. Pass
       the authenticated principal with each request. Stream request and
       response bodies. Run workers inside each simulated node.

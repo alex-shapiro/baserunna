@@ -158,7 +158,7 @@ pub async fn run(sim: Arc<Sim>, clients: usize, dbs: usize, steps: usize, chaos:
 fn idle_resources(sim: &Sim) -> Result<(), String> {
     for i in sim.up_nodes() {
         let Some(n) = sim.node(i) else { continue };
-        let open = n.node.engine.open_count();
+        let open = n.node.open_db_count();
         let cache = n.node.engine.shared.cache.stats();
         if open > 3 {
             return Err(format!("n{i} keeps {open} database handles open while idle"));

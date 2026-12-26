@@ -7,6 +7,7 @@ use super::{
 };
 use crate::meta::{self, DbRecord, DbRef, MetaCmd};
 use crate::node::Node;
+use crate::worker::Worker;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Request, State};
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 type J = axum::Json<Json>;
 
-pub fn routes() -> Router<Arc<Node>> {
+pub fn routes() -> Router<Arc<Worker>> {
     Router::new()
         .endpoint::<api::GetDb, _>(get_db)
         .endpoint::<api::DeleteDb, _>(delete_db)
@@ -56,7 +57,7 @@ pub fn routes() -> Router<Arc<Node>> {
 }
 
 /// Transaction and row-write routes that keep JSON values as text.
-pub fn write_routes() -> Router<Arc<Node>> {
+pub fn write_routes() -> Router<Arc<Worker>> {
     Router::new()
         .endpoint::<api::Txn, _>(one_shot)
         .endpoint::<api::BeginTxn, _>(begin_txn)
@@ -72,19 +73,19 @@ pub(super) fn param<'a>(p: &'a HashMap<String, String>, k: &str) -> Result<&'a s
     p.get(k).map(|s| s.as_str()).ok_or_else(|| Error::invalid(format!("missing path parameter {k}")))
 }
 
-fn op_ctx<'a>(node: &'a Node, ctx: &'a DbCtx, enc: api::Encoding) -> OpCtx<'a> {
+fn op_ctx<'a>(worker: &'a Worker, ctx: &'a DbCtx, enc: api::Encoding) -> OpCtx<'a> {
     OpCtx {
         db: &ctx.db,
         encoding: enc,
         access: ctx.access,
-        json_value_max: node.cfg.json_value_max,
-        query_limits: node.cfg.query_limits,
-        txns: Some(&node.txns),
-        user_id: &ctx.principal.user.id,
+        json_value_max: worker.cfg.json_value_max,
+        query_limits: worker.cfg.query_limits,
+        txns: Some(&worker.txns),
+        user_id: &ctx.user_id,
     }
 }
 
-async fn org_name(t: &mut Txn, owner_id: &str) -> Result<Option<String>> {
+pub(super) async fn org_name(t: &mut Txn, owner_id: &str) -> Result<Option<String>> {
     if !meta::is_org_id(owner_id) {
         return Ok(None);
     }
@@ -154,7 +155,9 @@ pub async fn create_db(
         Err(Error::AlreadyExists(m)) => {
             // If a prior deletion stopped after marking the manifest deleted, finish it and retry.
             let (existing, _) = node.resolve_db_strong(&p, &DbRef::format(c.org.as_deref(), &c.name)).await?;
-            let db = node.open_db(&existing).await?;
+            let worker =
+                node.worker(&existing.owner_id).ok_or_else(|| Error::unavailable("this node is shutting down"))?;
+            let db = worker.open_db(&existing).await?;
             let deleted =
                 db.read_version(Consistency::Strong).await.is_err() && db.current().is_some_and(|v| v.m.is_deleted());
             if !deleted {
@@ -169,17 +172,12 @@ pub async fn create_db(
     Ok(Reply::new(api::Db { id: db.id, name: db.name, org: c.org, created_at: db.created_at }))
 }
 
-async fn get_db(
-    State(node): State<Arc<Node>>,
-    Extension(ctx): Extension<DbCtx>,
-    _: Req<api::GetDb>,
-) -> Result<Reply<api::GetDb>> {
+async fn get_db(Extension(ctx): Extension<DbCtx>, _: Req<api::GetDb>) -> Result<Reply<api::GetDb>> {
     let v = ctx.db.read_version(Consistency::Snapshot { max_staleness_ms: 5000 }).await?;
-    let mut t = node.sys_read().await?;
     Ok(Reply::new(api::DbInfo {
         id: ctx.rec.id.clone(),
         name: ctx.rec.name.clone(),
-        org: org_name(&mut t, &ctx.rec.owner_id).await?,
+        org: ctx.org_name.clone(),
         role: ctx.access.role.into(),
         created_at: ctx.rec.created_at,
         stats: ctx.db.stats(&v),
@@ -187,23 +185,12 @@ async fn get_db(
 }
 
 async fn delete_db(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     _: Req<api::DeleteDb>,
 ) -> Result<Reply<api::DeleteDb>> {
-    ctx.principal.require_unscoped()?;
-    node.access_strong(&ctx.principal, &ctx.rec).await?.require_admin()?;
     ctx.db.mark_deleted().await?;
-    node.env.crash_point().await;
-    // Ignore `NotFound` if a concurrent repair already removed the metadata record after the manifest was marked deleted.
-    match node.run_meta(MetaCmd::DeleteDb { id: ctx.rec.id.clone(), actor: ctx.principal.user.id.clone() }).await {
-        Ok(_) | Err(Error::NotFound(_)) => {}
-        Err(e) => {
-            return Err(Error::Unavailable { message: e.message(), retry_after_ms: None, outcome_unknown: true });
-        }
-    }
-    node.forget_db_name(&ctx.rec.owner_id, &ctx.rec.name);
-    node.engine.forget(&ctx.rec.id);
+    worker.engine.forget(&ctx.rec.id);
     Ok(Reply::new(api::Empty {}))
 }
 
@@ -223,7 +210,7 @@ pub(super) fn bool_param(q: &Params, k: &str) -> Result<bool> {
     }
 }
 
-async fn scan_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, q: Params) -> Result<J> {
+async fn scan_kv(State(worker): State<Arc<Worker>>, Extension(ctx): Extension<DbCtx>, q: Params) -> Result<J> {
     let enc = encoding_param(&q)?;
     let op = Op::Scan {
         prefix: q.get("prefix").cloned(),
@@ -235,7 +222,7 @@ async fn scan_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>
         cursor: q.get("cursor").cloned(),
     };
     let c = consistency_of(&q)?;
-    let octx = op_ctx(&node, &ctx, enc);
+    let octx = op_ctx(&worker, &ctx, enc);
     let (page, v) = with_read!(ctx.db, c, |t| exec_one(&octx, t, &op, 0).await);
     let mut out = to_json(&page)?;
     out["version"] = json!(v);
@@ -308,7 +295,12 @@ async fn get_kv(Extension(ctx): Extension<DbCtx>, q: Params, req: Request) -> Re
     Ok(resp)
 }
 
-async fn put_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, q: Params, req: Request) -> Result<J> {
+async fn put_kv(
+    State(worker): State<Arc<Worker>>,
+    Extension(ctx): Extension<DbCtx>,
+    q: Params,
+    req: Request,
+) -> Result<J> {
     ctx.require_write()?;
     let key = user_key(&raw_key(req.uri().path())?)?;
     let ttl_ms = q.get("ttl_ms").map(|v| v.parse::<u64>().map_err(|_| Error::invalid("bad ttl_ms"))).transpose()?;
@@ -335,7 +327,7 @@ async fn put_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>,
         Upload::Small(b) => Value::Inline(b),
         Upload::Blob(r) => Value::Blob(r),
     };
-    let (_, ran) = run_txn!(node, ctx, Isolation::Serializable, Consistency::Strong, key_id.as_deref(), |t| {
+    let (_, ran) = run_txn!(worker, ctx, Isolation::Serializable, Consistency::Strong, key_id.as_deref(), |t| {
         if want_version.is_some() || if_none.is_some() {
             let cur = t.get(&key).await?;
             if if_none.is_some() && cur.is_some() {
@@ -356,14 +348,14 @@ async fn put_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>,
     Ok(axum::Json(serde_json::to_value(api::Written { version }).expect("writes serialize")))
 }
 
-async fn delete_kv(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, req: Request) -> Result<J> {
+async fn delete_kv(State(worker): State<Arc<Worker>>, Extension(ctx): Extension<DbCtx>, req: Request) -> Result<J> {
     let key = user_key(&raw_key(req.uri().path())?)?;
     let if_match = etag_version(req.headers(), http::header::IF_MATCH);
     let want: Option<u64> = match &if_match {
         None => None,
         Some(v) => Some(v.parse().map_err(|_| Error::invalid("If-Match must be a version"))?),
     };
-    let (existed, v) = with_txn!(node, ctx, |t| {
+    let (existed, v) = with_txn!(worker, ctx, |t| {
         let cur = t.get(&key).await?;
         if let Some(w) = want
             && cur.as_ref().and_then(|c| c.seq) != Some(w)
@@ -486,7 +478,7 @@ pub(super) fn commit_hex(id: u64) -> String {
 }
 
 async fn one_shot(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Req(req): Req<api::Txn>,
 ) -> Result<Reply<api::Txn>> {
@@ -498,12 +490,12 @@ async fn one_shot(
     if writes && c != Consistency::Strong {
         return Err(Error::invalid("transactions with writes must use strong consistency"));
     }
-    let octx = op_ctx(&node, &ctx, req.encoding);
+    let octx = op_ctx(&worker, &ctx, req.encoding);
     // Ignore idempotency keys on read-only requests so a failed check cannot abort a write key without write permission.
     let key = req.idempotency_key.as_deref().filter(|_| writes);
     let (commit_id, ran) =
-        run_txn!(node, ctx, isolation(req.isolation), c, key, |t| exec_ops(&octx, t, &req.ops).await);
-    node.env.crash_point().await;
+        run_txn!(worker, ctx, isolation(req.isolation), c, key, |t| exec_ops(&octx, t, &req.ops).await);
+    worker.env.crash_point().await;
     let reply = |version: u64, committed: bool, replayed: bool, results, appends| {
         let commit_id = committed.then(|| commit_hex(commit_id));
         Reply::new(api::TxnResponse { version, committed, commit_id, replayed, results, appends })
@@ -526,46 +518,46 @@ fn first_seqs(c: &Committed) -> Vec<u64> {
 }
 
 async fn begin_txn(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Req(b): Req<api::BeginTxn>,
 ) -> Result<Reply<api::BeginTxn>> {
-    let user = &ctx.principal.user.id;
-    node.txns.admit_begin(user, &ctx.db.id)?;
+    let user = &ctx.user_id;
+    worker.txns.admit_begin(user, &ctx.db.id)?;
     let t = match isolation(b.isolation) {
         baserunna_storage::engine::Isolation::Serializable => ctx.db.begin_optimistic().await?,
         iso => ctx.db.begin(iso, Consistency::Strong).await?,
     };
     let (rv, cid) = (t.read_version(), t.commit_id);
-    let id = node.env.random_hex(16);
-    let mut txn = node.txns.open(id.clone(), user, &ctx.rec.id, t, b.encoding)?;
-    let results = exec_ops(&op_ctx(&node, &ctx, b.encoding), txn.txn(), &b.ops).await;
+    let id = worker.env.random_hex(16);
+    let mut txn = worker.txns.open(id.clone(), user, &ctx.rec.id, t, b.encoding)?;
+    let results = exec_ops(&op_ctx(&worker, &ctx, b.encoding), txn.txn(), &b.ops).await;
     let results = txn.finish(results)?;
     Ok(Reply::new(api::Begun {
         txn_id: id,
         commit_id: commit_hex(cid),
         read_version: rv,
-        expires_at: node.now_ms() + node.cfg.txn_max_ms,
-        idle_timeout_ms: node.cfg.txn_idle_ms,
+        expires_at: worker.now_ms() + worker.cfg.txn_max_ms,
+        idle_timeout_ms: worker.cfg.txn_idle_ms,
         results,
     }))
 }
 
-fn get_open(node: &Node, ctx: &DbCtx, id: &str) -> Result<Arc<OpenTxn>> {
-    node.txns.get(id, &ctx.principal.user.id, &ctx.rec.id)
+fn get_open(worker: &Worker, ctx: &DbCtx, id: &str) -> Result<Arc<OpenTxn>> {
+    worker.txns.get(id, &ctx.user_id, &ctx.rec.id)
 }
 
 async fn txn_ops(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     Req(b): Req<api::TxnOps>,
 ) -> Result<Reply<api::TxnOps>> {
     let id = param(&p, "id")?.to_string();
-    let open = get_open(&node, &ctx, &id)?;
-    node.txns.admit(&open.user_id, &open.db_id)?;
-    let mut txn = node.txns.lock(open).await?;
-    let results = exec_ops(&op_ctx(&node, &ctx, txn.encoding()), txn.txn(), &b.ops).await;
+    let open = get_open(&worker, &ctx, &id)?;
+    worker.txns.admit(&open.user_id, &open.db_id)?;
+    let mut txn = worker.txns.lock(open).await?;
+    let results = exec_ops(&op_ctx(&worker, &ctx, txn.encoding()), txn.txn(), &b.ops).await;
     let results = txn.finish(results).map_err(|e| match e.retryable() {
         true => Error::TxnNotFound(format!(
             "transaction was aborted because a request on it failed ({}); retry it",
@@ -577,30 +569,31 @@ async fn txn_ops(
 }
 
 async fn commit_txn(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     Req(b): Req<api::CommitTxn>,
 ) -> Result<Reply<api::CommitTxn>> {
     let id = param(&p, "id")?.to_string();
-    let txn = node.txns.lock(get_open(&node, &ctx, &id)?).await?;
+    let txn = worker.txns.lock(get_open(&worker, &ctx, &id)?).await?;
     let enc = txn.encoding();
     let mut open_txn = txn.take_for_commit();
     let commit_id = open_txn.commit_id;
     // Only `commit_detailed` sends the commit to the committer. If an earlier step fails, or if
     // the transaction has no writes, remove the recorded commit ID.
     let forget_unsent_commit = |err: Error| {
-        node.txns.forget_started_commit(&id);
+        worker.txns.forget_started_commit(&id);
         err
     };
-    let mut results = exec_ops(&op_ctx(&node, &ctx, enc), &mut open_txn, &b.ops).await.map_err(forget_unsent_commit)?;
+    let mut results =
+        exec_ops(&op_ctx(&worker, &ctx, enc), &mut open_txn, &b.ops).await.map_err(forget_unsent_commit)?;
     if open_txn.is_read_only() {
-        node.txns.forget_started_commit(&id);
+        worker.txns.forget_started_commit(&id);
     } else {
         ctx.require_write().map_err(forget_unsent_commit)?;
     }
     if open_txn.needs_revalidation(!open_txn.is_read_only()) {
-        node.txns.forget_started_commit(&id);
+        worker.txns.forget_started_commit(&id);
         let Some(version) = ctx.db.revalidate(open_txn).await? else {
             return Err(Error::Conflict("transaction conflicts with a concurrent commit".into()));
         };
@@ -612,7 +605,7 @@ async fn commit_txn(
     commit_req.deadline = Some(ctx.deadline.instant());
     let c = ctx.db.commit_detailed(commit_req).await.map_err(|err| {
         if !err.may_have_been_applied() {
-            node.txns.forget_started_commit(&id);
+            worker.txns.forget_started_commit(&id);
         }
         naming_commit(err, commit_id)
     })?;
@@ -622,18 +615,18 @@ async fn commit_txn(
 }
 
 async fn abort_txn(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     _: Req<api::AbortTxn>,
 ) -> Result<Reply<api::AbortTxn>> {
     let id = param(&p, "id")?.to_string();
-    drop(node.txns.lock(get_open(&node, &ctx, &id)?).await?.take());
+    drop(worker.txns.lock(get_open(&worker, &ctx, &id)?).await?.take());
     Ok(Reply::new(api::Empty {}))
 }
 
 async fn commit_status(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     _: Req<api::GetCommit>,
@@ -651,7 +644,7 @@ async fn commit_status(
         }
         None => api::CommitStatus::NotCommitted {
             commit_id: commit_hex(cid),
-            retention_ms: node.cfg.engine.commit_retention_ms,
+            retention_ms: worker.cfg.engine.commit_retention_ms,
         },
     }))
 }
@@ -703,7 +696,7 @@ impl Found for (Vec<api::Change>, bool, ChangeCursor) {
 }
 
 async fn kv_changes(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     QueryOf(q): QueryOf<api::ChangesQuery>,
     _: Req<api::Changes>,
@@ -712,8 +705,8 @@ async fn kv_changes(
     let range = ops::user_range(enc, q.prefix.as_deref(), q.start.as_deref(), q.end.as_deref())?;
     let (after, limit, wait) = feed_args(&q.after, q.limit, q.wait_ms)?;
     let c = consistency_from(q.consistency, q.max_staleness_ms);
-    let octx = op_ctx(&node, &ctx, enc);
-    let ((changes, more, next), version) = watch!(node, ctx.db, c, wait, |t| {
+    let octx = op_ctx(&worker, &ctx, enc);
+    let ((changes, more, next), version) = watch!(worker, ctx.db, c, wait, |t| {
         let page = t.snapshot().changes(&range, &after, limit).await?;
         let mut out = Vec::with_capacity(page.changes.len());
         for ch in &page.changes {
@@ -755,7 +748,7 @@ async fn kv_change(ctx: &OpCtx<'_>, ch: &Change, at: u64, keys_only: bool) -> Re
 }
 
 async fn row_changes(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     q: Params,
@@ -763,7 +756,7 @@ async fn row_changes(
     let name = param(&p, "t")?.to_string();
     let (after, limit, wait) = feed_params(&q)?;
     let c = consistency_of(&q)?;
-    let ((changes, more, next), version) = watch!(node, ctx.db, c, wait, |t| {
+    let ((changes, more, next), version) = watch!(worker, ctx.db, c, wait, |t| {
         let r = table::row_changes(t, &name, &after, limit).await?;
         Ok::<_, Error>((r.changes, r.more, r.next))
     });
@@ -784,11 +777,11 @@ async fn list_tables(
 }
 
 async fn create_table(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Req(def): Req<api::CreateTable>,
 ) -> Result<Reply<api::CreateTable>> {
-    let (s, version) = with_txn!(node, ctx, |t| table::create_table(t, &def).await);
+    let (s, version) = with_txn!(worker, ctx, |t| table::create_table(t, &def).await);
     Ok(Reply::new(api::CreatedTable { table: s.to_api(), version }))
 }
 
@@ -804,49 +797,61 @@ async fn get_table(
     Ok(Reply::new(s.to_api()))
 }
 
-async fn drop_table(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, Path(p): PathMap) -> Result<J> {
+async fn drop_table(
+    State(worker): State<Arc<Worker>>,
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+) -> Result<J> {
     let name = param(&p, "t")?.to_string();
-    let ((), v) = with_txn!(node, ctx, |t| table::drop_table(t, &name).await);
+    let ((), v) = with_txn!(worker, ctx, |t| table::drop_table(t, &name).await);
     Ok(axum::Json(json!({"version": v})))
 }
 
 async fn add_column(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     Req(c): Req<api::AddColumn>,
 ) -> Result<Reply<api::AddColumn>> {
     let name = param(&p, "t")?.to_string();
-    let (s, version) = with_txn!(node, ctx, |t| table::add_column(t, &name, &c).await);
+    let (s, version) = with_txn!(worker, ctx, |t| table::add_column(t, &name, &c).await);
     Ok(Reply::new(api::CreatedTable { table: s.to_api(), version }))
 }
 
-async fn drop_column(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, Path(p): PathMap) -> Result<J> {
+async fn drop_column(
+    State(worker): State<Arc<Worker>>,
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+) -> Result<J> {
     let name = param(&p, "t")?.to_string();
     let col = param(&p, "c")?.to_string();
-    let (s, v) = with_txn!(node, ctx, |t| table::drop_column(t, &name, &col).await);
+    let (s, v) = with_txn!(worker, ctx, |t| table::drop_column(t, &name, &col).await);
     let mut out = s.to_json();
     out["version"] = json!(v);
     Ok(axum::Json(out))
 }
 
 async fn add_index(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     Req(i): Req<api::AddIndex>,
 ) -> Result<Reply<api::AddIndex>> {
     ctx.require_write()?;
     let name = param(&p, "t")?.to_string();
-    let opts = table::Backfill { batch_rows: node.cfg.index_backfill_batch_rows, ..Default::default() };
+    let opts = table::Backfill { batch_rows: worker.cfg.index_backfill_batch_rows, ..Default::default() };
     let (s, version) = table::add_index(&ctx.db, &name, &i, opts).await?;
     Ok(Reply::new(api::CreatedTable { table: s.to_api(), version }))
 }
 
-async fn drop_index(State(node): State<Arc<Node>>, Extension(ctx): Extension<DbCtx>, Path(p): PathMap) -> Result<J> {
+async fn drop_index(
+    State(worker): State<Arc<Worker>>,
+    Extension(ctx): Extension<DbCtx>,
+    Path(p): PathMap,
+) -> Result<J> {
     let name = param(&p, "t")?.to_string();
     let idx = param(&p, "i")?.to_string();
-    let (s, v) = with_txn!(node, ctx, |t| table::drop_index(t, &name, &idx).await);
+    let (s, v) = with_txn!(worker, ctx, |t| table::drop_index(t, &name, &idx).await);
     let mut out = s.to_json();
     out["version"] = json!(v);
     Ok(axum::Json(out))
@@ -870,7 +875,7 @@ struct InsertBody {
 }
 
 async fn insert_rows(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<InsertBody>,
@@ -890,7 +895,7 @@ async fn insert_rows(
     }
     let mode = if b.upsert { InsertMode::Upsert } else { InsertMode::Insert };
     let db = ctx.db.clone();
-    let (n, v) = with_txn!(node, ctx, |t| {
+    let (n, v) = with_txn!(worker, ctx, |t| {
         let blobs = BlobResolver { db: &db };
         let ttl = ops::expiry(b.ttl_ms)?;
         for r in &rows {
@@ -978,7 +983,7 @@ struct UpdateBody {
 }
 
 async fn update_row(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<UpdateBody>,
@@ -987,7 +992,7 @@ async fn update_row(
     let db = ctx.db.clone();
     let (pk, selection) = (ops::parse_option(&b.pk)?, ops::parse_option(&b.selection)?);
     let rows = target(&pk, &selection, b.limit)?;
-    let (out, v) = with_txn!(node, ctx, |t| {
+    let (out, v) = with_txn!(worker, ctx, |t| {
         let blobs = BlobResolver { db: &db };
         let e = ops::row_expiry(b.ttl_ms)?;
         match rows {
@@ -1014,14 +1019,14 @@ struct DeleteBody {
 }
 
 async fn delete_row(
-    State(node): State<Arc<Node>>,
+    State(worker): State<Arc<Worker>>,
     Extension(ctx): Extension<DbCtx>,
     Path(p): PathMap,
     JsonBody(b): JsonBody<DeleteBody>,
 ) -> Result<J> {
     let name = param(&p, "t")?.to_string();
     let rows = target(&b.pk, &b.selection, b.limit)?;
-    let (out, v) = with_txn!(node, ctx, |t| match rows {
+    let (out, v) = with_txn!(worker, ctx, |t| match rows {
         Rows::One(pk) => table::delete(t, &name, pk).await.map(|found| json!({"found": found})),
         Rows::Where(sel, limit) => table::delete_where(t, &name, sel, limit).await.map(|n| json!({"count": n})),
     });

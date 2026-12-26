@@ -180,8 +180,9 @@ impl Cluster {
     }
 
     fn lease_holder(&self, db_id: &str) -> usize {
-        let holder = self.nodes.iter().find_map(|n| n.engine.db(db_id).lease_holder()).expect("a lease holder");
-        self.nodes.iter().position(|n| n.id == holder).expect("the lease holder is a node")
+        let holder = self.nodes.iter().find_map(|n| n.lease_holder(db_id)).expect("a lease holder");
+        let node_id = cluster::node_id_of(&holder);
+        self.nodes.iter().position(|n| n.id == node_id).expect("the lease holder is a node")
     }
 
     /// Returns the rendezvous home node of `db_id` in the membership view of node `i`.
@@ -437,7 +438,7 @@ impl LateCommit {
             };
             eprintln!("  t={:>6} ms {:<22} {} {:<13} {}", a.at_ms, format!("{:?}", a.probe), a.status, mark, a.detail);
         }
-        let holder = self.c.nodes[self.holder].engine.db(&self.db_id).lease_holder();
+        let holder = self.c.nodes[self.holder].lease_holder(&self.db_id);
         eprintln!("{path}: holder n{}, other n{}; lease holder now {holder:?}", self.holder, self.other);
         if let (Some(f), Some(last)) = (first_new, went_back.last()) {
             let first = &self.answers[f];

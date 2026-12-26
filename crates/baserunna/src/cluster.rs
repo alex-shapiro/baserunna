@@ -20,6 +20,13 @@ pub const FORWARD_TO_HEADER: &str = "x-baserunna-forward-to";
 /// Commit deadline for a forwarded request, in cluster milliseconds.
 pub const DEADLINE_HEADER: &str = "x-baserunna-deadline-ms";
 
+/// Extracts the node ID prefix from a lease holder identity.
+///
+/// Worker lease identities have the form `{node_id}/{worker_suffix}`. Returns a bare node ID unchanged.
+pub fn node_id_of(holder: &str) -> &str {
+    holder.split_once('/').map_or(holder, |(node, _)| node)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportError {
     pub message: String,

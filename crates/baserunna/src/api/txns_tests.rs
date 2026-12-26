@@ -131,7 +131,9 @@ fn expired_transaction_returns_abort_reason() {
         w.create_db(0, &token, "a").await;
         let id = begin(&w, &token, "a").await.json()["txn_id"].as_str().unwrap().to_string();
         tokio::time::sleep(Duration::from_millis(w.node(0).cfg.txn_idle_ms)).await;
-        w.node(0).txns.expire();
+        for worker in w.node(0).workers() {
+            worker.txns.expire();
+        }
         let r = ops(&w, &token, "a", &id, get_op()).await;
         assert_eq!(r["error"]["code"], "txn_not_found", "{r}");
         assert!(r["error"]["message"].as_str().unwrap().contains("idle timeout"), "{r}");
@@ -193,15 +195,16 @@ fn concurrent_transaction_growth_is_bounded_by_memory_budget() {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
         let db_id = w.create_db(0, &token, "a").await;
-        let node = w.node(0);
-        let db = node.engine.db(&db_id);
+        let owner = w.node(0).db_owner(&db_id).await.unwrap().unwrap();
+        let worker = w.node(0).worker(&owner).unwrap();
+        let db = worker.engine.db(&db_id);
         db.open(true).await.unwrap();
         let mut open = Vec::new();
         for i in 0..20 {
             let t = db.begin(Isolation::Snapshot, Consistency::Strong).await.unwrap();
-            open.push(Some(node.txns.open(format!("t{i}"), "a", &db_id, t, Default::default()).unwrap()));
+            open.push(Some(worker.txns.open(format!("t{i}"), "a", &db_id, t, Default::default()).unwrap()));
         }
-        let (memory, mut peak, mut rejected) = (&node.engine.shared.memory, 0, 0);
+        let (memory, mut peak, mut rejected) = (&worker.engine.shared.memory, 0, 0);
         for k in 0..120 {
             for g in open.iter_mut() {
                 let Some(t) = g.as_mut() else { continue };

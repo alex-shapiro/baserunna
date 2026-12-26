@@ -189,6 +189,11 @@ async fn run() -> Result<(), String> {
     let listener =
         tokio::net::TcpListener::bind(&listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     baserunna_util::info!("listening on {listen} (store {store_url})");
+    if node.process_workers().is_some() {
+        baserunna_util::warn!(
+            "process worker mode active: cache and memory budgets apply per owner, and idle workers stay running until shutdown"
+        );
+    }
     let n2 = node.clone();
     let stopping = async move {
         stop_signal().await;

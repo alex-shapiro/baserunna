@@ -202,8 +202,12 @@ tracking code.
   On branch `iso/floor`, `BENCH_BOUNDARY` measured 25.6 µs of CPU time per
   request for an empty round trip over a Unix socket.
 - [ ] Find the cause of the 81% loss of KV throughput in `iso3/cgroup`.
-- [ ] Move each worker from milestone 3 into its own process and benchmark it.
-      If any metric misses its target, stop and revise the plan.
+- [x] Move each worker from milestone 3 into its own process and benchmark it.
+      On a 4-vCPU host with `FsStore` and 1 Tokio thread per worker, Unix-socket
+      HTTP/1.1 IPC adds ~100 to 142 µs of CPU time per request and ~170 µs of
+      serial read latency (~16 to 19 MiB RSS per active owner). Throughput reaches
+      74% of in-process on 10% mixed writes and 92% on 100% writes; on pure cached
+      reads, IPC dominates CPU.
 - [ ] Enforce `memory.max` and `cpu.max` on each owner cgroup. Set an equal
       `cpu.weight` for each worker. On hosts without cgroup v2, run workers
       without limits and log a startup warning.

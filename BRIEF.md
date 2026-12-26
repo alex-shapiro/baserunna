@@ -83,3 +83,12 @@ Estimated net size: roughly 750–950 lines of production code plus 250–350 li
 - Rejected (Design 5b): `crates/baserunna/tests/lint.rs` explicitly forbids `tokio::sync::watch`.
 - Rejected (Design 5f): Merging `worker_request_context` into `request_context` couples `Node` metrics/logging to `Worker` for ~10 lines saved.
 - Rejected as out of scope (Bug 4 + Design 4b, recorded in `TODO.md`): Cross-process `/v1/admin/metrics` histogram bucket aggregation belongs with idle worker eviction; `BASERUNNA_WORKERS` defaults to `in-process` until both land.
+
+## 4. Review Triage (Round 2)
+
+- Accepted (Correctness Bug 1): Pass `draining` and `waits_ended` in `WorkerStartConfig` and re-check both under `running.lock()` upon worker insertion so cold workers spawned during `SIGTERM` or `drain()` do not stall graceful shutdown.
+- Accepted (Design 1): Stop an owner's worker process on `delete_account` and `delete_org`, log a startup warning when `BASERUNNA_WORKERS=process` is enabled, and document `BASERUNNA_WORKERS` and `BASERUNNA_WORKER_THREADS` in `SPEC.md`.
+- Accepted (Design 2): Scope `lease_cache` entries by `(owner_id, holder)` so `mark_dead` evicts only the affected owner's entries.
+- Accepted (Design 4 + Symbol Audit): Delete `ProcessWorkerTransport`, replace `HttpWorkerHost`'s per-DB `remote_homes` set with a `has_peers` `AtomicBool`, narrow internal symbols, and remove dead fields.
+- Accepted (Design 5): Record benchmark results in `ISOLATION_PLAN.md`.
+- Rejected (Design 3): Splitting `worker_process.rs` into two files and adding an opaque JSON config callback before the crate split adds churn without user value.

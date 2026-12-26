@@ -710,6 +710,14 @@ impl ProcessWorkers {
         released
     }
 
+    /// Stops the running worker process for `owner_id`, if any.
+    pub(crate) fn stop_worker(&self, owner_id: &str) {
+        let worker = self.running.lock().remove(owner_id);
+        if let Some(w) = worker {
+            self.mark_dead(owner_id, &w);
+        }
+    }
+
     /// Stops all worker processes and removes the runtime socket directory immediately.
     pub(crate) fn stop(&self) {
         let workers: Vec<Arc<RunningWorker>> = {

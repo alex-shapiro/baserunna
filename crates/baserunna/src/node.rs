@@ -1283,9 +1283,13 @@ impl Node {
         loop {
             let cmd = MetaCmd::DeleteOrg { org_id: org_id.to_string(), actor: principal.user.id.clone() };
             if !self.run_meta_as::<Batch>(cmd).await?.more {
-                return Ok(());
+                break;
             }
         }
+        if let Some(pw) = self.process_workers.get() {
+            pw.stop_worker(org_id);
+        }
+        Ok(())
     }
 
     /// Deletes the signed-in user's account, credentials, memberships, and personal databases.
@@ -1308,6 +1312,9 @@ impl Node {
             if !deletion.more {
                 break;
             }
+        }
+        if let Some(pw) = self.process_workers.get() {
+            pw.stop_worker(&user.id);
         }
         self.forget_user(&user.id);
         Ok(())

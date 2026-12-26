@@ -1560,10 +1560,10 @@ requests to finish, leaves the membership table, and releases its database
 leases without acquiring new ones. [`DEPLOYING.md`](DEPLOYING.md) covers TLS,
 load balancers, the container image, and bucket setup.
 
-`fs:` is for single-node development only. Compare-and-swap is serialized
-within one process, so the store takes an exclusive lock on `<dir>/.lock`,
-and a second process (or a second store in the same process) fails to open
-the directory.
+`fs:` is for single-host development and testing. Processes on the same host
+can open the same directory. Each conditional write takes a short exclusive
+file lock on `<dir>/.lock` to serialize compare-and-swap writes across threads
+and processes.
 
 ## 13. Deterministic simulation testing (DST)
 

@@ -262,6 +262,13 @@ impl RunningWorker {
     }
 }
 
+#[derive(Clone)]
+struct LeaseCacheEntry {
+    owner_id: String,
+    open: bool,
+    holder: String,
+}
+
 /// Manages per-owner child worker processes for a [`Node`].
 pub struct ProcessWorkers {
     cfg: ProcessWorkersConfig,
@@ -273,8 +280,7 @@ pub struct ProcessWorkers {
     stopping: AtomicBool,
     running: Mutex<BTreeMap<String, Arc<RunningWorker>>>,
     start_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Cached `(owner_id, lease_holder)` by database ID for active worker processes.
-    lease_cache: TtlCache<String, (String, String)>,
+    lease_cache: TtlCache<String, LeaseCacheEntry>,
     host_shutdown: Arc<Latch>,
 }
 
@@ -340,7 +346,7 @@ impl ProcessWorkers {
         if g.get(owner_id).is_some_and(|cur| Arc::ptr_eq(cur, dead)) {
             g.remove(owner_id);
         }
-        self.lease_cache.retain(|_, (owner, _)| owner != owner_id);
+        self.lease_cache.retain(|_, e| e.owner_id != owner_id);
     }
 
     /// Streams an HTTP request to `owner_id`'s child worker process over its Unix socket.
@@ -555,8 +561,10 @@ impl ProcessWorkers {
 
     /// Queries whether `db_id` is open and its active lease holder on `owner_id`'s worker.
     pub(crate) async fn lease_holder(&self, owner_id: &str, db_id: &str, open_if_cold: bool) -> (bool, Option<String>) {
-        if let Some((_, holder)) = self.lease_cache.get(db_id) {
-            return (true, (!holder.is_empty()).then_some(holder));
+        if let Some(entry) = self.lease_cache.get(db_id)
+            && (entry.open || !open_if_cold)
+        {
+            return (entry.open, (!entry.holder.is_empty()).then_some(entry.holder));
         }
         let worker = if open_if_cold {
             let Ok(w) = self.ensure_worker(owner_id).await else { return (false, None) };
@@ -588,24 +596,26 @@ impl ProcessWorkers {
         }
         let open = j["open"].as_bool().unwrap_or(false);
         let holder = j["holder"].as_str().map(str::to_string);
-        if open {
-            self.lease_cache.store(
-                db_id.to_string(),
-                Some((owner_id.to_string(), holder.clone().unwrap_or_default())),
-                tokio::time::Instant::now(),
-            );
-        }
+        self.lease_cache.store(
+            db_id.to_string(),
+            Some(LeaseCacheEntry { owner_id: owner_id.to_string(), open, holder: holder.clone().unwrap_or_default() }),
+            tokio::time::Instant::now(),
+        );
         (open, holder)
     }
 
     /// Returns the cached lease holder for `db_id` without issuing any IPC.
     pub(crate) fn cached_lease_holder(&self, db_id: &str) -> Option<String> {
-        self.lease_cache.get(db_id).map(|(_, h)| h).filter(|h| !h.is_empty())
+        self.lease_cache.get(db_id).filter(|e| e.open && !e.holder.is_empty()).map(|e| e.holder)
     }
 
     /// Records the latest lease holder reported by a worker response for `db_id`.
     pub(crate) fn record_lease(&self, owner_id: &str, db_id: &str, holder: String) {
-        self.lease_cache.store(db_id.to_string(), Some((owner_id.to_string(), holder)), tokio::time::Instant::now());
+        self.lease_cache.store(
+            db_id.to_string(),
+            Some(LeaseCacheEntry { owner_id: owner_id.to_string(), open: true, holder }),
+            tokio::time::Instant::now(),
+        );
     }
 
     /// Invalidates any cached lease holder entry for `db_id`.

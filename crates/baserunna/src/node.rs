@@ -290,7 +290,7 @@ pub struct Node {
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
     raw_store: DynStore,
-    pub(crate) queries: Arc<Queries>,
+    pub queries: Arc<Queries>,
     pub services: Services,
     members: Mutex<Vec<NodeRecord>>,
     members_refreshed_on_demand: Mutex<Option<Instant>>,
@@ -414,11 +414,6 @@ impl Node {
         self.workers.lock().values().cloned().collect()
     }
 
-    /// Returns the active worker that currently has `db_id` open, if any.
-    pub fn worker_for_open_db(&self, db_id: &str) -> Option<Arc<Worker>> {
-        self.workers().into_iter().find(|w| w.engine.db_if_open(db_id).is_some())
-    }
-
     /// Returns the transport used to forward requests to local owner workers.
     pub fn worker_transport(&self) -> &Arc<dyn Transport> {
         self.worker_transport.get().expect("worker transport is set at start")
@@ -462,11 +457,8 @@ impl Node {
         Ok(meta::get_db(&mut t, db_id).await?.is_some())
     }
 
-    /// Resolves the owner ID of `db_id` from active workers or a strong system database read.
+    /// Resolves the owner ID of `db_id` from a strong system database read.
     pub async fn db_owner(&self, db_id: &str) -> Result<Option<String>> {
-        if let Some(w) = self.worker_for_open_db(db_id) {
-            return Ok(Some(w.owner_id.clone()));
-        }
         let mut t = self.sys_read_strong().await?;
         Ok(meta::get_db(&mut t, db_id).await?.map(|r| r.owner_id))
     }
@@ -481,52 +473,39 @@ impl Node {
         Ok(Some(org.ok_or_else(|| Error::internal(format!("database owner {owner_id} is missing")))?.name))
     }
 
-    /// Checks via the owner's worker whether `rec`'s manifest is marked deleted.
-    pub async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
-        let body = serde_json::to_vec(rec).map_err(|e| Error::internal(e.to_string()))?;
-        let req = Request::post("/internal/v1/worker/is-deleted")
+    async fn call_worker_json<T: serde::Serialize>(&self, owner_id: &str, path: &str, body: &T) -> Result<Json> {
+        let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(e.to_string()))?;
+        let req = Request::post(path)
             .header("content-type", "application/json")
-            .body(Body::from(body))
-            .map_err(|e| Error::internal(e.to_string()))?;
-        let resp = self
-            .worker_transport()
-            .call(&rec.owner_id, req)
-            .await
-            .map_err(|e| Error::unavailable(format!("worker call failed: {}", e.message)))?;
-        let status = resp.status();
-        let bytes = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?
-            .to_bytes();
-        let j: Json = serde_json::from_slice(&bytes).unwrap_or(Json::Null);
-        if !status.is_success() {
-            return Err(crate::api::error_from_json(status.as_u16(), &j));
-        }
-        Ok(j["deleted"].as_bool().unwrap_or(false))
-    }
-
-    /// Marks `db_id`'s manifest deleted and forgets its handle in `owner_id`'s worker.
-    async fn mark_db_deleted_in_worker(&self, owner_id: &str, db_id: &str) -> Result<()> {
-        let body = serde_json::to_vec(&json!({"db": db_id})).map_err(|e| Error::internal(e.to_string()))?;
-        let req = Request::post("/internal/v1/worker/mark-deleted")
-            .header("content-type", "application/json")
-            .body(Body::from(body))
+            .body(Body::from(bytes))
             .map_err(|e| Error::internal(e.to_string()))?;
         let resp = self
             .worker_transport()
             .call(owner_id, req)
             .await
             .map_err(|e| Error::unavailable(format!("worker call failed: {}", e.message)))?;
-        if resp.status().is_success() {
-            return Ok(());
-        }
         let status = resp.status();
-        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        let out = http_body_util::BodyExt::collect(resp.into_body())
             .await
             .map_err(|e| Error::internal(e.to_string()))?
             .to_bytes();
-        let j: Json = serde_json::from_slice(&bytes).unwrap_or(Json::Null);
-        Err(crate::api::error_from_json(status.as_u16(), &j))
+        let j: Json = serde_json::from_slice(&out).unwrap_or(Json::Null);
+        if !status.is_success() {
+            return Err(crate::api::error_from_json(status.as_u16(), &j));
+        }
+        Ok(j)
+    }
+
+    /// Checks via the owner's worker whether `rec`'s manifest is marked deleted.
+    pub async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
+        let j = self.call_worker_json(&rec.owner_id, "/internal/v1/worker/is-deleted", rec).await?;
+        Ok(j["deleted"].as_bool().unwrap_or(false))
+    }
+
+    /// Marks `db_id`'s manifest deleted and forgets its handle in `owner_id`'s worker.
+    async fn mark_db_deleted_in_worker(&self, owner_id: &str, db_id: &str) -> Result<()> {
+        let _ = self.call_worker_json(owner_id, "/internal/v1/worker/mark-deleted", &json!({"db": db_id})).await?;
+        Ok(())
     }
 
     /// Returns the address of the rendezvous home node for `db` if the home node is a remote peer.

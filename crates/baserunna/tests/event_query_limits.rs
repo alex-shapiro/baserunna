@@ -300,8 +300,7 @@ fn transactional_event_queries_take_query_slots() {
         let tasks = spawn_posts(&w, &t, "/v1/dbs/d/txn", vec![txn_query_body("ev", &q); 2 * slots]);
         let mut most_running = 0;
         while !tasks.iter().all(|t| t.is_finished()) {
-            let running: usize = w.node(0).workers().iter().map(|w| w.queries.running_count()).sum();
-            most_running = most_running.max(running);
+            most_running = most_running.max(w.node(0).queries.running_count());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let out = join_posts(tasks).await;
@@ -429,12 +428,9 @@ async fn long_string_query_peak(w: &mut World, token: &str, days: usize) -> usiz
     w.store.set_latency_ms(STORE_LATENCY_MS);
     let q = json!({"from": BLOB_DAYS_FROM_MS, "to": BLOB_DAYS_FROM_MS + days as i64 * DAY_MS,
         "aggregates": {"u": {"fn": "uniq", "of": {"col": "s"}}}});
-    let worker_cache = |w: &World| {
-        w.node(0).workers().iter().map(|w| w.engine.shared.cache.stats().bytes).sum::<usize>()
-    };
-    let cache_before = worker_cache(w);
+    let cache_before = w.node(0).engine.shared.cache.stats().bytes;
     let (out, peak) = concurrent_posts(w, token, "/v1/dbs/d/events/blobs/rows/query", vec![q.to_string()]).await;
-    let cache_growth = worker_cache(w).saturating_sub(cache_before);
+    let cache_growth = w.node(0).engine.shared.cache.stats().bytes.saturating_sub(cache_before);
     let query_peak = peak.saturating_sub(cache_growth);
     let limit = w.node(0).cfg.query_limits.max_memory_bytes;
     let stats = &out[0].body["stats"];

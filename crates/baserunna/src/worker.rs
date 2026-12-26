@@ -237,8 +237,12 @@ impl Worker {
                 };
                 let call = w.host.upgrade().and_then(|host| {
                     let addr = host.peer_home_addr(&db)?;
-                    let req =
-                        host.internal_request("/internal/v1/notice", &json!({"db": db, "version": version})).ok()?;
+                    let req = host
+                        .internal_request(
+                            "/internal/v1/notice",
+                            &json!({"owner_id": w.owner_id, "db": db, "version": version}),
+                        )
+                        .ok()?;
                     Some(host.services.transport.call(&addr, req))
                 });
                 drop(w);
@@ -281,6 +285,7 @@ impl Worker {
                 Some((addr, holder)) => {
                     baserunna_util::probe::hit(baserunna_util::probe::Probe::BindForwarded);
                     let body = crate::api::ForwardedBind {
+                        owner_id: self.owner_id.clone(),
                         db: db.id.clone(),
                         bind: baserunna_api::b64::encode(&bind.encode()),
                     };

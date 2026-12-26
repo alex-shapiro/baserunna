@@ -622,7 +622,9 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                     }
                 }
             }
-            let allow_redirect = can_forward && !tried_peer && !long_poll && !read_route && holder.is_none();
+            let lease_known = open_db.as_ref().is_some_and(|d| d.leased_view().is_some())
+                || holder.as_deref().is_some_and(|h| crate::cluster::node_id_of(h) != node.id);
+            let allow_redirect = can_forward && !tried_peer && !long_poll && !read_route && !lease_known;
             let saved = if matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::DELETE) {
                 Some((req.method().clone(), req.uri().clone(), req.version(), req.headers().clone(), Bytes::new()))
             } else if allow_redirect && is_small_request(&req) {
@@ -1314,21 +1316,22 @@ async fn close_if_body_unread(req: Request, next: Next) -> Response {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CommitNotice {
+    owner_id: String,
     db: String,
     version: u64,
 }
 
-/// Routes `POST /internal/v1/notice` to the owner worker that currently has `n.db` open.
+/// Routes `POST /internal/v1/notice` to the owner worker if it is running.
 async fn commit_notice(State(node): State<Arc<Node>>, body: Bytes) -> Response {
     let Ok(n) = serde_json::from_slice::<CommitNotice>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Some(worker) = node.worker_for_open_db(&n.db)
+    if node.worker_if_running(&n.owner_id).is_some()
         && let Ok(req) = Request::post("/internal/v1/notice")
             .header("content-type", "application/json")
             .body(Body::from(body))
     {
-        let _ = node.worker_transport().call(&worker.owner_id, req).await;
+        let _ = node.worker_transport().call(&n.owner_id, req).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1346,15 +1349,19 @@ struct DbIdBody {
     db: String,
 }
 
-/// Routes `POST /internal/v1/events/bind` to the owner worker for the target database.
+#[derive(serde::Deserialize)]
+struct OwnerBody {
+    owner_id: String,
+}
+
+/// Routes `POST /internal/v1/events/bind` to the owner worker.
 async fn server_internal_bind(State(node): State<Arc<Node>>, body: Bytes) -> Result<Response> {
-    let target: DbIdBody = serde_json::from_slice(&body).map_err(|e| Error::invalid(format!("invalid bind: {e}")))?;
-    let owner_id = node.db_owner(&target.db).await?.ok_or_else(|| Error::not_found("database not found"))?;
+    let target: OwnerBody = serde_json::from_slice(&body).map_err(|e| Error::invalid(format!("invalid bind: {e}")))?;
     let req = Request::post("/internal/v1/events/bind")
         .header("content-type", "application/json")
         .body(Body::from(body))
         .map_err(|e| Error::internal(e.to_string()))?;
-    node.worker_transport().call(&owner_id, req).await.map_err(|te| Error::Unavailable {
+    node.worker_transport().call(&target.owner_id, req).await.map_err(|te| Error::Unavailable {
         message: format!("owner worker unavailable: {}", te.message),
         retry_after_ms: Some(100),
         outcome_unknown: te.maybe_delivered,

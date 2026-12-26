@@ -336,6 +336,7 @@ async fn delete_rows(
 /// Request body for `POST /internal/v1/events/bind`.
 #[derive(serde::Serialize, Deserialize)]
 pub(crate) struct ForwardedBind {
+    pub owner_id: String,
     pub db: String,
     /// Base64-encoded [`baserunna_storage::engine::events::Bind`].
     pub bind: String,

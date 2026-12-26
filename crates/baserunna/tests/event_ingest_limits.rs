@@ -144,18 +144,11 @@ impl GaugeSampler {
         let task = tokio::spawn(async move {
             let mut m = GaugeMaxima { min_compaction_permits: usize::MAX, ..GaugeMaxima::default() };
             while !stopped.load(Relaxed) {
-                let workers = node.workers();
-                let mem: usize =
-                    node.engine.shared.memory.used() + workers.iter().map(|w| w.engine.shared.memory.used()).sum::<usize>();
-                let maint: usize = workers.iter().map(|w| w.maintainer.active()).sum();
-                let permits = workers
-                    .iter()
-                    .map(|w| w.engine.shared.compaction_slots.available_permits())
-                    .min()
-                    .unwrap_or_else(|| node.engine.shared.compaction_slots.available_permits());
-                m.memory_gate_bytes = m.memory_gate_bytes.max(mem);
+                let maint: usize = node.workers().iter().map(|w| w.maintainer.active()).sum();
+                m.memory_gate_bytes = m.memory_gate_bytes.max(node.engine.shared.memory.used());
                 m.active_maintenance = m.active_maintenance.max(maint);
-                m.min_compaction_permits = m.min_compaction_permits.min(permits);
+                m.min_compaction_permits =
+                    m.min_compaction_permits.min(node.engine.shared.compaction_slots.available_permits());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             m

@@ -171,10 +171,9 @@ fn transactions_are_bounded_by_memory_budget_and_can_finish() {
     run_paused(async {
         let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
-        let db_id = w.create_db(0, &token, "a").await;
+        w.create_db(0, &token, "a").await;
         let (open, rejected) = fill_memory(&w, &token, "a").await;
-        let worker = w.node(0).worker_for_open_db(&db_id).expect("worker");
-        let memory = &worker.engine.shared.memory;
+        let memory = &w.node(0).engine.shared.memory;
         assert!(memory.used() <= memory.limit() + growth_slack(&w), "{} of {}", memory.used(), memory.limit());
         let rejected = rejected.expect("growing past the budget did not fail");
         let r = commit(&w, &token, "a", &rejected).await;

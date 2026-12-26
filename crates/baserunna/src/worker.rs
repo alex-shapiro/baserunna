@@ -29,33 +29,33 @@ pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 /// Internal response header set if the worker finds a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
-/// Internal response header carrying the database's active lease holder identity, if any.
-pub const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
+/// Internal response header with the active lease holder identity for the database, if any.
+pub(crate) const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
 
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Worker-relevant subset of [`NodeConfig`], excluding server secrets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkerConfig {
-    pub index_backfill_batch_rows: usize,
-    pub json_value_max: u64,
-    pub max_json_body: usize,
-    pub txn_idle_ms: u64,
-    pub txn_max_ms: u64,
-    pub txns_per_user: usize,
-    pub db_idle_evict_ms: u64,
-    pub txn_retries: u32,
-    pub watch_poll_ms: u64,
-    pub engine: EngineConfig,
-    pub event_insert_buffer_ms: u64,
-    pub event_insert_buffer_bytes: usize,
-    pub query_limits: baserunna_storage::events::exec::Limits,
-    pub query_concurrency: usize,
+pub(crate) struct WorkerConfig {
+    pub(crate) index_backfill_batch_rows: usize,
+    pub(crate) json_value_max: u64,
+    pub(crate) max_json_body: usize,
+    pub(crate) txn_idle_ms: u64,
+    pub(crate) txn_max_ms: u64,
+    pub(crate) txns_per_user: usize,
+    pub(crate) db_idle_evict_ms: u64,
+    pub(crate) txn_retries: u32,
+    pub(crate) watch_poll_ms: u64,
+    pub(crate) engine: EngineConfig,
+    pub(crate) event_insert_buffer_ms: u64,
+    pub(crate) event_insert_buffer_bytes: usize,
+    pub(crate) query_limits: baserunna_storage::events::exec::Limits,
+    pub(crate) query_concurrency: usize,
 }
 
 impl WorkerConfig {
-    pub fn from_node(cfg: &NodeConfig) -> WorkerConfig {
+    pub(crate) fn from_node(cfg: &NodeConfig) -> WorkerConfig {
         WorkerConfig {
             index_backfill_batch_rows: cfg.index_backfill_batch_rows,
             json_value_max: cfg.json_value_max,
@@ -74,7 +74,7 @@ impl WorkerConfig {
         }
     }
 
-    pub fn txn_limits(&self) -> TxnLimits {
+    fn txn_limits(&self) -> TxnLimits {
         TxnLimits {
             per_user: self.txns_per_user,
             idle: Duration::from_millis(self.txn_idle_ms),
@@ -88,13 +88,13 @@ pub(crate) trait WorkerHost: Send + Sync + 'static {
     /// Returns true if `db_id` exists in the system database using a strong read.
     fn db_exists(&self, db_id: String) -> BoxFut<'static, Result<bool>>;
 
-    /// Records whether `db` currently has a remote rendezvous home peer.
-    fn note_remote_home(&self, _db: &str, _remote: bool) {}
+    /// Updates whether the parent node has live peer nodes in the cluster.
+    fn set_has_peers(&self, _has_peers: bool) {}
 
-    /// Returns true if commits on `db` may need a notice forwarded to a remote home peer.
+    /// Returns true if commits on `db` may need a notice sent to a remote home peer.
     fn may_have_remote_home(&self, db: &str) -> bool;
 
-    /// Forwards a best-effort commit notice to the rendezvous home peer if another node owns `db`.
+    /// Sends a best-effort commit notice to the rendezvous home peer if another node owns `db`.
     fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()>;
 
     /// Forwards a staged event bind to peer `holder`.
@@ -174,7 +174,7 @@ pub struct WorkerContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_home: bool,
+    pub has_peers: bool,
 }
 
 impl WorkerContext {
@@ -201,7 +201,7 @@ pub struct Worker {
     /// Unique lease identity `{node_id}/{suffix}` for this worker.
     pub id: String,
     pub owner_id: String,
-    pub cfg: WorkerConfig,
+    pub(crate) cfg: WorkerConfig,
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
     pub txns: Arc<OpenTxns>,
@@ -351,9 +351,9 @@ impl Worker {
         self.engine.shared.time_ms()
     }
 
-    /// Records whether `db` currently has a remote rendezvous home peer.
-    pub(crate) fn note_remote_home(&self, db: &str, remote: bool) {
-        self.host.note_remote_home(db, remote);
+    /// Updates whether the parent node has live peer nodes in the cluster.
+    pub(crate) fn set_has_peers(&self, has_peers: bool) {
+        self.host.set_has_peers(has_peers);
     }
 
     /// Opens the engine handle for `rec`, creating its manifest only after a strong existence check.
@@ -636,7 +636,7 @@ mod tests {
                 rec: DbRecord { id: db_id, owner_id: owner, name: "d".into(), created_at: 0 },
                 access: Access { role: baserunna_util::access::Role::Owner, read_only_key: false },
                 org_name: None,
-                remote_home: false,
+                has_peers: false,
             }
             .encode_header()
             .unwrap();

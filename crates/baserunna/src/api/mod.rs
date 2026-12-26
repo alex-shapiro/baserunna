@@ -564,7 +564,7 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                 rec: rec.clone(),
                 access,
                 org_name,
-                remote_home: node.peer_home_addr(&rec.id).is_some(),
+                has_peers: node.has_live_peers(),
             };
             req.headers_mut().remove(http::header::AUTHORIZATION);
             req.headers_mut().remove(http::header::COOKIE);
@@ -585,7 +585,7 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                 if r.status() == StatusCode::SERVICE_UNAVAILABLE {
                     pw.forget_lease(&rec.id);
                 } else if let Some(holder) = lease_hdr.and_then(|v| v.to_str().ok().map(str::to_string)) {
-                    pw.record_lease(&rec.id, holder);
+                    pw.record_lease(&rec.owner_id, &rec.id, holder);
                 }
             }
             let db_gone = r.headers_mut().remove(WORKER_DB_GONE_HEADER).is_some();
@@ -674,7 +674,7 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
         if wctx.rec.owner_id != worker.owner_id {
             return Err(Error::internal("worker received request for another owner"));
         }
-        worker.note_remote_home(&wctx.rec.id, wctx.remote_home);
+        worker.set_has_peers(wctx.has_peers);
         let deadline = crate::node::current_deadline().unwrap_or_else(|| {
             Deadline::new(request_deadline(worker.now_ms(), worker.cfg.engine.commit_timeout_ms, req.headers()))
         });

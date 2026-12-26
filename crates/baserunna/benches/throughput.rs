@@ -188,10 +188,7 @@ async fn bench(threads: usize) {
         t0.elapsed().as_secs_f64()
     );
 
-    let worker_pids: Vec<u32> = node
-        .process_workers()
-        .map(|pw| pw.running_pids().into_iter().map(|(_, _, pid)| pid).collect())
-        .unwrap_or_default();
+    let worker_pids: Vec<u32> = node.process_workers().map(|pw| pw.running_pids()).unwrap_or_default();
 
     store.set_latency_ms(latency);
     let before = store.total();

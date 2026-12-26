@@ -168,7 +168,6 @@ async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 struct LiveServer {
     node: Arc<Node>,
-    addr: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -184,7 +183,7 @@ impl LiveServer {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        LiveServer { node, addr, task }
+        LiveServer { node, task }
     }
 
     async fn shutdown(self) -> Vec<String> {
@@ -566,7 +565,6 @@ async fn cluster_forwarding_cold_home_notices_and_event_bind() {
     assert!(j["version"].as_u64().unwrap() > cur_v);
     assert!(elapsed < Duration::from_secs(3), "commit notice did not wake long-poll promptly ({elapsed:?})");
 
-    let _ = home2.addr;
     home2.shutdown().await;
     non_home_srv.shutdown().await;
 }

@@ -9,7 +9,7 @@ use crate::meta::{
     UserDeletion,
 };
 use crate::worker::{Worker, WorkerTransport};
-use crate::worker_process::{ProcessWorkerTransport, ProcessWorkers, ProcessWorkersConfig};
+use crate::worker_process::{ProcessWorkers, ProcessWorkersConfig};
 use axum::body::Body;
 use baserunna_storage::engine::{Consistency, Engine, EngineConfig, Isolation, Txn};
 use baserunna_storage::queries::Queries;
@@ -433,7 +433,7 @@ impl Node {
         req: Request<Body>,
     ) -> BoxFut<'static, std::result::Result<http::Response<Body>, cluster::TransportError>> {
         match self.process_workers.get() {
-            Some(pw) => ProcessWorkerTransport { pool: pw.clone() }.call(owner_id, req),
+            Some(pw) => pw.call(owner_id, req),
             None => self.worker_transport.call(owner_id, req),
         }
     }
@@ -469,6 +469,11 @@ impl Node {
     pub async fn db_owner(&self, db_id: &str) -> Result<Option<String>> {
         let mut t = self.sys_read_strong().await?;
         Ok(meta::get_db(&mut t, db_id).await?.map(|r| r.owner_id))
+    }
+
+    /// Returns true if this node knows of at least one live peer node.
+    pub(crate) fn has_live_peers(&self) -> bool {
+        self.live_members().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr)
     }
 
     /// Returns the address of the rendezvous home node for `db` if the home node is a remote peer.

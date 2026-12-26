@@ -1,7 +1,7 @@
 //! Out-of-process owner workers communicating over local Unix domain sockets.
 
 use crate::api::ForwardedBind;
-use crate::cluster::{Transport, TransportError};
+use crate::cluster::TransportError;
 use crate::meta::DbRecord;
 use crate::node::Node;
 use crate::worker::{NOTICE_TIMEOUT, Worker, WorkerConfig, WorkerHost};
@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -85,17 +85,16 @@ pub struct ProcessWorkersConfig {
 
 /// JSON configuration written as one line to a child worker's stdin on startup.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkerStartConfig {
-    pub node_id: String,
-    pub owner_id: String,
-    pub worker_id: String,
-    pub socket_path: PathBuf,
-    pub host_socket_path: PathBuf,
-    pub store_url: String,
-    pub disk_cache: Option<(PathBuf, u64)>,
-    pub clock_seed: Option<(u64, u64)>,
-    pub worker_threads: usize,
-    pub cfg: WorkerConfig,
+struct WorkerStartConfig {
+    owner_id: String,
+    worker_id: String,
+    socket_path: PathBuf,
+    host_socket_path: PathBuf,
+    store_url: String,
+    disk_cache: Option<(PathBuf, u64)>,
+    clock_seed: Option<(u64, u64)>,
+    worker_threads: usize,
+    cfg: WorkerConfig,
 }
 
 /// Opens an object store from a `BASERUNNA_STORE` URL.
@@ -248,8 +247,8 @@ async fn read_json_response(resp: Response<Body>) -> Result<(http::StatusCode, J
 }
 
 struct RunningWorker {
+    owner_id: String,
     authority: http::uri::Authority,
-    worker_id: String,
     pid: u32,
     stdin: Mutex<Option<ChildStdin>>,
     exited: Latch,
@@ -272,7 +271,8 @@ pub struct ProcessWorkers {
     stopping: AtomicBool,
     running: Mutex<BTreeMap<String, Arc<RunningWorker>>>,
     start_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    lease_cache: TtlCache<String, String>,
+    /// Cached `(owner_id, lease_holder)` by database ID for active worker processes.
+    lease_cache: TtlCache<String, (String, String)>,
     host_shutdown: Arc<Latch>,
 }
 
@@ -320,14 +320,9 @@ impl ProcessWorkers {
         self.running.lock().values().filter(|w| !w.exited.is_set()).count()
     }
 
-    /// Returns all currently running `(owner_id, worker_id, pid)` tuples.
-    pub fn running_pids(&self) -> Vec<(String, String, u32)> {
-        self.running
-            .lock()
-            .iter()
-            .filter(|(_, w)| !w.exited.is_set())
-            .map(|(owner, w)| (owner.clone(), w.worker_id.clone(), w.pid))
-            .collect()
+    /// Returns the OS PIDs of all currently running worker processes.
+    pub fn running_pids(&self) -> Vec<u32> {
+        self.running.lock().values().filter(|w| !w.exited.is_set()).map(|w| w.pid).collect()
     }
 
     /// Returns the runtime directory holding Unix sockets for this node.
@@ -342,7 +337,34 @@ impl ProcessWorkers {
         if g.get(owner_id).is_some_and(|cur| Arc::ptr_eq(cur, dead)) {
             g.remove(owner_id);
         }
-        self.lease_cache.retain(|_, _| false);
+        self.lease_cache.retain(|_, (owner, _)| owner != owner_id);
+    }
+
+    /// Streams an HTTP request to `owner_id`'s child worker process over its Unix socket.
+    pub(crate) fn call(
+        self: &Arc<Self>,
+        owner_id: &str,
+        mut req: Request<Body>,
+    ) -> BoxFut<'static, std::result::Result<Response<Body>, TransportError>> {
+        req.extensions_mut().clear();
+        let target = match self.running.lock().get(owner_id).filter(|w| !w.exited.is_set()).cloned() {
+            Some(worker) => Ok(worker),
+            None => Err(owner_id.to_string()),
+        };
+        let pool = self.clone();
+        Box::pin(async move {
+            let worker = match target {
+                Ok(w) => w,
+                Err(owner) => pool.ensure_worker(&owner).await?,
+            };
+            let resp = pool.client.call(&worker.authority, req).await;
+            if let Err(te) = &resp
+                && !te.maybe_delivered
+            {
+                pool.mark_dead(&worker.owner_id, &worker);
+            }
+            resp
+        })
     }
 
     async fn ensure_worker(&self, owner_id: &str) -> std::result::Result<Arc<RunningWorker>, TransportError> {
@@ -395,9 +417,8 @@ impl ProcessWorkers {
         let clock_seed =
             node.engine.shared.clock.snapshot(Duration::from_millis(node.cfg.engine.clock_sync_max_age_ms));
         let start_cfg = WorkerStartConfig {
-            node_id: node.id.clone(),
             owner_id: owner_id.to_string(),
-            worker_id: worker_id.clone(),
+            worker_id,
             socket_path: socket_path.clone(),
             host_socket_path: self.host_socket_path.clone(),
             store_url: self.cfg.store_url.clone(),
@@ -408,8 +429,13 @@ impl ProcessWorkers {
         };
         let (mut child, stdin) = self.spawn_child(&start_cfg).await?;
         let pid = child.id().unwrap_or(0);
-        let worker =
-            Arc::new(RunningWorker { authority, worker_id, pid, stdin: Mutex::new(Some(stdin)), exited: Latch::new() });
+        let worker = Arc::new(RunningWorker {
+            owner_id: owner_id.to_string(),
+            authority,
+            pid,
+            stdin: Mutex::new(Some(stdin)),
+            exited: Latch::new(),
+        });
         {
             let mut g = self.running.lock();
             if self.stopping.load(Ordering::SeqCst) {
@@ -510,8 +536,8 @@ impl ProcessWorkers {
 
     /// Queries whether `db_id` is open and its active lease holder on `owner_id`'s worker.
     pub(crate) async fn lease_holder(&self, owner_id: &str, db_id: &str, open_if_cold: bool) -> (bool, Option<String>) {
-        if let Some(cached) = self.lease_cache.get(db_id) {
-            return (true, (!cached.is_empty()).then_some(cached));
+        if let Some((_, holder)) = self.lease_cache.get(db_id) {
+            return (true, (!holder.is_empty()).then_some(holder));
         }
         let worker = if open_if_cold {
             let Ok(w) = self.ensure_worker(owner_id).await else { return (false, None) };
@@ -546,7 +572,7 @@ impl ProcessWorkers {
         if open {
             self.lease_cache.store(
                 db_id.to_string(),
-                Some(holder.clone().unwrap_or_default()),
+                Some((owner_id.to_string(), holder.clone().unwrap_or_default())),
                 tokio::time::Instant::now(),
             );
         }
@@ -555,12 +581,12 @@ impl ProcessWorkers {
 
     /// Returns the cached lease holder for `db_id` without issuing any IPC.
     pub(crate) fn cached_lease_holder(&self, db_id: &str) -> Option<String> {
-        self.lease_cache.get(db_id).filter(|h| !h.is_empty())
+        self.lease_cache.get(db_id).map(|(_, h)| h).filter(|h| !h.is_empty())
     }
 
     /// Records the latest lease holder reported by a worker response for `db_id`.
-    pub(crate) fn record_lease(&self, db_id: &str, holder: String) {
-        self.lease_cache.store(db_id.to_string(), Some(holder), tokio::time::Instant::now());
+    pub(crate) fn record_lease(&self, owner_id: &str, db_id: &str, holder: String) {
+        self.lease_cache.store(db_id.to_string(), Some((owner_id.to_string(), holder)), tokio::time::Instant::now());
     }
 
     /// Invalidates any cached lease holder entry for `db_id`.
@@ -688,51 +714,11 @@ impl Drop for ProcessWorkers {
     }
 }
 
-/// [`Transport`] that streams HTTP requests to per-owner child worker processes over Unix sockets.
-pub struct ProcessWorkerTransport {
-    pub(crate) pool: Arc<ProcessWorkers>,
-}
-
-impl Transport for ProcessWorkerTransport {
-    fn call(
-        &self,
-        owner_id: &str,
-        mut req: Request<Body>,
-    ) -> BoxFut<'static, std::result::Result<Response<Body>, TransportError>> {
-        req.extensions_mut().clear();
-        let target = match self.pool.running.lock().get(owner_id).filter(|w| !w.exited.is_set()).cloned() {
-            Some(worker) => Ok(worker),
-            None => Err(owner_id.to_string()),
-        };
-        let pool = self.pool.clone();
-        Box::pin(async move {
-            let (worker, owner) = match target {
-                Ok(w) => (w, None),
-                Err(owner) => (pool.ensure_worker(&owner).await?, Some(owner)),
-            };
-            let resp = pool.client.call(&worker.authority, req).await;
-            if let Err(te) = &resp
-                && !te.maybe_delivered
-            {
-                if let Some(owner) = owner {
-                    pool.mark_dead(&owner, &worker);
-                } else {
-                    worker.exited.trigger();
-                    worker.close_stdin();
-                    pool.lease_cache.retain(|_, _| false);
-                }
-            }
-            resp
-        })
-    }
-}
-
 /// [`WorkerHost`] implementation used inside a child worker process to call back to its parent server.
 struct HttpWorkerHost {
     client: UnixHttpClient,
     host_authority: http::uri::Authority,
-    has_remote_homes: AtomicBool,
-    remote_homes: Mutex<BTreeSet<String>>,
+    has_peers: AtomicBool,
 }
 
 impl HttpWorkerHost {
@@ -748,12 +734,7 @@ impl HttpWorkerHost {
         let host_authority: http::uri::Authority = format!("{stem}.local")
             .parse()
             .map_err(|e: http::uri::InvalidUri| Error::internal(format!("invalid host authority: {e}")))?;
-        Ok(HttpWorkerHost {
-            client: UnixHttpClient::new(dir),
-            host_authority,
-            has_remote_homes: AtomicBool::new(false),
-            remote_homes: Mutex::new(BTreeSet::new()),
-        })
+        Ok(HttpWorkerHost { client: UnixHttpClient::new(dir), host_authority, has_peers: AtomicBool::new(false) })
     }
 }
 
@@ -773,24 +754,12 @@ impl WorkerHost for HttpWorkerHost {
         })
     }
 
-    fn note_remote_home(&self, db: &str, remote: bool) {
-        if !remote && !self.has_remote_homes.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut g = self.remote_homes.lock();
-        if remote {
-            g.insert(db.to_string());
-            self.has_remote_homes.store(true, Ordering::Release);
-        } else {
-            g.remove(db);
-            if g.is_empty() {
-                self.has_remote_homes.store(false, Ordering::Release);
-            }
-        }
+    fn set_has_peers(&self, has_peers: bool) {
+        self.has_peers.store(has_peers, Ordering::Relaxed);
     }
 
-    fn may_have_remote_home(&self, db: &str) -> bool {
-        self.has_remote_homes.load(Ordering::Acquire) && self.remote_homes.lock().contains(db)
+    fn may_have_remote_home(&self, _db: &str) -> bool {
+        self.has_peers.load(Ordering::Relaxed)
     }
 
     fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()> {

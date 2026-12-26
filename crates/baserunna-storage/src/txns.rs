@@ -166,23 +166,13 @@ impl OpenTxns {
         true
     }
 
-    fn other_user_txns(&self, user_id: &str) -> usize {
-        let Some(peers) = self.peers.get() else { return 0 };
-        peers()
-            .into_iter()
-            .filter(|p| !std::ptr::eq(Arc::as_ptr(p), self))
-            .map(|p| p.open.lock().values().filter(|t| t.user_id == user_id).count())
-            .sum()
-    }
-
     pub fn admit_begin(&self, user_id: &str, db_id: &str) -> Result<()> {
-        let other = self.other_user_txns(user_id);
-        self.check_per_user(&self.open.lock(), user_id, other)?;
+        self.check_per_user(&self.open.lock(), user_id)?;
         self.admit(user_id, db_id)
     }
 
-    fn check_per_user(&self, open: &DetHashMap<String, Arc<OpenTxn>>, user_id: &str, other: usize) -> Result<()> {
-        if open.values().filter(|t| t.user_id == user_id).count() + other < self.limits.per_user {
+    fn check_per_user(&self, open: &DetHashMap<String, Arc<OpenTxn>>, user_id: &str) -> Result<()> {
+        if open.values().filter(|t| t.user_id == user_id).count() < self.limits.per_user {
             return Ok(());
         }
         Err(Error::RateLimited {
@@ -217,9 +207,8 @@ impl OpenTxns {
             txn: Arc::new(tokio::sync::Mutex::new(Some(txn))),
         });
         let guard = open.txn.clone().try_lock_owned().map_err(|_| Error::internal("a new transaction is in use"))?;
-        let other = self.other_user_txns(user_id);
         let mut g = self.open.lock();
-        self.check_per_user(&g, user_id, other)?;
+        self.check_per_user(&g, user_id)?;
         g.insert(id, open.clone());
         Ok(TxnGuard { txns: self, open, guard, finished: false })
     }

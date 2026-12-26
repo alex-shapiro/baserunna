@@ -40,6 +40,7 @@ pub struct SharedResources {
     pub compaction_slots: Arc<Semaphore>,
     pub clock: Arc<clock::StoreClock>,
     pub memory: Arc<memory::Memory>,
+    pub metrics: Arc<crate::metrics::StoreMetrics>,
     access_seq: Arc<std::sync::atomic::AtomicU64>,
     unload_failed_at: Arc<Mutex<Option<tokio::time::Instant>>>,
     reclaim_hook: Arc<std::sync::OnceLock<ReclaimHook>>,
@@ -52,6 +53,7 @@ impl SharedResources {
             compaction_slots: Arc::new(Semaphore::new(cfg.compaction_concurrency.max(1))),
             clock: Arc::new(clock::StoreClock::new()),
             memory: Arc::new(memory::Memory::new(cfg.memory_bytes)),
+            metrics: Arc::new(crate::metrics::StoreMetrics::default()),
             access_seq: Arc::new(0.into()),
             unload_failed_at: Arc::new(Mutex::new(None)),
             reclaim_hook: Arc::new(std::sync::OnceLock::new()),
@@ -324,10 +326,9 @@ impl Engine {
         node_id: String,
         resources: SharedResources,
     ) -> Arc<Engine> {
-        let metrics = Arc::new(crate::metrics::StoreMetrics::default());
         let shared = Arc::new(Shared {
-            store: Arc::new(crate::timing::TimedStore { inner: store, metrics: metrics.clone() }),
-            metrics,
+            store: Arc::new(crate::timing::TimedStore { inner: store, metrics: resources.metrics.clone() }),
+            metrics: resources.metrics,
             cache: resources.cache,
             compaction_slots: resources.compaction_slots,
             cfg,
@@ -359,6 +360,7 @@ impl Engine {
             compaction_slots: self.shared.compaction_slots.clone(),
             clock: self.shared.clock.clone(),
             memory: self.shared.memory.clone(),
+            metrics: self.shared.metrics.clone(),
             access_seq: self.shared.access_seq.clone(),
             unload_failed_at: self.shared.unload_failed_at.clone(),
             reclaim_hook: self.shared.reclaim_hook.clone(),

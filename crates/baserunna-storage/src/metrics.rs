@@ -86,15 +86,6 @@ impl Histogram {
         }
     }
 
-    fn add_from(&self, other: &Histogram) {
-        for (dst, src) in self.buckets.iter().zip(&other.buckets) {
-            dst.fetch_add(src.load(Relaxed), Relaxed);
-        }
-        self.count.fetch_add(other.count.load(Relaxed), Relaxed);
-        self.sum_us.fetch_add(other.sum_us.load(Relaxed), Relaxed);
-        self.max_us.fetch_max(other.max_us.load(Relaxed), Relaxed);
-    }
-
     fn reset(&self) {
         for b in &self.buckets {
             b.store(0, Relaxed);
@@ -146,24 +137,6 @@ impl StoreMetrics {
             txns_per_batch: (self.batch_txns.load(Relaxed) as f64 / batches * 10.0).round() / 10.0,
             max_txns_per_batch: self.batch_txns_max.load(Relaxed),
         };
-    }
-
-    /// Aggregates `metrics` and sets the combined object store and commit metrics in `out`.
-    pub fn fill_all<'a>(metrics: impl IntoIterator<Item = &'a StoreMetrics>, out: &mut api::Metrics) {
-        let combined = StoreMetrics::default();
-        for m in metrics {
-            for class in ObjectClass::ALL {
-                for op in StoreOp::ALL {
-                    let (ci, oi) = (class as usize, op as usize);
-                    combined.store[ci][oi].add_from(&m.store[ci][oi]);
-                    combined.store_errors[ci][oi].fetch_add(m.store_errors[ci][oi].load(Relaxed), Relaxed);
-                }
-            }
-            combined.commits.add_from(&m.commits);
-            combined.batch_txns.fetch_add(m.batch_txns.load(Relaxed), Relaxed);
-            combined.batch_txns_max.fetch_max(m.batch_txns_max.load(Relaxed), Relaxed);
-        }
-        combined.fill(out);
     }
 
     pub fn reset(&self) {

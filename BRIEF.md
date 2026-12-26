@@ -66,3 +66,11 @@ The smallest change that solves the problem adds `Worker` and `WorkerTransport`,
 - Design Q5 #1 (unused fields in `WorkerPrincipal`): **Accepted** — verified by grep; replace `WorkerPrincipal` with `user_id: String` in `WorkerContext`.
 - Design #3 (replace `Weak<Node>` with `WorkerHost` trait and serialize timing/deadline/logging across headers): **Rejected** — adds speculative abstraction and header duplication before the crate split and process split, and replacing `db_exists` with `may_create` breaks first writes to newly created DBs resolved via non-strong reads.
 - Design #4 (buffer small writes in `db_proxy` for transparent stale-name re-resolution): **Rejected** — buffering writes undermines request body streaming for a rare delete-and-recreate race; retryable `503` (`outcome_unknown: false`) is safe.
+
+## 4. Review Triage (Round 2)
+
+- Correctness #1 (cold home node executes `BeginTxn` or `PUT` locally without checking storage for an active peer lease -> `404 txn_not_found` and orphan blobs): **Accepted** — verified step-by-step in code; return `x-baserunna-lease-holder` before running handlers when a foreign lease is discovered, forward small cold requests transparently from `db_proxy`, and return retryable `503` before reading large streamed bodies.
+- Design #1 (hot paths scan all workers in `db_proxy` and `other_user_txns`): **Accepted** — verified in code; add `O(1)` `worker_if_running` lookup in `db_proxy`, delete `other_user_txns`, and snapshot `self.workers()` in `worker_for_open_db`.
+- Design #2 (per-worker `StoreMetrics` wastes ~18 KiB/worker and loses metrics on idle stop): **Accepted** — share `StoreMetrics` in `SharedResources` and delete `Histogram::add_from`, `StoreMetrics::fill_all`, and the `api/account.rs` loops.
+- Design #3 (`db_proxy_routes()` duplicates routes without a parity test): **Accepted** — add a server-vs-worker route parity check in `tests/openapi.rs`.
+- Design Q5 cleanups (redundant `Node::waits_ended` and `Node::stopped` flags): **Accepted** — delete both redundant flags.

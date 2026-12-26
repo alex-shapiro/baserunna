@@ -89,7 +89,7 @@ impl Worker {
             id.clone(),
             node.engine.shared_resources(),
         );
-        if node.waits_ended() {
+        if node.engine.shared.waits_ended() {
             engine.end_waits();
         }
         let queries = node.queries.clone();

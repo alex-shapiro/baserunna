@@ -311,9 +311,7 @@ pub struct Node {
     pub metrics: baserunna_storage::metrics::ServerMetrics,
     hash_slots: tokio::sync::Semaphore,
     draining: AtomicBool,
-    waits_ended: AtomicBool,
     stopping: AtomicBool,
-    stopped: AtomicBool,
     workers: Mutex<BTreeMap<String, Arc<Worker>>>,
     worker_transport: OnceLock<Arc<dyn Transport>>,
     me: Weak<Node>,
@@ -368,9 +366,7 @@ impl Node {
             metrics: Default::default(),
             hash_slots: tokio::sync::Semaphore::new(cfg.limits.hash_concurrency.max(1)),
             draining: AtomicBool::new(false),
-            waits_ended: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             worker_transport: OnceLock::new(),
             me: me.clone(),
@@ -399,13 +395,18 @@ impl Node {
         if let Some(w) = workers.get(owner_id) {
             return Some(w.clone());
         }
-        if self.stopping.load(Ordering::SeqCst) || self.stopped.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst) {
             return None;
         }
         let me = self.me.upgrade()?;
         let w = Worker::start(&me, owner_id.to_string());
         workers.insert(owner_id.to_string(), w.clone());
         Some(w)
+    }
+
+    /// Returns the active worker for `owner_id` without starting a new worker.
+    pub fn worker_if_running(&self, owner_id: &str) -> Option<Arc<Worker>> {
+        self.workers.lock().get(owner_id).cloned()
     }
 
     /// Returns all active workers on this node in deterministic owner-ID order.
@@ -415,7 +416,7 @@ impl Node {
 
     /// Returns the active worker that currently has `db_id` open, if any.
     pub fn worker_for_open_db(&self, db_id: &str) -> Option<Arc<Worker>> {
-        self.workers.lock().values().find(|w| w.engine.db_if_open(db_id).is_some()).cloned()
+        self.workers().into_iter().find(|w| w.engine.db_if_open(db_id).is_some())
     }
 
     /// Returns the transport used to forward requests to local owner workers.
@@ -660,9 +661,9 @@ impl Node {
     ///
     /// Use [`Node::shutdown`] to leave the cluster and release leases before stopping.
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
         let workers: Vec<Arc<Worker>> = {
             let mut g = self.workers.lock();
+            self.stopping.store(true, Ordering::SeqCst);
             std::mem::take(&mut *g).into_values().collect()
         };
         for w in workers {
@@ -690,14 +691,9 @@ impl Node {
         self.draining.load(Ordering::SeqCst)
     }
 
-    pub fn waits_ended(&self) -> bool {
-        self.waits_ended.load(Ordering::SeqCst)
-    }
-
     /// Wakes all active `wait_ms` long polls and causes future waits on this node to return
     /// immediately. Call after the server stops accepting new connections during shutdown.
     pub fn end_waits(&self) {
-        self.waits_ended.store(true, Ordering::SeqCst);
         self.engine.end_waits();
         for w in self.workers() {
             w.engine.end_waits();

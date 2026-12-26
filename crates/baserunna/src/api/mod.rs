@@ -478,7 +478,13 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
             && !events::served_locally(req.method(), req.uri().path())
             && !baserunna_util::buggify::fault(0.02)
         {
-            let holder = (!is_long_poll(&req)).then(|| node.lease_holder(&rec.id)).flatten();
+            let holder = (!is_long_poll(&req))
+                .then(|| {
+                    node.worker_if_running(&rec.owner_id)
+                        .and_then(|w| w.engine.db_if_open(&rec.id))
+                        .and_then(|d| d.lease_holder())
+                })
+                .flatten();
             if let Some((target, addr)) = node.peer_target(&rec.id, holder.as_deref()).await {
                 let small = req.method() == http::Method::GET
                     || req.method() == http::Method::DELETE

@@ -16,16 +16,13 @@ use crate::cluster::{
 };
 use crate::meta::DbRecord;
 use crate::node::{Deadline, Meter, Node, Principal};
-use crate::worker::{
-    WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, WORKER_FORWARDED_TO_HEADER, WORKER_ROUTE_HEADER, Worker,
-    WorkerContext, WorkerPrincipal,
-};
+use crate::worker::{WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, Worker, WorkerContext};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{delete, get, post};
 use baserunna_api::{self as api, Body as _, Endpoint};
 use baserunna_storage::engine::{Committed, Consistency, Db, Txn};
 use baserunna_storage::ops::PARSED_JSON_MAX_BYTES;
@@ -314,7 +311,7 @@ async fn tag_client(State(node): State<Arc<Node>>, mut req: Request, next: Next)
 /// Context for database-scoped routes inside an owner worker.
 #[derive(Clone)]
 pub struct DbCtx {
-    pub principal: WorkerPrincipal,
+    pub user_id: String,
     pub rec: DbRecord,
     pub access: Access,
     pub org_name: Option<String>,
@@ -331,10 +328,6 @@ impl DbCtx {
 /// Response extension recording the peer node that handled a forwarded request.
 #[derive(Clone)]
 struct ForwardedTo(String);
-
-/// Response extension carrying the route template matched by a worker router.
-#[derive(Clone)]
-struct MatchedRoute(String);
 
 /// Computes the request commit deadline, capped at `commit_timeout_ms` from now.
 fn request_deadline(now_ms: u64, commit_timeout_ms: u64, headers: &HeaderMap) -> tokio::time::Instant {
@@ -426,18 +419,12 @@ fn is_long_poll(req: &Request) -> bool {
     !long_poll_wait(req).is_zero()
 }
 
-struct WorkerReply {
-    resp: Response,
-    was_forwarded: bool,
-    db_gone: bool,
-}
-
 async fn send_to_worker(
     node: &Node,
     mut req: Request,
     ctx: &WorkerContext,
     deadline: &Deadline,
-) -> Result<WorkerReply> {
+) -> Result<(Response, bool)> {
     let ctx_header = ctx.encode_header()?;
     req.headers_mut().insert(WORKER_CONTEXT_HEADER, ctx_header);
     if !req.headers().contains_key(DEADLINE_HEADER) {
@@ -453,22 +440,13 @@ async fn send_to_worker(
             retry_after_ms: Some(100),
             outcome_unknown: te.maybe_delivered,
         })?;
-    if let Some(route) = resp.headers_mut().remove(WORKER_ROUTE_HEADER).and_then(|v| v.to_str().ok().map(str::to_string))
-    {
-        resp.extensions_mut().insert(MatchedRoute(route));
-    }
-    let forwarded_to =
-        resp.headers_mut().remove(WORKER_FORWARDED_TO_HEADER).and_then(|v| v.to_str().ok().map(str::to_string));
-    let was_forwarded = forwarded_to.is_some();
-    if let Some(target) = forwarded_to {
-        resp.extensions_mut().insert(ForwardedTo(target));
-    }
     let db_gone = resp.headers_mut().remove(WORKER_DB_GONE_HEADER).is_some();
-    Ok(WorkerReply { resp, was_forwarded, db_gone })
+    Ok((resp, db_gone))
 }
 
-/// Authenticates database-scoped requests on the node server and forwards them to the owner's
-/// in-process worker over [`crate::cluster::Transport`], streaming request and response bodies.
+/// Authenticates database-scoped requests on the node server, forwards them to a peer node if
+/// another node owns the route, and otherwise streams them to the owner's worker over
+/// [`crate::cluster::Transport`].
 async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
     let res: Result<Response> = async {
         let deadline = crate::node::current_deadline().unwrap_or_else(|| {
@@ -493,23 +471,105 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
         } else {
             node.resolve_db(&principal, &name).await?
         };
-        let org_name = if is_get_db { node.org_name_for(&rec.owner_id).await? } else { None };
         // Remove any untrusted client copy of the internal worker context header.
         req.headers_mut().remove(WORKER_CONTEXT_HEADER);
+        let hops = hops(req.headers());
+        if hops < 2
+            && !events::served_locally(req.method(), req.uri().path())
+            && !baserunna_util::buggify::fault(0.02)
+        {
+            let holder = (!is_long_poll(&req)).then(|| node.lease_holder(&rec.id)).flatten();
+            if let Some((target, addr)) = node.peer_target(&rec.id, holder.as_deref()).await {
+                let small = req.method() == http::Method::GET
+                    || req.method() == http::Method::DELETE
+                    || req
+                        .headers()
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|n| n <= BUFFER_FORWARD_MAX);
+                if small {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, BUFFER_FORWARD_MAX as usize)
+                        .await
+                        .map_err(|e| Error::invalid(format!("could not read body: {e}")))?;
+                    let mut fwd = http::Request::builder()
+                        .method(parts.method.clone())
+                        .uri(parts.uri.clone())
+                        .version(parts.version)
+                        .body(Body::from(bytes.clone()))
+                        .map_err(|e| Error::internal(e.to_string()))?;
+                    *fwd.headers_mut() = parts.headers.clone();
+                    fwd.headers_mut().insert(HOPS_HEADER, HeaderValue::from(hops + 1));
+                    tag_forward(&node, &mut fwd, &target, deadline.instant());
+                    let idempotent = parts.method == http::Method::GET || parts.method == http::Method::HEAD;
+                    match node.services.transport.call(&addr, fwd).await {
+                        Ok(resp) if resp.headers().contains_key(STALE_TARGET_HEADER) => {
+                            node.mark_suspect(&target);
+                            req = Request::from_parts(parts, Body::from(bytes));
+                        }
+                        Ok(resp) => return Ok(forwarded(resp, target)),
+                        Err(te) if te.maybe_delivered && !idempotent => {
+                            probe::hit(Probe::ForwardAmbiguous);
+                            return Err(Error::Unavailable {
+                                message: format!("forwarding to {target} failed: {}", te.message),
+                                retry_after_ms: Some(1000),
+                                outcome_unknown: true,
+                            });
+                        }
+                        Err(_) => {
+                            probe::hit(Probe::ForwardFailedHandledLocally);
+                            node.mark_suspect(&target);
+                            req = Request::from_parts(parts, Body::from(bytes));
+                        }
+                    }
+                } else {
+                    let mut fwd = clone_parts(&req)
+                        .body(std::mem::take(req.body_mut()))
+                        .map_err(|e| Error::internal(e.to_string()))?;
+                    fwd.headers_mut().insert(HOPS_HEADER, HeaderValue::from(hops + 1));
+                    tag_forward(&node, &mut fwd, &target, deadline.instant());
+                    return match node.services.transport.call(&addr, fwd).await {
+                        // A streamed request body cannot be replayed locally after the target rejects it.
+                        Ok(resp) if resp.headers().contains_key(STALE_TARGET_HEADER) => {
+                            node.mark_suspect(&target);
+                            Err(Error::Unavailable {
+                                message: format!("{target} restarted; retry"),
+                                retry_after_ms: Some(100),
+                                outcome_unknown: false,
+                            })
+                        }
+                        Ok(resp) => Ok(forwarded(resp, target)),
+                        Err(te) => {
+                            if te.maybe_delivered {
+                                probe::hit(Probe::ForwardAmbiguous);
+                            }
+                            node.mark_suspect(&target);
+                            Err(Error::Unavailable {
+                                message: format!("forwarding to {target} failed: {}", te.message),
+                                retry_after_ms: Some(1000),
+                                outcome_unknown: te.maybe_delivered,
+                            })
+                        }
+                    };
+                }
+            }
+        }
+        let org_name = if is_get_db { node.org_name_for(&rec.owner_id).await? } else { None };
         let empty_parts = matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::DELETE)
             .then(|| (req.method().clone(), req.uri().clone(), req.version(), req.headers().clone()));
         let wctx = WorkerContext {
-            principal: WorkerPrincipal::from(&principal),
+            user_id: principal.user.id.clone(),
             rec: rec.clone(),
             access,
             org_name,
         };
-        let mut reply = send_to_worker(&node, req, &wctx, &deadline).await?;
-        if reply.db_gone && !name.starts_with("id:") {
+        let (mut resp, db_gone) = send_to_worker(&node, req, &wctx, &deadline).await?;
+        if db_gone && !name.starts_with("id:") {
             match node.resolve_db_strong(&principal, &name).await {
                 Err(Error::NotFound(_)) => {
                     node.forget_db_name(&rec.owner_id, &rec.name);
-                    return Ok(reply.resp);
+                    return Ok(resp);
                 }
                 Err(e) => return Err(e),
                 Ok((fresh, _)) if fresh.id == rec.id => {
@@ -521,7 +581,7 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                         Ok(_) | Err(Error::NotFound(_)) => node.forget_db_name(&rec.owner_id, &rec.name),
                         Err(e) => return Err(e),
                     }
-                    return Ok(reply.resp);
+                    return Ok(resp);
                 }
                 Ok((fresh, fresh_access)) => {
                     probe::hit(Probe::NameResolvedAgain);
@@ -539,12 +599,12 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                             .map_err(|e| Error::internal(e.to_string()))?;
                         *retry.headers_mut() = headers;
                         let retry_ctx = WorkerContext {
-                            principal: WorkerPrincipal::from(&principal),
+                            user_id: principal.user.id.clone(),
                             rec: rec.clone(),
                             access,
                             org_name,
                         };
-                        reply = send_to_worker(&node, retry, &retry_ctx, &deadline).await?;
+                        (resp, _) = send_to_worker(&node, retry, &retry_ctx, &deadline).await?;
                     } else {
                         return Err(Error::Unavailable {
                             message: "database was replaced; retry".into(),
@@ -555,51 +615,39 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                 }
             }
         }
-        if is_delete_db && reply.resp.status().is_success() {
-            if !reply.was_forwarded {
-                node.env.crash_point().await;
-                // Ignore `NotFound` if a concurrent repair already removed the metadata record after the manifest was marked deleted.
-                match node
-                    .run_meta(crate::meta::MetaCmd::DeleteDb {
-                        id: rec.id.clone(),
-                        actor: principal.user.id.clone(),
-                    })
-                    .await
-                {
-                    Ok(_) | Err(Error::NotFound(_)) => {}
-                    Err(e) => {
-                        return Err(Error::Unavailable {
-                            message: e.message(),
-                            retry_after_ms: None,
-                            outcome_unknown: true,
-                        });
-                    }
+        if is_delete_db && resp.status().is_success() {
+            node.env.crash_point().await;
+            // Ignore `NotFound` if a concurrent repair already removed the metadata record after the manifest was marked deleted.
+            match node
+                .run_meta(crate::meta::MetaCmd::DeleteDb {
+                    id: rec.id.clone(),
+                    actor: principal.user.id.clone(),
+                })
+                .await
+            {
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(e) => {
+                    return Err(Error::Unavailable {
+                        message: e.message(),
+                        retry_after_ms: None,
+                        outcome_unknown: true,
+                    });
                 }
             }
             node.forget_db_name(&rec.owner_id, &rec.name);
         }
-        if reply.resp.status() == StatusCode::NOT_FOUND {
+        if resp.status() == StatusCode::NOT_FOUND {
             node.forget_db_name(&rec.owner_id, &rec.name);
         }
-        Ok(reply.resp)
+        Ok(resp)
     }
     .await;
     res.unwrap_or_else(|e| e.into_response())
 }
 
-/// Decodes worker context, routes to a peer node when needed, opens the database in the worker's
-/// `Engine`, and runs the matched handler.
+/// Decodes worker context, opens the database in the worker's `Engine`, and runs the matched handler.
 async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, next: Next) -> Response {
     let arrived = tokio::time::Instant::now();
-    let matched_route = req.extensions().get::<MatchedPath>().map(|p| p.as_str().to_string());
-    let attach_route = |mut resp: Response| {
-        if let Some(ref r) = matched_route
-            && let Ok(v) = HeaderValue::from_str(r)
-        {
-            resp.headers_mut().insert(WORKER_ROUTE_HEADER, v);
-        }
-        resp
-    };
     let res: Result<Response> = baserunna_storage::engine::db::invoked_at(arrived, async {
         let wctx = WorkerContext::decode_header(req.headers())?;
         req.headers_mut().remove(WORKER_CONTEXT_HEADER);
@@ -609,86 +657,6 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
         let deadline = crate::node::current_deadline().unwrap_or_else(|| {
             Deadline::new(request_deadline(worker.now_ms(), worker.cfg.engine.commit_timeout_ms, req.headers()))
         });
-        let hops = hops(req.headers());
-        if hops < 2
-            && !events::served_locally(req.method(), req.uri().path())
-            && let Some((target, addr)) = worker.route(&wctx.rec.id, is_long_poll(&req)).await
-            && let Some(host) = worker.host()
-        {
-            let small = req.method() == http::Method::GET
-                || req.method() == http::Method::DELETE
-                || req
-                    .headers()
-                    .get(http::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .is_some_and(|n| n <= BUFFER_FORWARD_MAX);
-            if small {
-                let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, BUFFER_FORWARD_MAX as usize)
-                    .await
-                    .map_err(|e| Error::invalid(format!("could not read body: {e}")))?;
-                let mut fwd = http::Request::builder()
-                    .method(parts.method.clone())
-                    .uri(parts.uri.clone())
-                    .version(parts.version)
-                    .body(Body::from(bytes.clone()))
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                *fwd.headers_mut() = parts.headers.clone();
-                fwd.headers_mut().insert(HOPS_HEADER, HeaderValue::from(hops + 1));
-                tag_forward(&host, &mut fwd, &target, deadline.instant());
-                let idempotent = parts.method == http::Method::GET || parts.method == http::Method::HEAD;
-                match host.services.transport.call(&addr, fwd).await {
-                    Ok(resp) if resp.headers().contains_key(STALE_TARGET_HEADER) => {
-                        host.mark_suspect(&target);
-                        req = Request::from_parts(parts, Body::from(bytes));
-                    }
-                    Ok(resp) => return Ok(forwarded(resp, target)),
-                    Err(te) if te.maybe_delivered && !idempotent => {
-                        probe::hit(Probe::ForwardAmbiguous);
-                        return Err(Error::Unavailable {
-                            message: format!("forwarding to {target} failed: {}", te.message),
-                            retry_after_ms: Some(1000),
-                            outcome_unknown: true,
-                        });
-                    }
-                    Err(_) => {
-                        probe::hit(Probe::ForwardFailedHandledLocally);
-                        host.mark_suspect(&target);
-                        req = Request::from_parts(parts, Body::from(bytes));
-                    }
-                }
-            } else {
-                let mut fwd = clone_parts(&req)
-                    .body(std::mem::take(req.body_mut()))
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                fwd.headers_mut().insert(HOPS_HEADER, HeaderValue::from(hops + 1));
-                tag_forward(&host, &mut fwd, &target, deadline.instant());
-                return match host.services.transport.call(&addr, fwd).await {
-                    // A streamed request body cannot be replayed locally after the target rejects it.
-                    Ok(resp) if resp.headers().contains_key(STALE_TARGET_HEADER) => {
-                        host.mark_suspect(&target);
-                        Err(Error::Unavailable {
-                            message: format!("{target} restarted; retry"),
-                            retry_after_ms: Some(100),
-                            outcome_unknown: false,
-                        })
-                    }
-                    Ok(resp) => Ok(forwarded(resp, target)),
-                    Err(te) => {
-                        if te.maybe_delivered {
-                            probe::hit(Probe::ForwardAmbiguous);
-                        }
-                        host.mark_suspect(&target);
-                        Err(Error::Unavailable {
-                            message: format!("forwarding to {target} failed: {}", te.message),
-                            retry_after_ms: Some(1000),
-                            outcome_unknown: te.maybe_delivered,
-                        })
-                    }
-                };
-            }
-        }
         // Verify that the database manifest is not deleted.
         let read_only = matches!(*req.method(), http::Method::GET | http::Method::HEAD);
         let staleness = match events::is_query(req.method(), req.uri().path()) {
@@ -719,7 +687,7 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
             }
         };
         req.extensions_mut().insert(DbCtx {
-            principal: wctx.principal,
+            user_id: wctx.user_id,
             rec: wctx.rec,
             access: wctx.access,
             org_name: wctx.org_name,
@@ -729,13 +697,10 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
         Ok(next.run(req).await)
     })
     .await;
-    attach_route(res.unwrap_or_else(|e| e.into_response()))
+    res.unwrap_or_else(|e| e.into_response())
 }
 
 fn forwarded(mut resp: Response, target: String) -> Response {
-    if let Ok(v) = HeaderValue::from_str(&target) {
-        resp.headers_mut().insert(WORKER_FORWARDED_TO_HEADER, v);
-    }
     resp.extensions_mut().insert(ForwardedTo(target));
     resp
 }
@@ -816,11 +781,7 @@ async fn request_context(State(node): State<Arc<Node>>, mut req: Request, next: 
                     .into_response()
                 }
             };
-            let route_str = resp
-                .extensions()
-                .get::<MatchedRoute>()
-                .map(|r| r.0.as_str())
-                .or_else(|| route.as_ref().map(MatchedPath::as_str));
+            let route_str = route.as_ref().map(MatchedPath::as_str);
             node.metrics.request(method.as_str(), route_str, started.elapsed());
             if log::enabled(log::Level::Info) {
                 let mut fields = vec![
@@ -1370,11 +1331,54 @@ pub fn worker_router(worker: Arc<Worker>) -> Router {
         .with_state(worker)
 }
 
+/// Mounts all database-scoped HTTP routes on the node server, forwarding matched requests to [`db_proxy`].
+fn db_proxy_routes() -> Router<Arc<Node>> {
+    Router::new()
+        .route(api::GetDb::ROUTE, get(db_proxy).delete(db_proxy))
+        .route("/v1/dbs/{db}/kv", get(db_proxy))
+        .route(api::Changes::ROUTE, get(db_proxy))
+        .route("/v1/dbs/{db}/kv/{*key}", get(db_proxy).put(db_proxy).delete(db_proxy))
+        .route(api::StageBlob::ROUTE, post(db_proxy))
+        .route(api::ReadBlob::ROUTE, get(db_proxy))
+        .route(api::Txn::ROUTE, post(db_proxy))
+        .route(api::BeginTxn::ROUTE, post(db_proxy))
+        .route(api::TxnOps::ROUTE, post(db_proxy))
+        .route(api::CommitTxn::ROUTE, post(db_proxy))
+        .route(api::AbortTxn::ROUTE, delete(db_proxy))
+        .route(api::GetCommit::ROUTE, get(db_proxy))
+        .route(api::ListTables::ROUTE, get(db_proxy).post(db_proxy))
+        .route(api::GetTable::ROUTE, get(db_proxy).delete(db_proxy))
+        .route(api::AddColumn::ROUTE, post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/columns/{c}", delete(db_proxy))
+        .route(api::AddIndex::ROUTE, post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/indexes/{i}", delete(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/rows", post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/rows/get", post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/rows/update", post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/rows/delete", post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/rows/query", post(db_proxy))
+        .route("/v1/dbs/{db}/tables/{t}/changes", get(db_proxy))
+        .route(api::ListStreams::ROUTE, get(db_proxy).post(db_proxy))
+        .route(api::GetStream::ROUTE, get(db_proxy).patch(db_proxy).delete(db_proxy))
+        .route("/v1/dbs/{db}/streams/{s}/records", get(db_proxy).post(db_proxy))
+        .route("/v1/dbs/{db}/streams/{s}/records/query", post(db_proxy))
+        .route("/v1/dbs/{db}/streams/{s}/trim", post(db_proxy))
+        .route("/v1/dbs/{db}/streams/{s}/consumers", get(db_proxy))
+        .route("/v1/dbs/{db}/streams/{s}/consumers/{c}", get(db_proxy).put(db_proxy).delete(db_proxy))
+        .route("/v1/dbs/{db}/events", get(db_proxy).post(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}", get(db_proxy).patch(db_proxy).delete(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/columns", post(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/columns/{c}", delete(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/skip-indexes", post(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/skip-indexes/{c}", delete(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/rows", post(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/rows/query", post(db_proxy))
+        .route("/v1/dbs/{db}/events/{t}/rows/delete", post(db_proxy))
+}
+
 /// Builds the HTTP router for the node.
 pub fn router(node: Arc<Node>) -> Router {
-    let db_routes = Router::new()
-        .route("/v1/dbs/{db}", get(db_proxy).delete(db_proxy))
-        .route("/v1/dbs/{db}/{*rest}", any(db_proxy));
+    let db_routes = db_proxy_routes();
     let internal = Router::new()
         .route("/internal/v1/meta", post(account::internal_meta).layer(DefaultBodyLimit::max(META_BODY_MAX)))
         .route("/internal/v1/notice", post(commit_notice))

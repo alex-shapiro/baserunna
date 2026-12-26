@@ -2,7 +2,7 @@
 
 use crate::cluster::{self, Transport, TransportError};
 use crate::meta::DbRecord;
-use crate::node::{Node, NodeConfig, Principal};
+use crate::node::{Node, NodeConfig};
 use axum::body::Body;
 use baserunna_storage::engine::{Committed, Db, Engine};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
@@ -25,45 +25,16 @@ use tower::ServiceExt;
 /// Internal request header carrying base64-encoded JSON [`WorkerContext`] from server to worker.
 pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 
-/// Internal response header carrying the matched route template from worker to server.
-pub const WORKER_ROUTE_HEADER: &str = "x-baserunna-route";
-
-/// Internal response header carrying the peer node ID when a worker forwarded a request.
-pub const WORKER_FORWARDED_TO_HEADER: &str = "x-baserunna-forwarded-to";
-
 /// Internal response header set when the worker found a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Authenticated principal fields passed from the node server to an owner worker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerPrincipal {
-    pub user_id: String,
-    pub is_admin: bool,
-    pub read_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scoped_db: Option<String>,
-    pub is_session: bool,
-}
-
-impl From<&Principal> for WorkerPrincipal {
-    fn from(p: &Principal) -> WorkerPrincipal {
-        WorkerPrincipal {
-            user_id: p.user.id.clone(),
-            is_admin: p.user.is_admin,
-            read_only: p.read_only(),
-            scoped_db: p.scoped_db().map(str::to_string),
-            is_session: p.is_session(),
-        }
-    }
-}
-
 /// Authenticated caller and resolved database forwarded from the node server to an owner worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerContext {
-    pub principal: WorkerPrincipal,
+    pub user_id: String,
     pub rec: DbRecord,
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,11 +170,6 @@ impl Worker {
         self.router.lock().take();
     }
 
-    /// Returns the host node if it is still alive.
-    pub(crate) fn host(&self) -> Option<Arc<Node>> {
-        self.host.upgrade()
-    }
-
     /// Returns true if the host node is draining or stopped.
     pub fn draining(&self) -> bool {
         self.host.upgrade().is_none_or(|n| n.draining())
@@ -233,19 +199,6 @@ impl Worker {
             }
             Err(e) => Err(e),
         }
-    }
-
-    /// Returns the `(node_id, addr)` of the peer that should handle a request for `db_id`, or
-    /// `None` if this worker should handle the request locally.
-    pub async fn route(&self, db_id: &str, is_long_poll: bool) -> Option<(String, String)> {
-        if baserunna_util::buggify::fault(0.02) {
-            return None;
-        }
-        let host = self.host.upgrade()?;
-        let db = self.engine.db(db_id);
-        let _ = db.open(false).await;
-        let holder = db.lease_holder().filter(|_| !is_long_poll);
-        host.peer_target(db_id, holder.as_deref()).await
     }
 
     /// Sends a best-effort `/internal/v1/notice` request with `version` to the database's
@@ -516,13 +469,7 @@ mod tests {
             let ro_token = key["key"].as_str().unwrap().to_string();
             let owner = node.db_owner(&db_id).await.unwrap().unwrap();
             let forged = WorkerContext {
-                principal: WorkerPrincipal {
-                    user_id: owner.clone(),
-                    is_admin: true,
-                    read_only: false,
-                    scoped_db: None,
-                    is_session: true,
-                },
+                user_id: owner.clone(),
                 rec: DbRecord { id: db_id, owner_id: owner, name: "d".into(), created_at: 0 },
                 access: Access { role: baserunna_util::access::Role::Owner, read_only_key: false },
                 org_name: None,
@@ -711,21 +658,27 @@ mod tests {
             }
             let alice = world.signup(0, "alice@shutdown.test").await;
             let bob = world.signup(0, "bob@shutdown.test").await;
-            world.create_db(0, &alice, "a1").await;
+            let a1_id = world.create_db(0, &alice, "a1").await;
             world.create_db(0, &bob, "b1").await;
-            let r = world.call(0, "PUT", "/v1/dbs/a1/kv/k", &alice, Bytes::from_static(b"1")).await;
+            let live = world.node(0).live_members();
+            let home_id = cluster::rendezvous(&a1_id, &live).unwrap().id.clone();
+            let home = (0..2).find(|&i| world.node(i).id == home_id).unwrap();
+            let other = 1 - home;
+            // A write sent to the non-home node forwards to `home` without spawning a worker on `other`.
+            let r = world.call(other, "PUT", "/v1/dbs/a1/kv/k", &alice, Bytes::from_static(b"1")).await;
             assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            assert!(world.node(other).workers().is_empty(), "non-home node spawned a worker while forwarding");
 
-            // Start shutting down node 0 while an in-flight write for Bob arrives on node 0.
-            let n0 = world.node(0).clone();
-            let router0 = n0.router().unwrap();
+            // Start shutting down `home` while an in-flight write for Bob arrives on `home`.
+            let departing = world.node(home).clone();
+            let departing_router = departing.router().unwrap();
             let bob_token = bob.clone();
             let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
-            let n0_sd = n0.clone();
-            world.node(1).env.spawn(async move {
-                let _ = sd_tx.send(n0_sd.shutdown().await);
+            let departing_sd = departing.clone();
+            world.node(other).env.spawn(async move {
+                let _ = sd_tx.send(departing_sd.shutdown().await);
             });
-            // Let shutdown enter Leave/release_leases, then send Bob's write directly to node 0 with no forwarding.
+            // Let shutdown enter Leave/release_leases, then send Bob's write directly to `home` with no forwarding.
             tokio::time::sleep(Duration::from_millis(50)).await;
             let req = Request::builder()
                 .method("PUT")
@@ -734,13 +687,13 @@ mod tests {
                 .header("x-baserunna-hops", "2")
                 .body(Body::from("2"))
                 .unwrap();
-            let inflight = router0.oneshot(req).await.unwrap();
+            let inflight = departing_router.oneshot(req).await.unwrap();
             assert_eq!(inflight.status(), http::StatusCode::SERVICE_UNAVAILABLE);
             let _ = sd_rx.await.unwrap();
-            world.node(1).refresh_members().await.unwrap();
+            world.node(other).refresh_members().await.unwrap();
 
-            // Bob's write on surviving node 1 must succeed immediately without a stale lease from node 0.
-            let r = world.call(1, "PUT", "/v1/dbs/b1/kv/k", &bob, Bytes::from_static(b"3")).await;
+            // Bob's write on the surviving node must succeed immediately without a stale lease.
+            let r = world.call(other, "PUT", "/v1/dbs/b1/kv/k", &bob, Bytes::from_static(b"3")).await;
             assert_eq!(r.status, 200, "surviving node saw stale lease: {}", String::from_utf8_lossy(&r.body));
         });
     }

@@ -81,7 +81,7 @@ fn op_ctx<'a>(worker: &'a Worker, ctx: &'a DbCtx, enc: api::Encoding) -> OpCtx<'
         json_value_max: worker.cfg.json_value_max,
         query_limits: worker.cfg.query_limits,
         txns: Some(&worker.txns),
-        user_id: &ctx.principal.user_id,
+        user_id: &ctx.user_id,
     }
 }
 
@@ -512,7 +512,7 @@ async fn begin_txn(
     Extension(ctx): Extension<DbCtx>,
     Req(b): Req<api::BeginTxn>,
 ) -> Result<Reply<api::BeginTxn>> {
-    let user = &ctx.principal.user_id;
+    let user = &ctx.user_id;
     worker.txns.admit_begin(user, &ctx.db.id)?;
     let t = match isolation(b.isolation) {
         baserunna_storage::engine::Isolation::Serializable => ctx.db.begin_optimistic().await?,
@@ -534,7 +534,7 @@ async fn begin_txn(
 }
 
 fn get_open(worker: &Worker, ctx: &DbCtx, id: &str) -> Result<Arc<OpenTxn>> {
-    worker.txns.get(id, &ctx.principal.user_id, &ctx.rec.id)
+    worker.txns.get(id, &ctx.user_id, &ctx.rec.id)
 }
 
 async fn txn_ops(

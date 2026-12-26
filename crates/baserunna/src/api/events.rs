@@ -281,7 +281,7 @@ async fn query(
     let (b, c) = query_consistency(b)?;
     let q = Query::parse(b)?;
     let limits = worker.cfg.query_limits;
-    let mut grant = worker.txns.start_query(&ctx.principal.user_id).await?;
+    let mut grant = worker.txns.start_query(&ctx.user_id).await?;
     let mut run = async |c: Consistency| -> Result<(exec::Output, u64)> {
         let db = ctx.db.clone();
         Ok(with_read!(ctx.db, c, |t| {

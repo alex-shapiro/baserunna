@@ -21,7 +21,7 @@ Multi-tenant database hosts isolate tenants by running a front-end server that a
 ### Cost
 
 - **New concepts for users:** None. The HTTP API, error codes, and database semantics stay the same.
-- **New options:** Two operator environment variables: `BASERUNNA_WORKERS` (`process` or `in-process`, defaulting to `process` for persistent stores and `in-process` for `mem:`) and `BASERUNNA_WORKER_THREADS` (worker Tokio threads, defaulting to `2`).
+- **New options:** Two operator environment variables: `BASERUNNA_WORKERS` (`process` or `in-process`, defaulting to `process` for persistent stores and `in-process` for `mem:`) and `BASERUNNA_WORKER_THREADS` (worker Tokio threads, defaulting to `1`).
 - **New failure modes:** A worker process can fail to start, crash mid-request, or lag during shutdown. The server maps dead-worker transport errors to retryable HTTP `503` responses, reaps exited workers, removes stale sockets, and spawns a fresh worker on the next request. If the server dies abruptly, stdin EOF stops every worker process so no orphan processes remain.
 - **Weaker guarantees:** None. Each worker process keeps a unique `{node_id}/{suffix}` lease identity and releases its leases on graceful shutdown.
 - **Code to maintain:** One new module (`crates/baserunna/src/worker_process.rs`), a `WorkerHost` trait and `WorkerConfig` in `worker.rs`, host-side internal endpoints in `api/mod.rs`, `baserunna worker` mode in `main.rs`, and real-process integration tests.
@@ -44,7 +44,7 @@ Estimated net size: roughly 750–950 lines of production code plus 250–350 li
 4. **Multi-call binary (`baserunna worker`) over HTTP/1.1 on Unix domain sockets inside a `0700` runtime directory (Chosen):**
    - Solves process isolation cleanly with zero port exhaustion and filesystem-enforced local access.
    - Standard design for local multi-process proxies and matches `ISOLATION_PLAN.md`'s Unix socket boundary.
-   - Keeps `tests/sim.rs` and unit tests fast and deterministic by retaining in-process workers when `Services.workers` is `None`.
+   - Keeps `tests/sim.rs` and unit tests fast and deterministic by retaining in-process workers when `NodeConfig.process_workers` is `None`.
    - Fails cleanly: a dead worker returns `503` and restarts on the next request; a dead server closes stdin and terminates all workers without `unsafe` code.
 
 ### Architecture
@@ -60,8 +60,8 @@ Estimated net size: roughly 750–950 lines of production code plus 250–350 li
   - Spawns `worker_bin worker` via `tokio::process::Command`, writes one JSON `WorkerStartConfig` line to stdin, keeps `ChildStdin` open as a parent-death pipe, reads `"ready\n"` from stdout (logs go to stderr), and reaps exited children in a background task.
   - Single-flights worker startup per `owner_id` so concurrent requests for the same owner spawn only one process.
   - Gives each owner worker its own subdirectory `{disk_cache_dir}/owners/{owner_id}` if a disk cache is configured.
-- **Server-to-worker control operations (`WorkerPool` enum on `Node`):**
-  - `Node` holds `WorkerPool::InProcess(...)` (default for tests and simulator) or `WorkerPool::Process(Arc<ProcessWorkers>)` (enabled via `Services.workers` in `main.rs` and process integration tests).
+- **Server-to-worker control operations (`Node`):**
+  - `Node` runs in-process workers by default (tests and simulator) or out-of-process workers when `NodeConfig.process_workers` is `Some(...)` (enabled in `main.rs` and process integration tests).
   - Out-of-process workers expose five lightweight internal endpoints on their Unix socket in addition to DB routes, `/internal/v1/notice`, and `/internal/v1/events/bind`:
     - `GET /internal/v1/worker/lease/{db}` (supports `?open=1` for cold-home lease discovery in multi-node clusters; server caches known lease holders briefly to avoid extra IPC on warm DBs)
     - `POST /internal/v1/worker/is-deleted` (for `create_db` interrupted-deletion repair)

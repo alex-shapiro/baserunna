@@ -4,10 +4,11 @@ use baserunna::cluster::{HttpTransport, Transport};
 use baserunna::limits::Rate;
 use baserunna::meta::SignupPolicy;
 use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::worker_process::{ProcessWorkersConfig, run_worker_main, store_from_url};
 use baserunna_storage::engine::local::{DiskCache, LocalTier};
-use baserunna_storage::store::{DynStore, FsStore, MemStore};
 use baserunna_util::env::Env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,28 +23,11 @@ fn parse<T: std::str::FromStr>(k: &str, default: T) -> Result<T, String> {
     }
 }
 
-pub fn store_from_url(url: &str) -> Result<DynStore, String> {
-    if let Some(dir) = url.strip_prefix("fs:") {
-        return Ok(Arc::new(FsStore::new(dir).map_err(|e| format!("cannot open {dir}: {e}"))?));
-    }
-    if url == "mem:" || url == "mem" {
-        return Ok(Arc::new(MemStore::with_system_clock()));
-    }
-    #[cfg(feature = "cloud")]
-    {
-        Ok(Arc::new(baserunna_storage::store::CloudStore::from_url(url)?))
-    }
-    #[cfg(not(feature = "cloud"))]
-    {
-        Err(format!("unsupported store {url:?} (build with the `cloud` feature)"))
-    }
-}
-
 #[cfg(feature = "cloud")]
 async fn verify_store_conditional_writes(url: &str) -> Result<(), String> {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let ns = format!("{}/preflight/{nonce:x}-{}", url.trim_end_matches('/'), std::process::id());
-    let store: DynStore = Arc::new(baserunna_storage::store::CloudStore::from_url(&ns)?);
+    let store: baserunna_storage::store::DynStore = Arc::new(baserunna_storage::store::CloudStore::from_url(&ns)?);
     baserunna_storage::store::conformance::preflight(store)
         .await
         .map_err(|e| format!("object store at {url} failed conditional-write verification: {e}"))
@@ -78,11 +62,14 @@ fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
     };
     cfg.engine.cache_bytes = parse("BASERUNNA_CACHE_MB", 512usize)? * 1024 * 1024;
     cfg.engine.memory_bytes = parse("BASERUNNA_DB_MEMORY_MB", 256usize)? * 1024 * 1024;
-    if let Some(dir) = var("BASERUNNA_DISK_CACHE_DIR") {
+    let disk_cache = if let Some(dir) = var("BASERUNNA_DISK_CACHE_DIR") {
         let bytes = parse("BASERUNNA_DISK_CACHE_MB", 10_240u64)? * 1024 * 1024;
         let tier = DiskCache::open(&dir, bytes).map_err(|e| format!("cannot open disk cache {dir}: {e}"))?;
         cfg.engine.local_tier = Some(LocalTier(Arc::new(tier)));
-    }
+        Some((PathBuf::from(dir), bytes))
+    } else {
+        None
+    };
     cfg.engine.lease_ms = parse("BASERUNNA_LEASE_MS", 5_000u64)?;
     cfg.engine.read_lease_ms = 3 * cfg.engine.lease_ms;
     cfg.engine.manifest_put_hedge_ms = parse("BASERUNNA_PUT_HEDGE_MS", 250u64)?;
@@ -99,6 +86,21 @@ fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
         timeout: Duration::from_millis(parse("BASERUNNA_SHUTDOWN_TIMEOUT_MS", 20_000u64)?),
     };
     let store = var("BASERUNNA_STORE").unwrap_or_else(|| "fs:./data".into());
+    let is_mem = store == "mem" || store == "mem:";
+    let workers_mode = var("BASERUNNA_WORKERS").unwrap_or_else(|| if is_mem { "in-process" } else { "process" }.into());
+    match workers_mode.as_str() {
+        "in-process" => {}
+        "process" => {
+            if is_mem {
+                return Err("BASERUNNA_WORKERS=process cannot be used with an in-memory store".into());
+            }
+            let worker_bin = std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}"))?;
+            let worker_threads = parse("BASERUNNA_WORKER_THREADS", 1usize)?.max(1);
+            cfg.process_workers =
+                Some(ProcessWorkersConfig { worker_bin, store_url: store.clone(), disk_cache, worker_threads });
+        }
+        other => return Err(format!("invalid BASERUNNA_WORKERS {other:?} (expected \"process\" or \"in-process\")")),
+    }
     Ok((cfg, listen, store, shutdown))
 }
 
@@ -122,14 +124,20 @@ async fn stop_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     if let Err(e) = baserunna_util::log::init_from_env() {
         eprintln!("baserunna: {e}");
         std::process::exit(1);
     }
     baserunna_util::log::start_background_writer();
-    let result = run().await;
+    let result = if std::env::args().nth(1).as_deref() == Some("worker") {
+        run_worker_main()
+    } else {
+        match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(run()),
+            Err(e) => Err(format!("build server runtime: {e}")),
+        }
+    };
     if let Err(e) = &result {
         baserunna_util::error!("{e}");
     }

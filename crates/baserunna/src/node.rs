@@ -9,6 +9,7 @@ use crate::meta::{
     UserDeletion,
 };
 use crate::worker::{Worker, WorkerTransport};
+use crate::worker_process::{ProcessWorkerTransport, ProcessWorkers, ProcessWorkersConfig};
 use axum::body::Body;
 use baserunna_storage::engine::{Consistency, Engine, EngineConfig, Isolation, Txn};
 use baserunna_storage::queries::Queries;
@@ -18,14 +19,14 @@ use baserunna_storage::txns::TxnLimits;
 use baserunna_util::access::{Access, Role};
 use baserunna_util::env::Env;
 use baserunna_util::error::{Error, Result};
-use baserunna_util::{DetHashMap, TtlCache};
+use baserunna_util::{BoxFut, DetHashMap, TtlCache};
 use http::Request;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -77,6 +78,8 @@ pub struct NodeConfig {
     pub query_limits: baserunna_storage::events::exec::Limits,
     /// Maximum number of concurrent event queries per node.
     pub query_concurrency: usize,
+    /// If set, spawns each owner worker in its own child process over local Unix sockets.
+    pub process_workers: Option<ProcessWorkersConfig>,
 }
 
 impl NodeConfig {
@@ -125,6 +128,7 @@ impl Default for NodeConfig {
             event_insert_buffer_bytes: 16 << 20,
             query_limits: baserunna_storage::events::exec::Limits::default(),
             query_concurrency: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            process_workers: None,
         }
     }
 }
@@ -312,6 +316,7 @@ pub struct Node {
     draining: AtomicBool,
     stopping: AtomicBool,
     workers: Mutex<BTreeMap<String, Arc<Worker>>>,
+    process_workers: OnceLock<Arc<ProcessWorkers>>,
     pub(crate) worker_transport: Arc<dyn Transport>,
     me: Weak<Node>,
 }
@@ -366,6 +371,7 @@ impl Node {
             draining: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
+            process_workers: OnceLock::new(),
             worker_transport: Arc::new(WorkerTransport { node: me.clone() }),
             me: me.clone(),
             cfg,
@@ -377,8 +383,17 @@ impl Node {
             Engine::unload_idle_across(&engines);
         }));
         node.bootstrap().await?;
+        if let Some(pw_cfg) = node.cfg.process_workers.clone() {
+            let pw = ProcessWorkers::start(&node, pw_cfg)?;
+            let _ = node.process_workers.set(pw);
+        }
         node.spawn_background();
         Ok(node)
+    }
+
+    /// Returns the out-of-process worker supervisor if process workers are enabled.
+    pub fn process_workers(&self) -> Option<&Arc<ProcessWorkers>> {
+        self.process_workers.get()
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
@@ -398,12 +413,41 @@ impl Node {
         Some(w)
     }
 
-    /// Returns the running worker for `owner_id`, or `None` if not started.
+    /// Returns the running in-process worker for `owner_id`, or `None` if not started.
     pub(crate) fn worker_if_running(&self, owner_id: &str) -> Option<Arc<Worker>> {
         self.workers.lock().get(owner_id).cloned()
     }
 
-    /// Returns all active workers on this node in deterministic owner-ID order.
+    /// Returns true if an in-process or out-of-process worker for `owner_id` is running.
+    pub(crate) fn worker_is_running(&self, owner_id: &str) -> bool {
+        match self.process_workers.get() {
+            Some(pw) => pw.is_running(owner_id),
+            None => self.worker_if_running(owner_id).is_some(),
+        }
+    }
+
+    /// Sends an HTTP request to `owner_id`'s worker using the active worker transport.
+    pub(crate) fn call_worker(
+        &self,
+        owner_id: &str,
+        req: Request<Body>,
+    ) -> BoxFut<'static, std::result::Result<http::Response<Body>, cluster::TransportError>> {
+        match self.process_workers.get() {
+            Some(pw) => ProcessWorkerTransport { pool: pw.clone() }.call(owner_id, req),
+            None => self.worker_transport.call(owner_id, req),
+        }
+    }
+
+    /// Returns true if `rec`'s manifest is marked deleted on storage.
+    pub(crate) async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
+        if let Some(pw) = self.process_workers.get() {
+            return pw.is_db_manifest_deleted(rec).await;
+        }
+        let worker = self.worker(&rec.owner_id).ok_or_else(|| Error::unavailable("this node is shutting down"))?;
+        worker.is_db_manifest_deleted(rec).await
+    }
+
+    /// Returns all active in-process workers on this node in deterministic owner-ID order.
     pub fn workers(&self) -> Vec<Arc<Worker>> {
         self.workers.lock().values().cloned().collect()
     }
@@ -567,6 +611,9 @@ impl Node {
         for w in workers {
             w.stop();
         }
+        if let Some(pw) = self.process_workers.get() {
+            pw.stop();
+        }
         self.env.shutdown();
         self.router.lock().take();
     }
@@ -583,6 +630,12 @@ impl Node {
     /// Marks the node as draining so health checks return 503 while in-flight requests finish.
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
+        for w in self.workers() {
+            w.drain();
+        }
+        if let Some(pw) = self.process_workers.get() {
+            pw.drain_and_end_waits();
+        }
     }
 
     pub fn draining(&self) -> bool {
@@ -595,6 +648,9 @@ impl Node {
         self.engine.end_waits();
         for w in self.workers() {
             w.engine.end_waits();
+        }
+        if let Some(pw) = self.process_workers.get() {
+            pw.drain_and_end_waits();
         }
     }
 
@@ -620,6 +676,9 @@ impl Node {
                 .await;
         for r in releases {
             released.extend(r);
+        }
+        if let Some(pw) = self.process_workers.get() {
+            released.extend(pw.shutdown(Duration::from_secs(2)).await);
         }
         self.stop();
         released
@@ -727,17 +786,27 @@ impl Node {
     /// Returns `None` if this node should handle the request locally.
     pub(crate) async fn route(&self, owner_id: &str, db_id: &str, is_long_poll: bool) -> Option<(String, String)> {
         let live = self.live_members();
-        let open_db = self.worker_if_running(owner_id).and_then(|w| w.engine.db_if_open(db_id));
-        let holder = (!is_long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();
+        let (is_open, holder) = if let Some(pw) = self.process_workers.get() {
+            if is_long_poll { (false, None) } else { pw.lease_holder(owner_id, db_id, false).await }
+        } else {
+            let open_db = self.worker_if_running(owner_id).and_then(|w| w.engine.db_if_open(db_id));
+            let holder = (!is_long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();
+            (open_db.is_some(), holder)
+        };
         let mut target = match holder {
             Some(h) => cluster::node_id_of(&h).to_string(),
             None => cluster::rendezvous(db_id, &live)?.id.clone(),
         };
-        if target == self.id && !is_long_poll && open_db.is_none() && live.iter().any(|m| m.id != self.id) {
-            let w = self.worker(owner_id)?;
-            let db = w.engine.db(db_id);
-            let _ = db.open(false).await;
-            if let Some(h) = db.lease_holder() {
+        if target == self.id && !is_long_poll && !is_open && live.iter().any(|m| m.id != self.id) {
+            let discovered = if let Some(pw) = self.process_workers.get() {
+                pw.lease_holder(owner_id, db_id, true).await.1
+            } else {
+                let w = self.worker(owner_id)?;
+                let db = w.engine.db(db_id);
+                let _ = db.open(false).await;
+                db.lease_holder()
+            };
+            if let Some(h) = discovered {
                 target = cluster::node_id_of(&h).to_string();
             }
         }
@@ -1215,14 +1284,12 @@ impl Node {
             let deletion: UserDeletion = self.run_meta_as(MetaCmd::DeleteUser { user_id: user.id.clone() }).await?;
             // Mark each database manifest as deleted so cached handles stop serving it.
             for id in deletion.deleted_db_ids {
-                if let Some(worker) = self.worker(&user.id) {
-                    let db = worker.engine.db(&id);
-                    if db.open(false).await.is_ok()
-                        && let Err(e) = db.mark_deleted().await
-                    {
+                if let Some(pw) = self.process_workers.get() {
+                    if let Err(e) = pw.mark_db_deleted(&user.id, &id).await {
                         baserunna_util::warn!("flagging database {id} of a deleted account: {e}");
                     }
-                    worker.engine.forget(&id);
+                } else if let Some(worker) = self.worker(&user.id) {
+                    worker.mark_db_deleted(&id).await;
                 }
             }
             if !deletion.more {
@@ -1507,6 +1574,9 @@ impl Node {
         self.forwards.expire();
         self.limiter.prune(&self.cfg.limits);
         self.meta_cmd_limiter.prune();
+        if let Some(pw) = self.process_workers.get() {
+            pw.prune_cache();
+        }
     }
 
     /// Purges deleted databases past their grace period and deletes expired sessions

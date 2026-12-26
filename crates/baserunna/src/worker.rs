@@ -4,10 +4,11 @@ use crate::cluster::{self, Transport, TransportError};
 use crate::meta::DbRecord;
 use crate::node::{Node, NodeConfig};
 use axum::body::Body;
-use baserunna_storage::engine::{Committed, Db, Engine};
+use baserunna_storage::engine::{Committed, Db, Engine, EngineConfig};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
 use baserunna_storage::events::maint::Maintainer;
-use baserunna_storage::txns::OpenTxns;
+use baserunna_storage::queries::Queries;
+use baserunna_storage::txns::{OpenTxns, TxnLimits};
 use baserunna_util::access::Access;
 use baserunna_util::env::Env;
 use baserunna_util::error::{Error, Result};
@@ -15,7 +16,8 @@ use baserunna_util::{BoxFut, DetHashMap};
 use http::{HeaderMap, HeaderValue, Request, Response};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value as Json, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -30,6 +32,136 @@ pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Worker-relevant subset of [`NodeConfig`], excluding server secrets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    pub index_backfill_batch_rows: usize,
+    pub json_value_max: u64,
+    pub max_json_body: usize,
+    pub txn_idle_ms: u64,
+    pub txn_max_ms: u64,
+    pub txns_per_user: usize,
+    pub db_idle_evict_ms: u64,
+    pub txn_retries: u32,
+    pub watch_poll_ms: u64,
+    pub engine: EngineConfig,
+    pub event_insert_buffer_ms: u64,
+    pub event_insert_buffer_bytes: usize,
+    pub query_limits: baserunna_storage::events::exec::Limits,
+    pub query_concurrency: usize,
+}
+
+impl WorkerConfig {
+    pub fn from_node(cfg: &NodeConfig) -> WorkerConfig {
+        WorkerConfig {
+            index_backfill_batch_rows: cfg.index_backfill_batch_rows,
+            json_value_max: cfg.json_value_max,
+            max_json_body: cfg.max_json_body,
+            txn_idle_ms: cfg.txn_idle_ms,
+            txn_max_ms: cfg.txn_max_ms,
+            txns_per_user: cfg.txns_per_user,
+            db_idle_evict_ms: cfg.db_idle_evict_ms,
+            txn_retries: cfg.txn_retries,
+            watch_poll_ms: cfg.watch_poll_ms,
+            engine: cfg.engine.clone(),
+            event_insert_buffer_ms: cfg.event_insert_buffer_ms,
+            event_insert_buffer_bytes: cfg.event_insert_buffer_bytes,
+            query_limits: cfg.query_limits,
+            query_concurrency: cfg.query_concurrency,
+        }
+    }
+
+    pub fn txn_limits(&self) -> TxnLimits {
+        TxnLimits {
+            per_user: self.txns_per_user,
+            idle: Duration::from_millis(self.txn_idle_ms),
+            lifetime: Duration::from_millis(self.txn_max_ms),
+        }
+    }
+}
+
+/// Host operations that a [`Worker`] calls on its parent node server.
+pub(crate) trait WorkerHost: Send + Sync + 'static {
+    /// Returns true if `db_id` exists in the system database using a strong read.
+    fn db_exists(&self, db_id: String) -> BoxFut<'static, Result<bool>>;
+
+    /// Records whether `db` currently has a remote rendezvous home peer.
+    fn note_remote_home(&self, _db: &str, _remote: bool) {}
+
+    /// Returns true if commits on `db` may need a notice forwarded to a remote home peer.
+    fn may_have_remote_home(&self, db: &str) -> bool;
+
+    /// Forwards a best-effort commit notice to the rendezvous home peer if another node owns `db`.
+    fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()>;
+
+    /// Forwards a staged event bind to peer `holder`.
+    ///
+    /// Returns `Ok(None)` if `holder` resolves to this node or has no known address.
+    fn forward_bind(
+        &self,
+        holder: String,
+        body: crate::api::ForwardedBind,
+    ) -> BoxFut<'static, std::result::Result<Option<Json>, std::result::Result<Error, TransportError>>>;
+}
+
+struct InProcessHost(Weak<Node>);
+
+impl WorkerHost for InProcessHost {
+    fn db_exists(&self, db_id: String) -> BoxFut<'static, Result<bool>> {
+        let host = self.0.clone();
+        Box::pin(async move {
+            let node = host.upgrade().ok_or_else(|| Error::unavailable("this node is shutting down"))?;
+            Ok(node.db_owner(&db_id).await?.is_some())
+        })
+    }
+
+    fn may_have_remote_home(&self, db: &str) -> bool {
+        self.0.upgrade().is_some_and(|n| n.peer_home_addr(db).is_some())
+    }
+
+    fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()> {
+        let host = self.0.clone();
+        Box::pin(async move {
+            let call = host.upgrade().and_then(|node| {
+                let addr = node.peer_home_addr(&db)?;
+                let req = node
+                    .internal_request(
+                        "/internal/v1/notice",
+                        &json!({"owner_id": owner_id, "db": db, "version": version}),
+                    )
+                    .ok()?;
+                Some(node.services.transport.call(&addr, req))
+            });
+            if let Some(call) = call {
+                let _ = tokio::time::timeout(NOTICE_TIMEOUT, call).await;
+            }
+        })
+    }
+
+    fn forward_bind(
+        &self,
+        holder: String,
+        body: crate::api::ForwardedBind,
+    ) -> BoxFut<'static, std::result::Result<Option<Json>, std::result::Result<Error, TransportError>>> {
+        let host = self.0.clone();
+        Box::pin(async move {
+            let node = host.upgrade().ok_or_else(|| Ok(Error::unavailable("this node is shutting down")))?;
+            let Some(addr) = node.addr_of_or_refresh(&holder).await.filter(|a| *a != node.cfg.addr) else {
+                return Ok(None);
+            };
+            baserunna_util::probe::hit(baserunna_util::probe::Probe::BindForwarded);
+            match node.forward_internal(&holder, &addr, "/internal/v1/events/bind", &body).await {
+                Ok(j) => Ok(Some(j)),
+                Err(Err(te)) if !te.maybe_delivered => {
+                    node.mark_suspect(&holder);
+                    Err(Err(te))
+                }
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
+
 /// Authenticated caller and database record forwarded from the node server to an owner worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerContext {
@@ -38,6 +170,8 @@ pub struct WorkerContext {
     pub access: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_home: bool,
 }
 
 impl WorkerContext {
@@ -59,19 +193,21 @@ impl WorkerContext {
     }
 }
 
-/// In-process worker that serves all databases of an owner on a node.
+/// Per-owner worker that serves all databases of an owner on a node.
 pub struct Worker {
     /// Unique lease identity `{node_id}/{suffix}` for this worker.
     pub id: String,
     pub owner_id: String,
-    pub cfg: NodeConfig,
+    pub cfg: WorkerConfig,
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
     pub txns: Arc<OpenTxns>,
     pub maintainer: Arc<Maintainer>,
     pub event_buffers: Arc<Buffers>,
     pending_notices: Mutex<DetHashMap<String, u64>>,
-    host: Weak<Node>,
+    host: Arc<dyn WorkerHost>,
+    draining: AtomicBool,
+    refresh_clock: bool,
     /// Worker HTTP router. [`Worker::stop`] clears this field to break the reference cycle.
     router: Mutex<Option<axum::Router>>,
 }
@@ -85,13 +221,48 @@ impl Worker {
         if node.engine.shared.waits_ended() {
             engine.end_waits();
         }
-        let txns = OpenTxns::new(engine.clone(), node.cfg.txn_limits(), node.queries.clone());
-        let host = Arc::downgrade(node);
+        let cfg = WorkerConfig::from_node(&node.cfg);
+        let txns = OpenTxns::new(engine.clone(), cfg.txn_limits(), node.queries.clone());
+        let host_weak = Arc::downgrade(node);
         txns.set_peers(Arc::new(move || {
-            host.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
+            host_weak.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
         }));
-        let buffer_cfg =
-            BufferConfig { wait_ms: node.cfg.event_insert_buffer_ms, max_bytes: node.cfg.event_insert_buffer_bytes };
+        let host: Arc<dyn WorkerHost> = Arc::new(InProcessHost(Arc::downgrade(node)));
+        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, node.draining(), false);
+        *worker.router.lock() = Some(crate::api::worker_router(worker.clone()));
+        worker.spawn_background();
+        worker
+    }
+
+    /// Starts a standalone worker for an out-of-process worker executable.
+    pub(crate) fn start_standalone(
+        id: String,
+        owner_id: String,
+        cfg: WorkerConfig,
+        env: Arc<Env>,
+        engine: Arc<Engine>,
+        host: Arc<dyn WorkerHost>,
+    ) -> Arc<Worker> {
+        let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
+        let txns = OpenTxns::new(engine.clone(), cfg.txn_limits(), queries);
+        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, false, true);
+        worker.spawn_background();
+        worker
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        id: String,
+        owner_id: String,
+        cfg: WorkerConfig,
+        env: Arc<Env>,
+        engine: Arc<Engine>,
+        txns: Arc<OpenTxns>,
+        host: Arc<dyn WorkerHost>,
+        draining: bool,
+        refresh_clock: bool,
+    ) -> Arc<Worker> {
+        let buffer_cfg = BufferConfig { wait_ms: cfg.event_insert_buffer_ms, max_bytes: cfg.event_insert_buffer_bytes };
         let worker = Arc::new_cyclic(|weak: &Weak<Worker>| {
             let weak = weak.clone();
             let bind: BindFn = Arc::new(move |db, b| {
@@ -106,14 +277,16 @@ impl Worker {
             Worker {
                 id,
                 owner_id,
-                cfg: node.cfg.clone(),
+                cfg,
                 env,
                 engine,
                 txns,
                 maintainer: Arc::default(),
                 event_buffers: Buffers::new(buffer_cfg, bind),
                 pending_notices: Mutex::new(DetHashMap::default()),
-                host: Arc::downgrade(node),
+                host,
+                draining: AtomicBool::new(draining),
+                refresh_clock,
                 router: Mutex::new(None),
             }
         });
@@ -127,8 +300,6 @@ impl Worker {
                 w.notify_home(db, version);
             }
         }));
-        *worker.router.lock() = Some(crate::api::worker_router(worker.clone()));
-        worker.spawn_background();
         worker
     }
 
@@ -145,6 +316,9 @@ impl Worker {
 
     fn housekeeping(&self) {
         self.engine.evict_idle(self.cfg.db_idle_evict_ms);
+        if self.refresh_clock {
+            self.engine.shared.refresh_clock();
+        }
         self.txns.expire();
     }
 
@@ -152,20 +326,31 @@ impl Worker {
         self.router.lock().clone()
     }
 
+    /// Marks this worker as draining so long-lived streams exit cleanly.
+    pub(crate) fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
     /// Aborts worker background tasks and drops the worker router immediately.
     pub(crate) fn stop(&self) {
+        self.draining.store(true, Ordering::SeqCst);
         self.env.shutdown();
         self.router.lock().take();
     }
 
-    /// Returns true if the host node is draining or stopped.
+    /// Returns true if this worker is draining or stopped.
     pub(crate) fn draining(&self) -> bool {
-        self.host.upgrade().is_none_or(|n| n.draining())
+        self.draining.load(Ordering::SeqCst)
     }
 
     /// Returns cluster time in milliseconds from the worker's object store clock.
     pub(crate) fn now_ms(&self) -> u64 {
         self.engine.shared.time_ms()
+    }
+
+    /// Records whether `db` currently has a remote rendezvous home peer.
+    pub(crate) fn note_remote_home(&self, db: &str, remote: bool) {
+        self.host.note_remote_home(db, remote);
     }
 
     /// Opens the engine handle for `rec`, creating its manifest only after a strong existence check.
@@ -174,8 +359,7 @@ impl Worker {
         match db.open(false).await {
             Ok(_) => Ok(db),
             Err(Error::NotFound(_)) => {
-                let host = self.host.upgrade().ok_or_else(|| Error::unavailable("this node is shutting down"))?;
-                if host.db_owner(&rec.id).await?.is_none() {
+                if !self.host.db_exists(rec.id.clone()).await? {
                     return Err(Error::not_found("database not found"));
                 }
                 db.open(true).await?;
@@ -185,17 +369,35 @@ impl Worker {
         }
     }
 
+    /// Returns true if `rec`'s manifest is marked deleted on storage.
+    pub(crate) async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
+        let db = self.open_db(rec).await?;
+        let deleted = db.read_version(baserunna_storage::engine::Consistency::Strong).await.is_err()
+            && db.current().is_some_and(|v| v.m.is_deleted());
+        Ok(deleted)
+    }
+
+    /// Marks `db_id`'s manifest deleted if present and forgets its cached handle.
+    pub(crate) async fn mark_db_deleted(&self, db_id: &str) {
+        let db = self.engine.db(db_id);
+        if db.open(false).await.is_ok()
+            && let Err(e) = db.mark_deleted().await
+        {
+            baserunna_util::warn!("flagging database {db_id} of a deleted account: {e}");
+        }
+        self.engine.forget(db_id);
+    }
+
     /// Sends a best-effort `/internal/v1/notice` request with `version` to the database's
     /// rendezvous home node so long-polling readers on the home node wake immediately.
     fn notify_home(self: &Arc<Self>, db: &str, version: u64) {
-        let Some(host) = self.host.upgrade() else { return };
         {
             let mut pending = self.pending_notices.lock();
             if let Some(v) = pending.get_mut(db) {
                 *v = (*v).max(version);
                 return;
             }
-            if host.peer_home_addr(db).is_none() {
+            if !self.host.may_have_remote_home(db) {
                 return;
             }
             pending.insert(db.to_string(), version);
@@ -214,20 +416,9 @@ impl Worker {
                         }
                     }
                 };
-                let call = w.host.upgrade().and_then(|host| {
-                    let addr = host.peer_home_addr(&db)?;
-                    let req = host
-                        .internal_request(
-                            "/internal/v1/notice",
-                            &json!({"owner_id": w.owner_id, "db": db, "version": version}),
-                        )
-                        .ok()?;
-                    Some(host.services.transport.call(&addr, req))
-                });
+                let (host, owner_id) = (w.host.clone(), w.owner_id.clone());
                 drop(w);
-                if let Some(call) = call {
-                    let _ = tokio::time::timeout(NOTICE_TIMEOUT, call).await;
-                }
+                host.notify_home(owner_id, db.clone(), version).await;
                 sent = version;
             }
         });
@@ -240,36 +431,26 @@ impl Worker {
         bind: baserunna_storage::engine::events::Bind,
     ) -> Result<Vec<Result<Committed>>> {
         let n = bind.slots.len();
+        let my_node = cluster::node_id_of(&self.id);
         let mut last = Error::unavailable("the database's lease holder is unavailable");
         for attempt in 0..6u32 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(20 * (1 << attempt) + self.env.random_below(20))).await;
             }
-            let host = self.host.upgrade().ok_or_else(|| Error::unavailable("this node is shutting down"))?;
-            let forward_to = match db.lease_holder() {
-                Some(h) => {
-                    let peer = cluster::node_id_of(&h);
-                    if peer != host.id {
-                        host.addr_of_or_refresh(peer)
-                            .await
-                            .filter(|a| *a != host.cfg.addr)
-                            .map(|a| (a, peer.to_string()))
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            let rs = match forward_to {
-                Some((addr, holder)) => {
-                    baserunna_util::probe::hit(baserunna_util::probe::Probe::BindForwarded);
+            let peer = db.lease_holder().and_then(|h| {
+                let p = cluster::node_id_of(&h);
+                (p != my_node).then(|| p.to_string())
+            });
+            let rs = match peer {
+                Some(holder) => {
                     let body = crate::api::ForwardedBind {
                         owner_id: self.owner_id.clone(),
                         db: db.id.clone(),
                         bind: baserunna_api::b64::encode(&bind.encode()),
                     };
-                    match host.forward_internal(&holder, &addr, "/internal/v1/events/bind", &body).await {
-                        Ok(j) => crate::api::bind_results_from_json(&j, n)?,
+                    match self.host.forward_bind(holder, body).await {
+                        Ok(Some(j)) => crate::api::bind_results_from_json(&j, n)?,
+                        Ok(None) => db.bind(bind.clone()).await?,
                         Err(Ok(e @ Error::Unavailable { outcome_unknown: false, .. }))
                         | Err(Ok(e @ Error::NotOwner { .. })) => {
                             last = e;
@@ -284,10 +465,7 @@ impl Worker {
                                 outcome_unknown: true,
                             });
                         }
-                        Err(Err(_)) => {
-                            host.mark_suspect(&holder);
-                            continue;
-                        }
+                        Err(Err(_)) => continue,
                     }
                 }
                 None => db.bind(bind.clone()).await?,
@@ -455,6 +633,7 @@ mod tests {
                 rec: DbRecord { id: db_id, owner_id: owner, name: "d".into(), created_at: 0 },
                 access: Access { role: baserunna_util::access::Role::Owner, read_only_key: false },
                 org_name: None,
+                remote_home: false,
             }
             .encode_header()
             .unwrap();

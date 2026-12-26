@@ -3,7 +3,7 @@
 use super::local::LocalTier;
 use super::segment::Compression;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EngineConfig {
     /// Flush the manifest tail to a segment above this size.
     pub tail_max_bytes: usize,
@@ -32,6 +32,7 @@ pub struct EngineConfig {
     /// Memory budget in bytes for open database manifests and active transactions.
     pub memory_bytes: usize,
     /// Node-local cache tier below the memory cache.
+    #[serde(skip)]
     pub local_tier: Option<LocalTier>,
     /// Duration of a lease renewed by a commit, measured on each node's
     /// monotonic clock (SPEC §5.7).

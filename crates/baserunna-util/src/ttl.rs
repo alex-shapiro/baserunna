@@ -2,6 +2,7 @@
 
 use super::DetHashMap;
 use parking_lot::Mutex;
+use std::borrow::Borrow;
 use std::hash::Hash;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -19,7 +20,11 @@ impl<K: Hash + Eq + Clone, V: Clone> TtlCache<K, V> {
         TtlCache { ttl, max, map: Mutex::new(DetHashMap::default()) }
     }
 
-    pub fn get(&self, k: &K) -> Option<V> {
+    pub fn get<Q>(&self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.map.lock().get(k).filter(|(at, _)| at.elapsed() < self.ttl).map(|(_, v)| v.clone())
     }
 
@@ -47,7 +52,11 @@ impl<K: Hash + Eq + Clone, V: Clone> TtlCache<K, V> {
         }
     }
 
-    pub fn remove(&self, k: &K) {
+    pub fn remove<Q>(&self, k: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.map.lock().remove(k);
     }
 

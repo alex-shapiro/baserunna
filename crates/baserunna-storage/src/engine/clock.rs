@@ -63,6 +63,20 @@ impl StoreClock {
         Some((self.mono_ms(Instant::now()) + m.offset_ms - m.error_ms as i64).max(0) as u64)
     }
 
+    /// Returns `(store_now_ms, error_ms)` from a measurement at most `max_age` old.
+    pub fn snapshot(&self, max_age: Duration) -> Option<(u64, u64)> {
+        let m = self.last().filter(|m| m.at.elapsed() <= max_age)?;
+        let now = (self.mono_ms(Instant::now()) + m.offset_ms).max(0) as u64;
+        Some((now, m.error_ms))
+    }
+
+    /// Seeds the clock from a measurement captured by a parent process.
+    pub fn seed(&self, store_now_ms: u64, error_ms: u64) {
+        let at = Instant::now();
+        let offset_ms = store_now_ms as i64 - self.mono_ms(at);
+        *self.last.lock() = Some(Measurement { offset_ms, error_ms, at });
+    }
+
     /// True if the last measurement is missing or older than `interval`.
     pub fn stale(&self, interval: Duration) -> bool {
         self.last().is_none_or(|m| m.at.elapsed() >= interval)

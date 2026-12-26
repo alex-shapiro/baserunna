@@ -146,6 +146,8 @@ only.
 
 ## Nice-to-have
 
+- [ ] [nice-to-have · Process isolation] **Aggregate worker metrics into `/v1/admin/metrics` and `/healthz`.** In process worker mode, `/v1/admin/metrics` and the open counts in `/healthz` cover only the server process. Collect raw histogram buckets and open counts from worker processes on demand. Flush worker counters before an idle worker exits.
+
 - [ ] [nice-to-have · Tenant resource exhaustion] **Improve the event query
       slot scheduler.** Two changes are open:
       - A node starts at most 2 queries per query slot. On a 1-slot node, 2

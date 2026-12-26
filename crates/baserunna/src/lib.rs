@@ -14,3 +14,4 @@ pub mod meta;
 pub mod node;
 pub mod sim;
 pub mod worker;
+pub mod worker_process;

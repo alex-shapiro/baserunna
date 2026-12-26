@@ -1,35 +1,39 @@
-//! Wall-clock throughput benchmark for a single node serving thousands of
-//! active databases in-process through its HTTP router.
+//! Wall-clock throughput benchmark for a single node serving active databases
+//! through its HTTP router, comparing in-process and out-of-process owner workers.
 //!
 //! ```text
 //! cargo bench --bench throughput
-//! BENCH_DBS=5000 BENCH_LATENCY_MS=20 BENCH_SECS=20 cargo bench --bench throughput
-//! # CPU cost of commits against full manifest tails:
-//! BENCH_THREADS=1 BENCH_DBS=8 BENCH_KEYS=1000 BENCH_VALUE_BYTES=256 BENCH_WRITE_PCT=100 \
-//!   BENCH_LATENCY_MS=30 BENCH_CLIENTS=256 cargo bench --bench throughput
+//! BENCH_WORKERS=process BENCH_DBS=8 BENCH_CLIENTS=32 BENCH_WRITE_PCT=0 \
+//!   BASERUNNA_LOG=error cargo bench --bench throughput
 //! ```
 //!
-//! | variable           | default | meaning                                              |
-//! | ------------------ | ------- | ---------------------------------------------------- |
-//! | `BENCH_DBS`        | 2000    | active databases                                     |
-//! | `BENCH_CLIENTS`    | 64      | concurrent clients                                   |
-//! | `BENCH_SECS`       | 10      | measured duration                                    |
-//! | `BENCH_WRITE_PCT`  | 10      | percentage of requests that are writes               |
-//! | `BENCH_LATENCY_MS` | 0       | added per object-store request (20 emulates S3)      |
-//! | `BENCH_CACHE_MB`   | 64      | block cache budget                                   |
-//! | `BENCH_THREADS`    | 4       | runtime worker threads                               |
-//! | `BENCH_KEYS`       | 1       | keys per database, preloaded and then written        |
-//! | `BENCH_VALUE_BYTES`| 8       | bytes per written value                              |
-//! | `BENCH_TAIL_KB`    | default | manifest tail limit (`tail_max_bytes`) in KiB        |
+//! | variable              | default    | meaning                                              |
+//! | --------------------- | ---------- | ---------------------------------------------------- |
+//! | `BENCH_WORKERS`       | in-process | `in-process` or `process`                            |
+//! | `BENCH_STORE`         | mem / fs   | `mem` or `fs`; defaults to `fs` in `process` mode    |
+//! | `BENCH_WORKER_THREADS`| 1          | Tokio threads per child worker process               |
+//! | `BENCH_DBS`           | 2000       | active databases                                     |
+//! | `BENCH_DBS_PER_USER`  | 200        | databases per owner                                  |
+//! | `BENCH_CLIENTS`       | 64         | concurrent clients                                   |
+//! | `BENCH_SECS`          | 10         | measured duration                                    |
+//! | `BENCH_WRITE_PCT`     | 10         | percentage of requests that are writes               |
+//! | `BENCH_LATENCY_MS`    | 0          | delay per object-store request in `in-process` mode  |
+//! | `BENCH_CACHE_MB`      | 64         | block cache budget                                   |
+//! | `BENCH_THREADS`       | 4          | server runtime worker threads                        |
+//! | `BENCH_KEYS`          | 1          | keys per database, preloaded and then written        |
+//! | `BENCH_VALUE_BYTES`   | 8          | bytes per written value                              |
+//! | `BENCH_TAIL_KB`       | default    | manifest `tail_max_bytes` limit in KiB               |
 
 use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{call_router, node_config};
+use baserunna::worker_process::ProcessWorkersConfig;
 use baserunna_storage::store::metered::MeteredStore;
-use baserunna_storage::store::{DynStore, MemStore};
+use baserunna_storage::store::{DynStore, FsStore, MemStore};
 use baserunna_util::env::Env;
 use baserunna_util::rng::Rng;
 use bytes::Bytes;
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,7 +42,9 @@ fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-const DBS_PER_USER: usize = 200;
+fn env_str(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
 
 fn cpu_secs() -> f64 {
     let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -49,6 +55,50 @@ fn cpu_secs() -> f64 {
     };
     let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     secs(u.ru_utime) + secs(u.ru_stime)
+}
+
+fn proc_cpu_secs(pids: &[u32]) -> f64 {
+    // SAFETY: sysconf(_SC_CLK_TCK) is a read-only POSIX query.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let mut total = 0.0;
+    for &pid in pids {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some((_, rest)) = text.rsplit_once(')') else { continue };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // Fields after ')': 0=state, ..., 11=utime, 12=stime.
+        let utime: u64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let stime: u64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
+        total += (utime + stime) as f64 / hz;
+    }
+    total
+}
+
+fn proc_rss_bytes(pids: &[u32]) -> u64 {
+    let mut total = 0u64;
+    for &pid in pids {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                total += kb * 1024;
+            }
+        }
+    }
+    total
+}
+
+fn find_worker_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("BENCH_BIN") {
+        return PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    for anc in exe.ancestors() {
+        let cand = anc.join("baserunna");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    panic!("build the `baserunna` binary first (e.g. `cargo build --release --bin baserunna`) or set BENCH_BIN");
 }
 
 fn value(seed: u64, len: usize) -> Bytes {
@@ -62,7 +112,16 @@ fn main() {
 }
 
 async fn bench(threads: usize) {
+    let workers_mode = env_str("BENCH_WORKERS", "in-process");
+    let use_process = match workers_mode.as_str() {
+        "in-process" => false,
+        "process" => true,
+        other => panic!("invalid BENCH_WORKERS {other:?} (expected in-process or process)"),
+    };
+    let store_mode = env_str("BENCH_STORE", if use_process { "fs" } else { "mem" });
+    let worker_threads = env("BENCH_WORKER_THREADS", 1) as usize;
     let dbs = env("BENCH_DBS", 2000) as usize;
+    let dbs_per_user = env("BENCH_DBS_PER_USER", 200).max(1) as usize;
     let clients = env("BENCH_CLIENTS", 64) as usize;
     let secs = env("BENCH_SECS", 10);
     let write_pct = env("BENCH_WRITE_PCT", 10);
@@ -71,24 +130,49 @@ async fn bench(threads: usize) {
     let value_bytes = env("BENCH_VALUE_BYTES", 8) as usize;
     baserunna_util::log::set_level(Some(baserunna_util::log::Level::Error));
 
-    let store = Arc::new(MeteredStore::new(Arc::new(MemStore::with_system_clock()), 0));
+    let temp_dir = if store_mode == "fs" {
+        let dir = std::env::temp_dir().join(format!("baserunna-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create bench dir");
+        Some(dir)
+    } else {
+        None
+    };
+
+    let base_store: DynStore = match store_mode.as_str() {
+        "mem" => {
+            assert!(!use_process, "BENCH_WORKERS=process requires BENCH_STORE=fs");
+            Arc::new(MemStore::with_system_clock())
+        }
+        "fs" => Arc::new(FsStore::new(temp_dir.as_ref().unwrap()).expect("FsStore")),
+        other => panic!("invalid BENCH_STORE {other:?} (expected mem or fs)"),
+    };
+    let store = Arc::new(MeteredStore::new(base_store, 0));
     let mut cfg = node_config("bench", "http://127.0.0.1:0");
     cfg.engine.cache_bytes = env("BENCH_CACHE_MB", 64) as usize * 1024 * 1024;
     cfg.engine.tail_max_bytes = env("BENCH_TAIL_KB", cfg.engine.tail_max_bytes as u64 / 1024) as usize * 1024;
+    if use_process {
+        cfg.process_workers = Some(ProcessWorkersConfig {
+            worker_bin: find_worker_bin(),
+            store_url: format!("fs:{}", temp_dir.as_ref().unwrap().display()),
+            disk_cache: None,
+            worker_threads,
+        });
+    }
     let dyn_store: DynStore = store.clone();
     let node = Node::start(cfg, Arc::new(Env::real()), dyn_store, Services::local()).await.expect("node starts");
     let router = baserunna::api::router(node.clone());
 
     let t0 = Instant::now();
     let mut tokens = Vec::new();
-    for u in 0..dbs.div_ceil(DBS_PER_USER) {
+    for u in 0..dbs.div_ceil(dbs_per_user) {
         let body = json!({"email": format!("u{u}@bench.test"), "password": "password-123"});
         let r = call_router(&router, "POST", "/v1/auth/signup", "", Bytes::from(body.to_string())).await;
         tokens.push(r.json()["token"].as_str().expect("token").to_string());
     }
     let tokens = Arc::new(tokens);
     for d in 0..dbs {
-        let t = &tokens[d / DBS_PER_USER];
+        let t = &tokens[d / dbs_per_user];
         let body = Bytes::from(json!({"name": format!("d{d}")}).to_string());
         let r = call_router(&router, "POST", "/v1/dbs", t, body).await;
         assert_eq!(r.status, 201, "create db d{d}");
@@ -98,11 +182,18 @@ async fn bench(threads: usize) {
             assert_eq!(r.status, 200, "seed d{d}");
         }
     }
-    eprintln!("setup: {dbs} databases in {:.1}s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "setup: {dbs} databases ({} owners, mode={workers_mode}, store={store_mode}) in {:.1}s",
+        tokens.len(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let worker_pids: Vec<u32> = node.process_workers().map(|pw| pw.running_pids()).unwrap_or_default();
 
     store.set_latency_ms(latency);
     let before = store.total();
     let cpu_before = cpu_secs();
+    let worker_cpu_before = proc_cpu_secs(&worker_pids);
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let mut hs = Vec::new();
@@ -114,7 +205,7 @@ async fn bench(threads: usize) {
             let mut errors = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 let d = rng.usize(dbs);
-                let t = &tokens[d / DBS_PER_USER];
+                let t = &tokens[d / dbs_per_user];
                 let path = format!("/v1/dbs/d{d}/kv/k{}", rng.below(keys));
                 let t1 = Instant::now();
                 let r = if rng.below(100) < write_pct {
@@ -140,15 +231,19 @@ async fn bench(threads: usize) {
         errors += e;
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let cpu = cpu_secs() - cpu_before;
+    let server_cpu = cpu_secs() - cpu_before;
+    let worker_cpu = proc_cpu_secs(&worker_pids) - worker_cpu_before;
+    let total_cpu = server_cpu + worker_cpu;
+    let worker_rss = proc_rss_bytes(&worker_pids);
     let reqs = store.total().total() - before.total();
     lat.sort_unstable();
     let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied();
     let ms = |v: Option<u32>| v.map(|v| v as f64 / 1000.0).unwrap_or(0.0);
     let cache = node.engine.shared.cache.stats();
     println!(
-        "throughput: {dbs} dbs × {keys} keys of {value_bytes} B, {clients} clients, {threads} threads, \
-         {write_pct}% writes, {latency} ms store latency"
+        "throughput ({workers_mode}, store={store_mode}): {dbs} dbs ({} owners) × {keys} keys of {value_bytes} B, \
+         {clients} clients, {threads} server threads, {write_pct}% writes, {latency} ms store latency",
+        tokens.len()
     );
     println!(
         "  ops/s            {:.0} ({} ops in {elapsed:.1}s, {errors} errors)",
@@ -161,13 +256,34 @@ async fn bench(threads: usize) {
         ms(pct(0.99)),
         ms(lat.last().copied())
     );
-    println!(
-        "  cpu              {:.1} µs per op ({:.0}% of one core)",
-        cpu * 1e6 / lat.len().max(1) as f64,
-        cpu * 100.0 / elapsed
-    );
-    println!("  store requests   {:.3} per op", reqs / lat.len().max(1) as f64);
-    println!("  open handles     {}", node.engine.open_count());
-    println!("  cache            {} bytes in {} entries", cache.bytes, cache.entries);
-    node.stop();
+    let ops = lat.len().max(1) as f64;
+    if use_process {
+        println!(
+            "  cpu              total {:.1} µs/op (server {:.1} + workers {:.1}; {:.0}% + {:.0}% core)",
+            total_cpu * 1e6 / ops,
+            server_cpu * 1e6 / ops,
+            worker_cpu * 1e6 / ops,
+            server_cpu * 100.0 / elapsed,
+            worker_cpu * 100.0 / elapsed
+        );
+        println!(
+            "  workers          {} procs ({worker_threads} threads each), total RSS {:.1} MiB ({:.1} MiB/worker)",
+            worker_pids.len(),
+            worker_rss as f64 / (1024.0 * 1024.0),
+            worker_rss as f64 / (1024.0 * 1024.0) / worker_pids.len().max(1) as f64
+        );
+    } else {
+        println!(
+            "  cpu              {:.1} µs per op ({:.0}% of one core)",
+            server_cpu * 1e6 / ops,
+            server_cpu * 100.0 / elapsed
+        );
+        println!("  store requests   {:.3} per op", reqs / ops);
+        println!("  open handles     {}", node.open_db_count());
+        println!("  cache            {} bytes in {} entries", cache.bytes, cache.entries);
+    }
+    node.shutdown().await;
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -16,7 +16,7 @@ use crate::cluster::{
 };
 use crate::meta::DbRecord;
 use crate::node::{Deadline, Meter, Node, Principal};
-use crate::worker::{WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, Worker, WorkerContext};
+use crate::worker::{WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, WORKER_LEASE_HOLDER_HEADER, Worker, WorkerContext};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State};
@@ -483,6 +483,13 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                             if (is_delete_db && r.status().is_success()) || r.status() == StatusCode::NOT_FOUND {
                                 node.forget_db_name(&rec.owner_id, &rec.name);
                             }
+                            if (r.status() == StatusCode::SERVICE_UNAVAILABLE
+                                || r.status() == StatusCode::NOT_FOUND
+                                || (is_delete_db && r.status().is_success()))
+                                && let Some(pw) = node.process_workers()
+                            {
+                                pw.forget_lease(&rec.id);
+                            }
                             return Ok(forwarded(r, target));
                         }
                         Err(te) if te.maybe_delivered && !idempotent => {
@@ -519,6 +526,13 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                             if (is_delete_db && r.status().is_success()) || r.status() == StatusCode::NOT_FOUND {
                                 node.forget_db_name(&rec.owner_id, &rec.name);
                             }
+                            if (r.status() == StatusCode::SERVICE_UNAVAILABLE
+                                || r.status() == StatusCode::NOT_FOUND
+                                || (is_delete_db && r.status().is_success()))
+                                && let Some(pw) = node.process_workers()
+                            {
+                                pw.forget_lease(&rec.id);
+                            }
                             return Ok(forwarded(r, target));
                         }
                         Err(te) => {
@@ -543,20 +557,40 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
             } else {
                 None
             };
-            let wctx = WorkerContext { user_id: principal.user.id.clone(), rec: rec.clone(), access, org_name };
+            let wctx = WorkerContext {
+                user_id: principal.user.id.clone(),
+                rec: rec.clone(),
+                access,
+                org_name,
+                has_peers: node.has_live_peers(),
+            };
+            req.headers_mut().remove(http::header::AUTHORIZATION);
+            req.headers_mut().remove(http::header::COOKIE);
+            req.headers_mut().remove(CLUSTER_KEY_HEADER);
             req.headers_mut().insert(WORKER_CONTEXT_HEADER, wctx.encode_header()?);
             if !req.headers().contains_key(DEADLINE_HEADER) {
                 let remaining =
                     deadline.instant().saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64;
                 req.headers_mut().insert(DEADLINE_HEADER, HeaderValue::from(node.now_ms() + remaining));
             }
-            let mut r = node.worker_transport.call(&rec.owner_id, req).await.map_err(|te| Error::Unavailable {
+            let mut r = node.call_worker(&rec.owner_id, req).await.map_err(|te| Error::Unavailable {
                 message: format!("owner worker unavailable: {}", te.message),
                 retry_after_ms: Some(100),
                 outcome_unknown: te.maybe_delivered,
             })?;
+            let lease_hdr = r.headers_mut().remove(WORKER_LEASE_HOLDER_HEADER);
+            if let Some(pw) = node.process_workers() {
+                if r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    pw.forget_lease(&rec.id);
+                } else if let Some(holder) = lease_hdr.and_then(|v| v.to_str().ok().map(str::to_string)) {
+                    pw.record_lease(&rec.owner_id, &rec.id, holder);
+                }
+            }
             let db_gone = r.headers_mut().remove(WORKER_DB_GONE_HEADER).is_some();
             if db_gone && attempt == 0 && !name.starts_with("id:") {
+                if let Some(pw) = node.process_workers() {
+                    pw.forget_lease(&rec.id);
+                }
                 match node.resolve_db_strong(&principal, &name).await {
                     Err(Error::NotFound(_)) => {
                         node.forget_db_name(&rec.owner_id, &rec.name);
@@ -613,9 +647,15 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                 }
             }
             node.forget_db_name(&rec.owner_id, &rec.name);
+            if let Some(pw) = node.process_workers() {
+                pw.forget_lease(&rec.id);
+            }
         }
         if resp.status() == StatusCode::NOT_FOUND {
             node.forget_db_name(&rec.owner_id, &rec.name);
+            if let Some(pw) = node.process_workers() {
+                pw.forget_lease(&rec.id);
+            }
         }
         Ok(resp)
     }
@@ -632,6 +672,7 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
         if wctx.rec.owner_id != worker.owner_id {
             return Err(Error::internal("worker received request for another owner"));
         }
+        worker.set_has_peers(wctx.has_peers);
         let deadline = crate::node::current_deadline().unwrap_or_else(|| {
             Deadline::new(request_deadline(worker.now_ms(), worker.cfg.engine.commit_timeout_ms, req.headers()))
         });
@@ -664,6 +705,7 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
                 return Ok(resp);
             }
         };
+        let db_handle = db.clone();
         req.extensions_mut().insert(DbCtx {
             user_id: wctx.user_id,
             rec: wctx.rec,
@@ -672,7 +714,11 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
             db,
             deadline,
         });
-        Ok(next.run(req).await)
+        let mut resp = next.run(req).await;
+        if let Ok(v) = HeaderValue::from_str(&db_handle.lease_holder().unwrap_or_default()) {
+            resp.headers_mut().insert(WORKER_LEASE_HOLDER_HEADER, v);
+        }
+        Ok(resp)
     })
     .await;
     res.unwrap_or_else(|e| e.into_response())
@@ -745,7 +791,11 @@ async fn request_context(State(node): State<Arc<Node>>, mut req: Request, next: 
             let wait = request_allowance(&node, &req);
             let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
                 || events::is_query(req.method(), req.uri().path());
-            let req = req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone())));
+            let req = if http_body::Body::is_end_stream(req.body()) {
+                req
+            } else {
+                req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone())))
+            };
             let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally.clone(), next.run(req)));
             let resp = match run_until_deadline(&deadline, wait, run).await {
                 Some(resp) => resp,
@@ -1181,6 +1231,9 @@ pub(crate) use watch;
 /// Sets `Connection: close` if the handler returned without consuming the
 /// request body, avoiding reuse of a connection that hyper will close.
 async fn close_if_body_unread(req: Request, next: Next) -> Response {
+    if http_body::Body::is_end_stream(req.body()) {
+        return next.run(req).await;
+    }
     let (parts, body) = req.into_parts();
     let (body, consumed) = body::TrackedBody::new(body);
     let mut resp = next.run(Request::from_parts(parts, Body::new(body))).await;
@@ -1206,11 +1259,11 @@ async fn commit_notice(State(node): State<Arc<Node>>, body: Bytes) -> Response {
     let Ok(target) = serde_json::from_slice::<OwnerBody>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if node.worker_if_running(&target.owner_id).is_some()
+    if node.worker_is_running(&target.owner_id)
         && let Ok(req) =
             Request::post("/internal/v1/notice").header("content-type", "application/json").body(Body::from(body))
     {
-        let _ = node.worker_transport.call(&target.owner_id, req).await;
+        let _ = node.call_worker(&target.owner_id, req).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1230,11 +1283,193 @@ async fn server_internal_bind(State(node): State<Arc<Node>>, body: Bytes) -> Res
         .header("content-type", "application/json")
         .body(Body::from(body))
         .map_err(|e| Error::internal(e.to_string()))?;
-    node.worker_transport.call(&target.owner_id, req).await.map_err(|te| Error::Unavailable {
+    node.call_worker(&target.owner_id, req).await.map_err(|te| Error::Unavailable {
         message: format!("owner worker unavailable: {}", te.message),
         retry_after_ms: Some(100),
         outcome_unknown: te.maybe_delivered,
     })
+}
+
+#[derive(serde::Deserialize)]
+struct HostDbBody {
+    db: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HostNoticeBody {
+    owner_id: String,
+    db: String,
+    version: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct HostForwardBindBody {
+    holder: String,
+    owner_id: String,
+    db: String,
+    bind: String,
+}
+
+async fn host_db_exists(State(node): State<Arc<Node>>, axum::Json(b): axum::Json<HostDbBody>) -> Result<Response> {
+    let exists = node.db_owner(&b.db).await?.is_some();
+    Ok(axum::Json(json!({"exists": exists})).into_response())
+}
+
+async fn host_notice(State(node): State<Arc<Node>>, axum::Json(b): axum::Json<HostNoticeBody>) -> Response {
+    if let Some(addr) = node.peer_home_addr(&b.db)
+        && let Ok(req) = node.internal_request("/internal/v1/notice", &b)
+    {
+        let _ = tokio::time::timeout(crate::worker::NOTICE_TIMEOUT, node.services.transport.call(&addr, req)).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn host_forward_bind(State(node): State<Arc<Node>>, axum::Json(b): axum::Json<HostForwardBindBody>) -> Response {
+    let Some(addr) = node.addr_of_or_refresh(&b.holder).await.filter(|a| *a != node.cfg.addr) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    probe::hit(Probe::BindForwarded);
+    let fwd = ForwardedBind { owner_id: b.owner_id, db: b.db, bind: b.bind };
+    match node.forward_internal(&b.holder, &addr, "/internal/v1/events/bind", &fwd).await {
+        Ok(j) => axum::Json(j).into_response(),
+        Err(Ok(e)) => e.into_response(),
+        Err(Err(te)) => {
+            if !te.maybe_delivered {
+                node.mark_suspect(&b.holder);
+            }
+            Error::Unavailable {
+                message: format!("bind outcome unknown: {}", te.message),
+                retry_after_ms: Some(500),
+                outcome_unknown: te.maybe_delivered,
+            }
+            .into_response()
+        }
+    }
+}
+
+/// Builds the local Unix-socket router that serves host callbacks from child worker processes.
+pub(crate) fn host_router(node: Arc<Node>) -> Router {
+    Router::new()
+        .route("/internal/v1/host/db-exists", post(host_db_exists))
+        .route("/internal/v1/host/notice", post(host_notice))
+        .route("/internal/v1/host/events/bind", post(host_forward_bind).layer(DefaultBodyLimit::max(BIND_BODY_MAX)))
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(META_BODY_MAX))
+        .with_state(node)
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerLeaseQuery {
+    open: Option<u8>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerShutdownBody {
+    per_db_ms: u64,
+}
+
+async fn worker_lease_holder(
+    State(worker): State<Arc<Worker>>,
+    axum::extract::Path(db_id): axum::extract::Path<String>,
+    QueryOf(q): QueryOf<WorkerLeaseQuery>,
+) -> Response {
+    if q.open == Some(1) {
+        let db = worker.engine.db(&db_id);
+        let _ = db.open(false).await;
+    }
+    let open_db = worker.engine.db_if_open(&db_id).filter(|d| d.current().is_some());
+    let open = open_db.is_some();
+    let holder = open_db.and_then(|d| d.lease_holder());
+    axum::Json(json!({"open": open, "holder": holder})).into_response()
+}
+
+async fn worker_is_deleted(
+    State(worker): State<Arc<Worker>>,
+    axum::Json(rec): axum::Json<DbRecord>,
+) -> Result<Response> {
+    let deleted = worker.is_db_manifest_deleted(&rec).await?;
+    Ok(axum::Json(json!({"deleted": deleted})).into_response())
+}
+
+async fn worker_mark_deleted(State(worker): State<Arc<Worker>>, axum::Json(b): axum::Json<HostDbBody>) -> Response {
+    worker.mark_db_deleted(&b.db).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerDrainBody {
+    #[serde(default)]
+    draining: bool,
+    #[serde(default)]
+    end_waits: bool,
+}
+
+async fn worker_drain(State(worker): State<Arc<Worker>>, axum::Json(b): axum::Json<WorkerDrainBody>) -> Response {
+    if b.draining {
+        worker.drain();
+    }
+    if b.end_waits {
+        worker.engine.end_waits();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn worker_shutdown(
+    State((worker, shutdown)): State<(Arc<Worker>, Arc<crate::worker_process::Latch>)>,
+    axum::Json(b): axum::Json<WorkerShutdownBody>,
+) -> Response {
+    worker.drain();
+    worker.engine.end_waits();
+    worker.engine.begin_stopping();
+    let released = worker.engine.release_leases(Duration::from_millis(b.per_db_ms)).await;
+    shutdown.trigger();
+    let mut resp = axum::Json(json!({"released": released})).into_response();
+    resp.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+/// Scopes logging, timing, and request deadlines inside a standalone worker process.
+async fn worker_request_context(State(worker): State<Arc<Worker>>, req: Request, next: Next) -> Response {
+    let rid = req.headers().get(REQUEST_ID_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("0");
+    let ctx = log::Context { node: worker.id.as_str().into(), request_id: rid.into() };
+    let started = tokio::time::Instant::now();
+    let tally = Arc::new(timing::Tally::default());
+    let mut resp = log::scoped(ctx, {
+        let tally = tally.clone();
+        let worker = worker.clone();
+        async move {
+            let deadline =
+                Deadline::new(request_deadline(worker.now_ms(), worker.cfg.engine.commit_timeout_ms, req.headers()));
+            let wait = match events::is_query(req.method(), req.uri().path()) {
+                true => Duration::from_millis(worker.cfg.query_limits.max_ms),
+                false => long_poll_wait(&req),
+            };
+            let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+                || events::is_query(req.method(), req.uri().path());
+            let req = if http_body::Body::is_end_stream(req.body()) {
+                req
+            } else {
+                req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone())))
+            };
+            let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally.clone(), next.run(req)));
+            match run_until_deadline(&deadline, wait, run).await {
+                Some(resp) => resp,
+                None => Error::Unavailable {
+                    message: "request deadline exceeded".into(),
+                    retry_after_ms: Some(1000),
+                    outcome_unknown: !idempotent,
+                }
+                .into_response(),
+            }
+        }
+    })
+    .await;
+    if !resp.headers().contains_key(SERVER_TIMING_HEADER)
+        && let Ok(v) = HeaderValue::from_str(&tally.server_timing(started.elapsed()))
+    {
+        resp.headers_mut().insert(SERVER_TIMING_HEADER, v);
+    }
+    resp
 }
 
 async fn healthz(State(node): State<Arc<Node>>) -> Response {
@@ -1284,6 +1519,23 @@ pub(crate) fn worker_router(worker: Arc<Worker>) -> Router {
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(PARSED_JSON_MAX_BYTES.min(worker.cfg.max_json_body)))
         .with_state(worker)
+}
+
+/// Builds the Unix-socket HTTP router for a standalone child worker process.
+pub(crate) fn standalone_worker_router(worker: Arc<Worker>, shutdown: Arc<crate::worker_process::Latch>) -> Router {
+    let data_and_internal =
+        worker_router(worker.clone()).layer(middleware::from_fn_with_state(worker.clone(), worker_request_context));
+    let control = Router::new()
+        .route("/internal/v1/worker/lease/{db}", get(worker_lease_holder))
+        .route("/internal/v1/worker/is-deleted", post(worker_is_deleted))
+        .route("/internal/v1/worker/mark-deleted", post(worker_mark_deleted))
+        .route("/internal/v1/worker/drain", post(worker_drain))
+        .with_state(worker.clone())
+        .merge(
+            Router::new().route("/internal/v1/worker/shutdown", post(worker_shutdown)).with_state((worker, shutdown)),
+        )
+        .layer(DefaultBodyLimit::max(META_BODY_MAX));
+    data_and_internal.merge(control).layer(middleware::from_fn(close_if_body_unread))
 }
 
 /// Mounts all database routes on the node server and forwards them to [`db_proxy`].

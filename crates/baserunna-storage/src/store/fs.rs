@@ -1,7 +1,7 @@
-//! Local filesystem object store for single-node development.
+//! Local filesystem object store for local development and multi-process testing.
 //!
 //! Each object is a file prefixed with a 16-byte random etag. Writes rename a temporary file into
-//! place under a store-owned mutex. The store holds an exclusive lock on its root directory.
+//! place under an in-process mutex and a cross-process file lock on `.lock`.
 
 use super::*;
 use parking_lot::Mutex;
@@ -10,29 +10,30 @@ use std::path::{Path, PathBuf};
 const ETAG_LEN: usize = 16;
 const LOCK_FILE: &str = ".lock";
 
+struct FileLockGuard<'a>(&'a std::fs::File);
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct FsStore {
     root: PathBuf,
     cas_lock: Arc<Mutex<()>>,
-    _dir_lock: std::fs::File,
+    lock_file: Arc<std::fs::File>,
 }
 
 impl FsStore {
-    /// Open or create a store in `root`. Fails if another `FsStore` holds the directory lock.
+    /// Opens or creates a store in `root`.
+    ///
+    /// Multiple processes can open the same directory. Conditional writes acquire a lock on `.lock`.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<FsStore> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(LOCK_FILE))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!("data directory {} is in use by another process", root.display()),
-                ));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
-        Ok(FsStore { root, cas_lock: Arc::new(Mutex::new(())), _dir_lock: lock })
+        let lock_file =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(LOCK_FILE))?;
+        Ok(FsStore { root, cas_lock: Arc::new(Mutex::new(())), lock_file: Arc::new(lock_file) })
     }
 
     fn path(&self, key: &str) -> SResult<PathBuf> {
@@ -78,7 +79,14 @@ impl FsStore {
         }
     }
 
-    fn put_blocking(root: &Path, cas_lock: &Mutex<()>, path: &Path, data: &[u8], mode: &PutMode) -> SResult<String> {
+    fn put_blocking(
+        root: &Path,
+        cas_lock: &Mutex<()>,
+        lock_file: &std::fs::File,
+        path: &Path,
+        data: &[u8],
+        mode: &PutMode,
+    ) -> SResult<String> {
         let mut tag = [0u8; ETAG_LEN];
         aws_lc_rs::rand::fill(&mut tag).map_err(|_| StoreError::Fatal("rng".into()))?;
         let dir = path.parent().unwrap_or(root);
@@ -89,6 +97,8 @@ impl FsStore {
         buf.extend_from_slice(data);
         std::fs::write(&tmp, &buf).map_err(|e| StoreError::Unavailable(e.to_string()))?;
         let _g = cas_lock.lock();
+        lock_file.lock().map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let _fg = FileLockGuard(lock_file);
         let ok = match mode {
             PutMode::Overwrite => true,
             PutMode::Create => Self::current_etag(path)?.is_none(),
@@ -188,7 +198,8 @@ impl ObjectStore for FsStore {
             let path = self.path(key)?;
             let root = self.root.clone();
             let lock = self.cas_lock.clone();
-            blocking(move || Self::put_blocking(&root, &lock, &path, &data, &mode)).await
+            let lock_file = self.lock_file.clone();
+            blocking(move || Self::put_blocking(&root, &lock, &lock_file, &path, &data, &mode)).await
         })
     }
 
@@ -255,15 +266,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_directory_has_one_store_at_a_time() {
-        let dir = std::env::temp_dir().join(format!("baserunna-fs-lock-test-{}", std::process::id()));
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multiple_stores_share_directory_and_serialize_cas() {
+        let dir = std::env::temp_dir().join(format!("baserunna-fs-shared-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = FsStore::new(&dir).unwrap();
-        let e = FsStore::new(&dir).err().expect("a second store on the same directory must fail");
-        assert!(e.to_string().contains("in use by another process"), "{e}");
-        drop(first);
-        FsStore::new(&dir).expect("the lock is released with the store");
+        let second = FsStore::new(&dir).unwrap();
+        let e1 = first.put("d/m", Bytes::from_static(b"one"), PutMode::Create).await.unwrap();
+        assert_eq!(
+            second.put("d/m", Bytes::from_static(b"two"), PutMode::Create).await,
+            Err(StoreError::PreconditionFailed)
+        );
+        let e2 = second.put("d/m", Bytes::from_static(b"two"), PutMode::IfMatch(e1.clone())).await.unwrap();
+        assert_eq!(
+            first.put("d/m", Bytes::from_static(b"three"), PutMode::IfMatch(e1)).await,
+            Err(StoreError::PreconditionFailed)
+        );
+        let g = first.get("d/m", GetOpts::default()).await.unwrap();
+        assert_eq!((&g.data[..], g.etag.as_str()), (&b"two"[..], e2.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

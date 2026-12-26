@@ -292,6 +292,7 @@ impl ProcessWorkers {
             let _ = axum::serve(listener, router).with_graceful_shutdown(async move { shutdown_rx.wait().await }).await;
         });
         let client = UnixHttpClient::new(runtime_dir.clone());
+        let lease_ttl = Duration::from_millis(node.cfg.engine.lease_ms / 4).min(LEASE_CACHE_TTL);
         Ok(Arc::new(ProcessWorkers {
             cfg,
             runtime_dir,
@@ -302,7 +303,7 @@ impl ProcessWorkers {
             stopping: AtomicBool::new(false),
             running: Mutex::new(BTreeMap::new()),
             start_locks: Mutex::new(BTreeMap::new()),
-            lease_cache: TtlCache::new(LEASE_CACHE_TTL, 100_000),
+            lease_cache: TtlCache::new(lease_ttl, 100_000),
             host_shutdown,
         }))
     }

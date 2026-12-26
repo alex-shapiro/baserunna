@@ -455,8 +455,8 @@ async fn graceful_shutdown_releases_leases_and_cleans_runtime_dir() {
 async fn cluster_forwarding_cold_home_notices_and_event_bind() {
     baserunna_util::log::set_level(Some(baserunna_util::log::Level::Warn));
     let dir = TempDir::new("cluster");
-    let s1 = LiveServer::start("n1", dir.path(), 800).await;
-    let s2 = LiveServer::start("n2", dir.path(), 800).await;
+    let s1 = LiveServer::start("n1", dir.path(), 5_000).await;
+    let s2 = LiveServer::start("n2", dir.path(), 5_000).await;
     s1.node.refresh_members().await.unwrap();
     s2.node.refresh_members().await.unwrap();
 

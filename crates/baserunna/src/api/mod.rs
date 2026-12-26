@@ -16,7 +16,9 @@ use crate::cluster::{
 };
 use crate::meta::DbRecord;
 use crate::node::{Deadline, Meter, Node, Principal};
-use crate::worker::{WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, Worker, WorkerContext};
+use crate::worker::{
+    WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, WORKER_LEASE_HOLDER_HEADER, Worker, WorkerContext,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State};
@@ -483,6 +485,13 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                             if (is_delete_db && r.status().is_success()) || r.status() == StatusCode::NOT_FOUND {
                                 node.forget_db_name(&rec.owner_id, &rec.name);
                             }
+                            if (r.status() == StatusCode::SERVICE_UNAVAILABLE
+                                || r.status() == StatusCode::NOT_FOUND
+                                || (is_delete_db && r.status().is_success()))
+                                && let Some(pw) = node.process_workers()
+                            {
+                                pw.forget_lease(&rec.id);
+                            }
                             return Ok(forwarded(r, target));
                         }
                         Err(te) if te.maybe_delivered && !idempotent => {
@@ -518,6 +527,13 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                         Ok(r) => {
                             if (is_delete_db && r.status().is_success()) || r.status() == StatusCode::NOT_FOUND {
                                 node.forget_db_name(&rec.owner_id, &rec.name);
+                            }
+                            if (r.status() == StatusCode::SERVICE_UNAVAILABLE
+                                || r.status() == StatusCode::NOT_FOUND
+                                || (is_delete_db && r.status().is_success()))
+                                && let Some(pw) = node.process_workers()
+                            {
+                                pw.forget_lease(&rec.id);
                             }
                             return Ok(forwarded(r, target));
                         }
@@ -564,6 +580,14 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                 retry_after_ms: Some(100),
                 outcome_unknown: te.maybe_delivered,
             })?;
+            let lease_hdr = r.headers_mut().remove(WORKER_LEASE_HOLDER_HEADER);
+            if let Some(pw) = node.process_workers() {
+                if r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    pw.forget_lease(&rec.id);
+                } else if let Some(holder) = lease_hdr.and_then(|v| v.to_str().ok().map(str::to_string)) {
+                    pw.record_lease(&rec.id, holder);
+                }
+            }
             let db_gone = r.headers_mut().remove(WORKER_DB_GONE_HEADER).is_some();
             if db_gone && attempt == 0 && !name.starts_with("id:") {
                 if let Some(pw) = node.process_workers() {
@@ -683,6 +707,7 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
                 return Ok(resp);
             }
         };
+        let db_handle = db.clone();
         req.extensions_mut().insert(DbCtx {
             user_id: wctx.user_id,
             rec: wctx.rec,
@@ -691,7 +716,11 @@ async fn worker_db_routing(State(worker): State<Arc<Worker>>, mut req: Request, 
             db,
             deadline,
         });
-        Ok(next.run(req).await)
+        let mut resp = next.run(req).await;
+        if let Ok(v) = HeaderValue::from_str(&db_handle.lease_holder().unwrap_or_default()) {
+            resp.headers_mut().insert(WORKER_LEASE_HOLDER_HEADER, v);
+        }
+        Ok(resp)
     })
     .await;
     res.unwrap_or_else(|e| e.into_response())
@@ -1350,7 +1379,7 @@ async fn worker_lease_holder(
         let db = worker.engine.db(&db_id);
         let _ = db.open(false).await;
     }
-    let open_db = worker.engine.db_if_open(&db_id);
+    let open_db = worker.engine.db_if_open(&db_id).filter(|d| d.current().is_some());
     let open = open_db.is_some();
     let holder = open_db.and_then(|d| d.lease_holder());
     axum::Json(json!({"open": open, "holder": holder})).into_response()

@@ -786,8 +786,16 @@ impl Node {
     /// Returns `None` if this node should handle the request locally.
     pub(crate) async fn route(&self, owner_id: &str, db_id: &str, is_long_poll: bool) -> Option<(String, String)> {
         let live = self.live_members();
+        let has_peers = live.iter().any(|m| m.id != self.id)
+            || self.members.lock().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr);
         let (is_open, holder) = if let Some(pw) = self.process_workers.get() {
-            if is_long_poll { (false, None) } else { pw.lease_holder(owner_id, db_id, false).await }
+            if is_long_poll {
+                (false, None)
+            } else if !has_peers {
+                (true, pw.cached_lease_holder(db_id))
+            } else {
+                pw.lease_holder(owner_id, db_id, false).await
+            }
         } else {
             let open_db = self.worker_if_running(owner_id).and_then(|w| w.engine.db_if_open(db_id));
             let holder = (!is_long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();

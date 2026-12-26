@@ -29,6 +29,9 @@ pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 /// Internal response header set if the worker finds a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
+/// Internal response header carrying the database's active lease holder identity, if any.
+pub const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
+
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 

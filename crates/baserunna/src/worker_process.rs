@@ -342,6 +342,7 @@ impl ProcessWorkers {
         if g.get(owner_id).is_some_and(|cur| Arc::ptr_eq(cur, dead)) {
             g.remove(owner_id);
         }
+        self.lease_cache.retain(|_, _| false);
     }
 
     async fn ensure_worker(&self, owner_id: &str) -> std::result::Result<Arc<RunningWorker>, TransportError> {
@@ -527,6 +528,16 @@ impl ProcessWorkers {
         (open, holder)
     }
 
+    /// Returns the cached lease holder for `db_id` without issuing any IPC.
+    pub(crate) fn cached_lease_holder(&self, db_id: &str) -> Option<String> {
+        self.lease_cache.get(db_id).filter(|h| !h.is_empty())
+    }
+
+    /// Records the latest lease holder reported by a worker response for `db_id`.
+    pub(crate) fn record_lease(&self, db_id: &str, holder: String) {
+        self.lease_cache.store(db_id.to_string(), Some(holder), tokio::time::Instant::now());
+    }
+
     /// Invalidates any cached lease holder entry for `db_id`.
     pub(crate) fn forget_lease(&self, db_id: &str) {
         self.lease_cache.remove(db_id);
@@ -664,37 +675,27 @@ impl Transport for ProcessWorkerTransport {
         mut req: Request<Body>,
     ) -> BoxFut<'static, std::result::Result<Response<Body>, TransportError>> {
         req.extensions_mut().clear();
-        let running = self.pool.running.lock().get(owner_id).filter(|w| !w.exited.is_set()).cloned();
+        let target = match self.pool.running.lock().get(owner_id).filter(|w| !w.exited.is_set()).cloned() {
+            Some(worker) => Ok(worker),
+            None => Err(owner_id.to_string()),
+        };
         let pool = self.pool.clone();
-        if let Some(worker) = running {
-            return Box::pin(async move {
-                let resp = pool.client.call(&worker.authority, req).await;
-                match &resp {
-                    Ok(r) if r.status() == http::StatusCode::SERVICE_UNAVAILABLE => {
-                        pool.lease_cache.retain(|_, _| false);
-                    }
-                    Err(te) if !te.maybe_delivered => {
-                        worker.exited.trigger();
-                        worker.close_stdin();
-                    }
-                    _ => {}
-                }
-                resp
-            });
-        }
-        let owner = owner_id.to_string();
         Box::pin(async move {
-            let worker = pool.ensure_worker(&owner).await?;
+            let (worker, owner) = match target {
+                Ok(w) => (w, None),
+                Err(owner) => (pool.ensure_worker(&owner).await?, Some(owner)),
+            };
             let resp = pool.client.call(&worker.authority, req).await;
-            match &resp {
-                Ok(r) if r.status() == http::StatusCode::SERVICE_UNAVAILABLE => {
-                    // Clear cached lease hints if the worker rejected a write with NotOwner.
+            if let Err(te) = &resp
+                && !te.maybe_delivered
+            {
+                if let Some(owner) = owner {
+                    pool.mark_dead(&owner, &worker);
+                } else {
+                    worker.exited.trigger();
+                    worker.close_stdin();
                     pool.lease_cache.retain(|_, _| false);
                 }
-                Err(te) if !te.maybe_delivered => {
-                    pool.mark_dead(&owner, &worker);
-                }
-                _ => {}
             }
             resp
         })

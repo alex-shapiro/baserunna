@@ -507,13 +507,15 @@ async fn cluster_forwarding_cold_home_notices_and_event_bind() {
     let _ = non_home_srv.node.sys_read_strong().await.unwrap();
     non_home_srv.node.refresh_members().await.unwrap();
 
-    // Acquire leases on 16 databases while non_home is alone so a new peer is guaranteed to be
-    // the cold rendezvous home for at least one of them.
+    // Read each database before acquiring its lease so a stale empty lease cache would bounce
+    // forwarded writes once home2 joins.
     let nh_app = non_home_srv.node.router().unwrap();
     let mut leased = Vec::new();
     for i in 0..16 {
         let name = format!("cold{i}");
         let id = create_db(&nh_app, &alice, &name).await;
+        let (s, _, _) = call_app(&nh_app, "GET", &format!("/v1/dbs/{name}/kv"), &alice, Bytes::new()).await;
+        assert_eq!(s, 200);
         let (s, _, _) = call_app(&nh_app, "PUT", &format!("/v1/dbs/{name}/kv/seed"), &alice, Bytes::from("1")).await;
         assert_eq!(s, 200);
         leased.push((name, id));
@@ -523,17 +525,21 @@ async fn cluster_forwarding_cold_home_notices_and_event_bind() {
     home2.node.refresh_members().await.unwrap();
     non_home_srv.node.refresh_members().await.unwrap();
     let live2 = home2.node.live_members();
-    let (watch_name, _) = leased
+    let home2_dbs: Vec<String> = leased
         .iter()
-        .find(|(_, id)| cluster::rendezvous(id, &live2).is_some_and(|n| n.id == home2.node.id))
-        .expect("at least one of 16 databases should hash to home2")
-        .clone();
+        .filter(|(_, id)| cluster::rendezvous(id, &live2).is_some_and(|n| n.id == home2.node.id))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert!(!home2_dbs.is_empty(), "at least one of 16 databases should hash to home2");
 
     let home2_app = home2.node.router().unwrap();
-    // 3a. Cold-home lease discovery: write arriving at cold home2 discovers non_home's lease and forwards.
-    let (s, _, _) =
-        call_app(&home2_app, "PUT", &format!("/v1/dbs/{watch_name}/kv/fwd"), &alice, Bytes::from("ok")).await;
-    assert_eq!(s, 200);
+    // 3a. Cold-home lease discovery: writes arriving at cold home2 discover non_home's lease and succeed.
+    for name in &home2_dbs {
+        let (s, _, body) =
+            call_app(&home2_app, "PUT", &format!("/v1/dbs/{name}/kv/fwd"), &alice, Bytes::from("ok")).await;
+        assert_eq!(s, 200, "cold-home write on {name} failed: {}", String::from_utf8_lossy(&body));
+    }
+    let watch_name = home2_dbs[0].clone();
 
     // 3b. Commit notice: long-poll on home2 wakes promptly when non_home commits.
     let (s, _, cur) =

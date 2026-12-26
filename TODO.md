@@ -146,7 +146,7 @@ only.
 
 ## Nice-to-have
 
-- [ ] [nice-to-have · Process isolation] **Aggregate worker metrics into `/v1/admin/metrics` and `/healthz`.** In `BASERUNNA_WORKERS=process` mode, `/v1/admin/metrics` and the `open_databases`/`open_transactions` fields of `/healthz` reflect only the server process (`sys`). Collect raw histogram buckets and open counts from worker processes on demand and flush counters before idle worker exit.
+- [ ] [nice-to-have · Process isolation] **Aggregate worker metrics into `/v1/admin/metrics` and `/healthz`.** In process worker mode, `/v1/admin/metrics` and the open counts in `/healthz` cover only the server process. Collect raw histogram buckets and open counts from worker processes on demand. Flush worker counters before an idle worker exits.
 
 - [ ] [nice-to-have · Tenant resource exhaustion] **Improve the event query
       slot scheduler.** Two changes are open:

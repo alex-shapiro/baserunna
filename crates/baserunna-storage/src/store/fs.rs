@@ -27,7 +27,7 @@ pub struct FsStore {
 impl FsStore {
     /// Opens or creates a store in `root`.
     ///
-    /// Multiple processes may open the same directory; conditional writes serialize on `.lock`.
+    /// Multiple processes can open the same directory. Conditional writes acquire a lock on `.lock`.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<FsStore> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;

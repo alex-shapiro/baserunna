@@ -208,7 +208,7 @@ async fn distinct_owner_processes_isolate_and_recover_from_crash() {
     create_db(&app, &alice, "app").await;
     create_db(&app, &bob, "app").await;
 
-    // Exercise KV (including HTTP/2 client requests), table, and stream APIs on Alice and KV on Bob.
+    // Exercise KV with HTTP/1.1 and HTTP/2, table, and stream APIs on Alice, and KV on Bob.
     let (s, hdrs, _) = call_app(&app, "PUT", "/v1/dbs/app/kv/hello", &alice, Bytes::from("world")).await;
     assert_eq!(s, 200);
     assert!(hdrs.contains_key("server-timing"), "expected Server-Timing header from worker");
@@ -281,7 +281,8 @@ async fn distinct_owner_processes_isolate_and_recover_from_crash() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Account deletion flags personal DB manifests across the worker boundary (use Bob since Alice is sole admin).
+    // Account deletion marks personal DB manifests deleted across the worker boundary.
+    // Use Bob because Alice is the sole admin.
     let (s, _) = call_json(&app, "DELETE", "/v1/me", &bob, json!({"password": "password-123"})).await;
     assert_eq!(s, 200);
 
@@ -551,7 +552,7 @@ async fn cluster_forwarding_cold_home_notices_and_event_bind() {
     }
     let watch_name = home2_dbs[0].clone();
 
-    // 3b. Commit notice: long-poll on home2 wakes promptly when non_home commits.
+    // 3b. Commit notice: long-poll on home2 wakes promptly after non_home commits.
     let (s, _, cur) =
         call_app(&home2_app, "GET", &format!("/v1/dbs/{watch_name}/changes?after=0"), &alice, Bytes::new()).await;
     assert_eq!(s, 200, "changes: {}", String::from_utf8_lossy(&cur));

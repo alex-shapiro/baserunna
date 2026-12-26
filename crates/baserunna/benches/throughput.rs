@@ -10,19 +10,19 @@
 //! | variable              | default    | meaning                                              |
 //! | --------------------- | ---------- | ---------------------------------------------------- |
 //! | `BENCH_WORKERS`       | in-process | `in-process` or `process`                            |
-//! | `BENCH_STORE`         | mem / fs   | `mem` or `fs` (defaults to `fs` for `process`)       |
-//! | `BENCH_WORKER_THREADS`| 2          | Tokio threads per child worker process               |
+//! | `BENCH_STORE`         | mem / fs   | `mem` or `fs`; defaults to `fs` in `process` mode    |
+//! | `BENCH_WORKER_THREADS`| 1          | Tokio threads per child worker process               |
 //! | `BENCH_DBS`           | 2000       | active databases                                     |
-//! | `BENCH_DBS_PER_USER`  | 200        | databases per owner (controls worker count)          |
+//! | `BENCH_DBS_PER_USER`  | 200        | databases per owner                                  |
 //! | `BENCH_CLIENTS`       | 64         | concurrent clients                                   |
 //! | `BENCH_SECS`          | 10         | measured duration                                    |
 //! | `BENCH_WRITE_PCT`     | 10         | percentage of requests that are writes               |
-//! | `BENCH_LATENCY_MS`    | 0          | added per object-store request (`in-process` only)   |
+//! | `BENCH_LATENCY_MS`    | 0          | delay per object-store request in `in-process` mode  |
 //! | `BENCH_CACHE_MB`      | 64         | block cache budget                                   |
 //! | `BENCH_THREADS`       | 4          | server runtime worker threads                        |
 //! | `BENCH_KEYS`          | 1          | keys per database, preloaded and then written        |
 //! | `BENCH_VALUE_BYTES`   | 8          | bytes per written value                              |
-//! | `BENCH_TAIL_KB`       | default    | manifest tail limit (`tail_max_bytes`) in KiB        |
+//! | `BENCH_TAIL_KB`       | default    | manifest `tail_max_bytes` limit in KiB               |
 
 use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{call_router, node_config};
@@ -119,7 +119,7 @@ async fn bench(threads: usize) {
         other => panic!("invalid BENCH_WORKERS {other:?} (expected in-process or process)"),
     };
     let store_mode = env_str("BENCH_STORE", if use_process { "fs" } else { "mem" });
-    let worker_threads = env("BENCH_WORKER_THREADS", 2) as usize;
+    let worker_threads = env("BENCH_WORKER_THREADS", 1) as usize;
     let dbs = env("BENCH_DBS", 2000) as usize;
     let dbs_per_user = env("BENCH_DBS_PER_USER", 200).max(1) as usize;
     let clients = env("BENCH_CLIENTS", 64) as usize;

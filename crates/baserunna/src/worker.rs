@@ -99,7 +99,7 @@ pub(crate) trait WorkerHost: Send + Sync + 'static {
 
     /// Forwards a staged event bind to peer `holder`.
     ///
-    /// Returns `Ok(None)` if `holder` resolves to this node or has no known address.
+    /// Returns `Ok(None)` if `holder` is this node or its address is unknown.
     fn forward_bind(
         &self,
         holder: String,

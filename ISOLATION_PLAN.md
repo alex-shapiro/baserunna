@@ -204,10 +204,10 @@ tracking code.
 - [ ] Find the cause of the 81% loss of KV throughput in `iso3/cgroup`.
 - [x] Move each worker from milestone 3 into its own process and benchmark it.
       On a 4-vCPU host with `FsStore` and 1 Tokio thread per worker, Unix-socket
-      HTTP/1.1 IPC adds ~100 to 142 µs of CPU time per request and ~170 µs of
-      serial read latency (~16 to 19 MiB RSS per active owner). Throughput reaches
-      74% of in-process on 10% mixed writes and 92% on 100% writes; on pure cached
-      reads, IPC dominates CPU.
+      HTTP/1.1 IPC adds 100 to 142 µs of CPU time per request and 170 µs of
+      serial read latency. Each active owner process uses 16 to 19 MiB RSS.
+      Throughput is 74% of in-process on 10% writes and 92% on 100% writes.
+      On pure cached reads, IPC uses most of the CPU time.
 - [ ] Enforce `memory.max` and `cpu.max` on each owner cgroup. Set an equal
       `cpu.weight` for each worker. On hosts without cgroup v2, run workers
       without limits and log a startup warning.

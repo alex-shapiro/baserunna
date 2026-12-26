@@ -83,7 +83,7 @@ pub struct ProcessWorkersConfig {
     pub worker_threads: usize,
 }
 
-/// JSON configuration written as one line to a child worker's stdin on startup.
+/// JSON configuration written as a single line to a child worker's stdin on startup.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WorkerStartConfig {
     owner_id: String,
@@ -187,7 +187,7 @@ impl tower::Service<Uri> for UnixConnector {
     }
 }
 
-/// Pooled HTTP/1.1 client over local Unix domain sockets inside one runtime directory.
+/// Pooled HTTP/1.1 client over local Unix domain sockets in a runtime directory.
 #[derive(Clone)]
 struct UnixHttpClient {
     client: Client<UnixConnector, Body>,
@@ -683,7 +683,7 @@ impl ProcessWorkers {
         });
     }
 
-    /// Seals new worker creation, releases leases in all running workers concurrently, and exits them.
+    /// Blocks new worker spawns, releases leases in all running workers concurrently, and stops them.
     pub(crate) async fn shutdown(&self, per_db: Duration) -> Vec<String> {
         let workers: Vec<Arc<RunningWorker>> = {
             let g = self.running.lock();
@@ -856,8 +856,8 @@ fn create_runtime_dir(env: &Env) -> Result<PathBuf> {
 
 /// Runs the standalone worker process loop for `baserunna worker`.
 ///
-/// Reads one JSON [`WorkerStartConfig`] line from stdin, binds the worker Unix socket, writes
-/// `"ready\n"` to stdout, and serves requests until shutdown or parent stdin EOF.
+/// Reads a JSON [`WorkerStartConfig`] line from stdin, binds the worker Unix socket, and writes
+/// `"ready\n"` to stdout. Serves requests until shutdown or parent stdin EOF.
 pub fn run_worker_main() -> std::result::Result<(), String> {
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin);

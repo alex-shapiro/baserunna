@@ -1531,7 +1531,7 @@ content security policy.
 | `BASERUNNA_MAIL_WEBHOOK_URL`             | none                            | enables mail: each message is POSTed there as JSON           |
 | `BASERUNNA_MAIL_WEBHOOK_TOKEN`           | none                            | bearer token for the mail webhook                            |
 | `BASERUNNA_MAIL_FROM`                    | `Baserunna <noreply@localhost>` | sender passed to the webhook                                 |
-| `BASERUNNA_WORKERS`                      | `in-process`                    | `in-process` or `process` (one OS process per owner)         |
+| `BASERUNNA_WORKERS`                      | `in-process`                    | `in-process`, or `process` to isolate each owner             |
 | `BASERUNNA_WORKER_THREADS`               | 1                               | Tokio threads per owner worker process                       |
 
 Logs are written to stderr as JSON lines

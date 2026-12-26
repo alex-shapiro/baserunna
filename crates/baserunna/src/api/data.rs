@@ -290,7 +290,12 @@ async fn get_kv(Extension(ctx): Extension<DbCtx>, q: Params, req: Request) -> Re
     Ok(resp)
 }
 
-async fn put_kv(State(worker): State<Arc<Worker>>, Extension(ctx): Extension<DbCtx>, q: Params, req: Request) -> Result<J> {
+async fn put_kv(
+    State(worker): State<Arc<Worker>>,
+    Extension(ctx): Extension<DbCtx>,
+    q: Params,
+    req: Request,
+) -> Result<J> {
     ctx.require_write()?;
     let key = user_key(&raw_key(req.uri().path())?)?;
     let ttl_ms = q.get("ttl_ms").map(|v| v.parse::<u64>().map_err(|_| Error::invalid("bad ttl_ms"))).transpose()?;

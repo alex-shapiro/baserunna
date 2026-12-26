@@ -709,14 +709,20 @@ impl Sim {
         }
     }
 
-    /// Verifies that at most one engine (node or worker) holds an active lease per database.
+    /// Verifies that at most one engine holds an active lease per database.
     /// Also checks that any leased engine without an in-flight manifest write
     /// matches the latest manifest in object storage.
     fn check_oracles(&self) -> Result<(), String> {
         let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for i in self.up_nodes() {
             let Some(n) = self.node(i) else { continue };
-            for db in n.node.all_open_dbs() {
+            let open_dbs = n
+                .node
+                .engine
+                .open_dbs()
+                .into_iter()
+                .chain(n.node.workers().into_iter().flat_map(|w| w.engine.open_dbs()));
+            for db in open_dbs {
                 let Some((write_seq, etag, in_flight)) = db.leased_view() else { continue };
                 holders.entry(db.id.clone()).or_default().push(format!("n{i}({})", db.shared().node_id));
                 if in_flight {

@@ -389,7 +389,8 @@ impl Node {
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
-    /// Returns `None` once the node starts shutting down or has stopped.
+    ///
+    /// Returns `None` if the node is shutting down or stopped.
     pub fn worker(&self, owner_id: &str) -> Option<Arc<Worker>> {
         let mut workers = self.workers.lock();
         if let Some(w) = workers.get(owner_id) {
@@ -404,8 +405,8 @@ impl Node {
         Some(w)
     }
 
-    /// Returns the active worker for `owner_id` without starting a new worker.
-    pub fn worker_if_running(&self, owner_id: &str) -> Option<Arc<Worker>> {
+    /// Returns the running worker for `owner_id`, or `None` if not started.
+    pub(crate) fn worker_if_running(&self, owner_id: &str) -> Option<Arc<Worker>> {
         self.workers.lock().get(owner_id).cloned()
     }
 
@@ -415,32 +416,13 @@ impl Node {
     }
 
     /// Returns the transport used to forward requests to local owner workers.
-    pub fn worker_transport(&self) -> &Arc<dyn Transport> {
+    pub(crate) fn worker_transport(&self) -> &Arc<dyn Transport> {
         self.worker_transport.get().expect("worker transport is set at start")
-    }
-
-    /// Returns all open database handles across the system engine and every active worker.
-    pub fn all_open_dbs(&self) -> Vec<Arc<Db>> {
-        let mut dbs = self.engine.open_dbs();
-        for w in self.workers() {
-            dbs.extend(w.engine.open_dbs());
-        }
-        dbs
     }
 
     /// Returns the total count of open databases across the system engine and all active workers.
     pub fn open_db_count(&self) -> usize {
         self.engine.open_count() + self.workers().iter().map(|w| w.engine.open_count()).sum::<usize>()
-    }
-
-    /// Returns the total count of open transactions across all active workers.
-    pub fn open_txns_count(&self) -> usize {
-        self.workers().iter().map(|w| w.txns.len()).sum()
-    }
-
-    /// Returns the count of open transactions for `db_id` across all active workers.
-    pub fn open_txns_for_db(&self, db_id: &str) -> usize {
-        self.workers().iter().map(|w| w.txns.count_for_db(db_id)).sum()
     }
 
     /// Returns the active lease holder identity for `db_id` known to any worker or the system engine.
@@ -451,20 +433,14 @@ impl Node {
         self.workers().into_iter().find_map(|w| w.engine.db_if_open(db_id).and_then(|d| d.lease_holder()))
     }
 
-    /// Returns true if `db_id` exists in the system database (strong read).
-    pub async fn db_exists(&self, db_id: &str) -> Result<bool> {
-        let mut t = self.sys_read_strong().await?;
-        Ok(meta::get_db(&mut t, db_id).await?.is_some())
-    }
-
-    /// Resolves the owner ID of `db_id` from a strong system database read.
+    /// Returns the owner ID of `db_id` from a strong system database read.
     pub async fn db_owner(&self, db_id: &str) -> Result<Option<String>> {
         let mut t = self.sys_read_strong().await?;
         Ok(meta::get_db(&mut t, db_id).await?.map(|r| r.owner_id))
     }
 
-    /// Resolves the organization display name for `owner_id`, or `None` for personal owners.
-    pub async fn org_name_for(&self, owner_id: &str) -> Result<Option<String>> {
+    /// Returns the organization display name for `owner_id`, or `None` for personal owners.
+    pub(crate) async fn org_name_for(&self, owner_id: &str) -> Result<Option<String>> {
         if !meta::is_org_id(owner_id) {
             return Ok(None);
         }
@@ -496,8 +472,8 @@ impl Node {
         Ok(j)
     }
 
-    /// Checks via the owner's worker whether `rec`'s manifest is marked deleted.
-    pub async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
+    /// Returns true if `rec`'s manifest is marked deleted in the owner's worker.
+    pub(crate) async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
         let j = self.call_worker_json(&rec.owner_id, "/internal/v1/worker/is-deleted", rec).await?;
         Ok(j["deleted"].as_bool().unwrap_or(false))
     }
@@ -696,10 +672,9 @@ impl Node {
         let leave = self.run_meta(MetaCmd::Leave { id: self.id.clone() });
         let _ = tokio::time::timeout(Duration::from_secs(2), leave).await;
         let mut released = self.engine.release_leases(Duration::from_secs(2)).await;
-        let releases = futures_util::future::join_all(
-            workers.iter().map(|w| w.engine.release_leases(Duration::from_secs(2))),
-        )
-        .await;
+        let releases =
+            futures_util::future::join_all(workers.iter().map(|w| w.engine.release_leases(Duration::from_secs(2))))
+                .await;
         for r in releases {
             released.extend(r);
         }
@@ -804,12 +779,11 @@ impl Node {
         self.suspects.lock().get(node_id).is_some_and(|s| Instant::now() < s.until)
     }
 
-    /// Returns the `(node_id, addr)` of the peer that should handle a request for `db_id`, or
-    /// `None` if this node should handle the request locally.
+    /// Returns the `(node_id, addr)` of the peer that should handle a request for `db_id`.
     ///
-    /// Uses `lease_holder` when known (extracting its node ID prefix), or selects the rendezvous
-    /// home node from live members otherwise.
-    pub async fn peer_target(&self, db_id: &str, lease_holder: Option<&str>) -> Option<(String, String)> {
+    /// Returns `None` if this node should handle the request locally. Extracts the node ID from
+    /// `lease_holder` if known. Otherwise selects the rendezvous home node from live members.
+    pub(crate) async fn peer_target(&self, db_id: &str, lease_holder: Option<&str>) -> Option<(String, String)> {
         let target = match lease_holder {
             Some(h) => cluster::node_id_of(h).to_string(),
             None => {
@@ -1625,11 +1599,12 @@ impl Node {
 
     pub fn status_json(&self) -> Json {
         let cache = self.engine.shared.cache.stats();
+        let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
         json!({
             "node_id": self.id,
             "addr": self.cfg.addr,
             "open_databases": self.open_db_count(),
-            "open_transactions": self.open_txns_count(),
+            "open_transactions": open_txns,
             "memory": {
                 "used_bytes": self.engine.shared.memory.used(),
                 "limit_bytes": self.engine.shared.memory.limit(),

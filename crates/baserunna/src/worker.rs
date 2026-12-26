@@ -7,7 +7,6 @@ use axum::body::Body;
 use baserunna_storage::engine::{Committed, Db, Engine};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
 use baserunna_storage::events::maint::Maintainer;
-use baserunna_storage::queries::Queries;
 use baserunna_storage::txns::OpenTxns;
 use baserunna_util::access::Access;
 use baserunna_util::env::Env;
@@ -22,19 +21,19 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tower::ServiceExt;
 
-/// Internal request header carrying base64-encoded JSON [`WorkerContext`] from server to worker.
+/// Internal request header with a base64-encoded JSON [`WorkerContext`].
 pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 
-/// Internal response header set when the worker found a missing or deleted database manifest.
+/// Internal response header set if the worker finds a missing or deleted database manifest.
 pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
-/// Internal response header carrying a foreign lease holder discovered when opening a database.
+/// Internal response header with a foreign lease holder found while opening a database.
 pub const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
 
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Authenticated caller and resolved database forwarded from the node server to an owner worker.
+/// Authenticated caller and database record forwarded from the node server to an owner worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerContext {
     pub user_id: String,
@@ -59,12 +58,13 @@ impl WorkerContext {
             .get(WORKER_CONTEXT_HEADER)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| Error::internal("missing worker context header"))?;
-        let bytes = baserunna_api::b64::decode(raw).ok_or_else(|| Error::internal("invalid worker context encoding"))?;
+        let bytes =
+            baserunna_api::b64::decode(raw).ok_or_else(|| Error::internal("invalid worker context encoding"))?;
         serde_json::from_slice(&bytes).map_err(|e| Error::internal(format!("invalid worker context: {e}")))
     }
 }
 
-/// In-process worker that serves all databases of a single owner on one node.
+/// In-process worker that serves all databases of an owner on a node.
 pub struct Worker {
     /// Unique lease identity `{node_id}/{suffix}` for this worker.
     pub id: String,
@@ -73,7 +73,6 @@ pub struct Worker {
     pub env: Arc<Env>,
     pub engine: Arc<Engine>,
     pub txns: Arc<OpenTxns>,
-    pub queries: Arc<Queries>,
     pub maintainer: Arc<Maintainer>,
     event_buffers: OnceLock<Arc<Buffers>>,
     pending_notices: Mutex<DetHashMap<String, u64>>,
@@ -97,8 +96,7 @@ impl Worker {
         if node.engine.shared.waits_ended() {
             engine.end_waits();
         }
-        let queries = node.queries.clone();
-        let txns = OpenTxns::new(engine.clone(), node.cfg.txn_limits(), queries.clone());
+        let txns = OpenTxns::new(engine.clone(), node.cfg.txn_limits(), node.queries.clone());
         let host = Arc::downgrade(node);
         txns.set_peers(Arc::new(move || {
             host.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
@@ -110,7 +108,6 @@ impl Worker {
             env,
             engine,
             txns,
-            queries,
             maintainer: Arc::default(),
             event_buffers: OnceLock::new(),
             pending_notices: Mutex::new(DetHashMap::default()),
@@ -158,30 +155,28 @@ impl Worker {
         });
     }
 
-    /// Runs periodic worker housekeeping: idle database eviction and transaction expiry.
-    pub(crate) fn housekeeping(&self) {
+    fn housekeeping(&self) {
         self.engine.evict_idle(self.cfg.db_idle_evict_ms);
         self.txns.expire();
     }
 
-    /// Returns the worker's HTTP router, or `None` after [`Worker::stop`].
-    pub fn router(&self) -> Option<axum::Router> {
+    fn router(&self) -> Option<axum::Router> {
         self.router.lock().clone()
     }
 
     /// Aborts worker background tasks and drops the worker router immediately.
-    pub fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.env.shutdown();
         self.router.lock().take();
     }
 
     /// Returns true if the host node is draining or stopped.
-    pub fn draining(&self) -> bool {
+    pub(crate) fn draining(&self) -> bool {
         self.host.upgrade().is_none_or(|n| n.draining())
     }
 
-    /// Returns cluster time in milliseconds derived from the worker's object store clock.
-    pub fn now_ms(&self) -> u64 {
+    /// Returns cluster time in milliseconds from the worker's object store clock.
+    pub(crate) fn now_ms(&self) -> u64 {
         self.engine.shared.time_ms()
     }
 
@@ -190,13 +185,13 @@ impl Worker {
     }
 
     /// Opens the engine handle for `rec`, creating its manifest only after a strong existence check.
-    pub async fn open_db(&self, rec: &DbRecord) -> Result<Arc<Db>> {
+    pub(crate) async fn open_db(&self, rec: &DbRecord) -> Result<Arc<Db>> {
         let db = self.engine.db(&rec.id);
         match db.open(false).await {
             Ok(_) => Ok(db),
             Err(Error::NotFound(_)) => {
                 let host = self.host.upgrade().ok_or_else(|| Error::unavailable("this node is shutting down"))?;
-                if !host.db_exists(&rec.id).await? {
+                if host.db_owner(&rec.id).await?.is_none() {
                     return Err(Error::not_found("database not found"));
                 }
                 db.open(true).await?;
@@ -255,7 +250,7 @@ impl Worker {
     }
 
     /// Binds staged event parts on the lease holder, forwarding if another node holds the lease.
-    pub async fn bind_events(
+    async fn bind_events(
         self: &Arc<Self>,
         db: Arc<Db>,
         bind: baserunna_storage::engine::events::Bind,
@@ -325,14 +320,13 @@ impl Worker {
     }
 }
 
-/// In-process [`Transport`] that forwards requests to an owner's [`Worker`] router
-/// while streaming request and response bodies without buffering.
+/// In-process [`Transport`] that streams requests and responses to an owner's [`Worker`].
 pub struct WorkerTransport {
     node: Weak<Node>,
 }
 
 impl WorkerTransport {
-    pub fn new(node: &Arc<Node>) -> WorkerTransport {
+    pub(crate) fn new(node: &Arc<Node>) -> WorkerTransport {
         WorkerTransport { node: Arc::downgrade(node) }
     }
 }
@@ -418,30 +412,30 @@ mod tests {
             assert!(!Arc::ptr_eq(&w_alice.engine, &w_bob.engine));
             assert!(!Arc::ptr_eq(&w_alice.engine, &w_org.engine));
             assert!(!Arc::ptr_eq(&w_bob.engine, &w_org.engine));
-            // The server's own Engine holds only the system database, never tenant databases.
+            // The server Engine holds only the system database.
             assert_eq!(node.engine.open_count(), 1);
 
             let lease_prefix = format!("{}/", node.id);
-            let h_a1 = world.json(0, "GET", "/v1/dbs/a1", &alice, serde_json::Value::Null).await["stats"]
-                ["lease_holder"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let h_a2 = world.json(0, "GET", "/v1/dbs/a2", &alice, serde_json::Value::Null).await["stats"]
-                ["lease_holder"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let h_bob = world.json(0, "GET", "/v1/dbs/b1", &bob, serde_json::Value::Null).await["stats"]
-                ["lease_holder"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let h_org = world.json(0, "GET", "/v1/dbs/acme.o1", &alice, serde_json::Value::Null).await["stats"]
-                ["lease_holder"]
-                .as_str()
-                .unwrap()
-                .to_string();
+            let h_a1 =
+                world.json(0, "GET", "/v1/dbs/a1", &alice, serde_json::Value::Null).await["stats"]["lease_holder"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            let h_a2 =
+                world.json(0, "GET", "/v1/dbs/a2", &alice, serde_json::Value::Null).await["stats"]["lease_holder"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            let h_bob =
+                world.json(0, "GET", "/v1/dbs/b1", &bob, serde_json::Value::Null).await["stats"]["lease_holder"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            let h_org =
+                world.json(0, "GET", "/v1/dbs/acme.o1", &alice, serde_json::Value::Null).await["stats"]["lease_holder"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
             assert_eq!(h_a1, h_a2);
             assert_ne!(h_a1, h_bob);
             assert_ne!(h_a1, h_org);
@@ -575,7 +569,13 @@ mod tests {
             assert!(!resp.body().is_end_stream());
 
             let appended = world
-                .call(0, "POST", "/v1/dbs/d/streams/s/records", &token, Bytes::from(r#"{"records":[{"json":{"x":1}}]}"#))
+                .call(
+                    0,
+                    "POST",
+                    "/v1/dbs/d/streams/s/records",
+                    &token,
+                    Bytes::from(r#"{"records":[{"json":{"x":1}}]}"#),
+                )
                 .await;
             assert_eq!(appended.status, 200, "{}", String::from_utf8_lossy(&appended.body));
             let mut body = resp.into_body();
@@ -614,11 +614,10 @@ mod tests {
                 )
                 .await;
             assert_eq!(table.status, 201, "{}", String::from_utf8_lossy(&table.body));
-            let ins = world
-                .call(0, "POST", "/v1/dbs/d/events/clicks/rows", &token, Bytes::from(r#"{"rows":[{}]}"#))
-                .await;
+            let ins =
+                world.call(0, "POST", "/v1/dbs/d/events/clicks/rows", &token, Bytes::from(r#"{"rows":[{}]}"#)).await;
             assert_eq!(ins.status, 201, "{}", String::from_utf8_lossy(&ins.body));
-            // Give maintenance time to run; the event must survive because it was stamped with store time.
+            // Wait for maintenance to run. The event must remain because the worker stamped it with store time.
             tokio::time::sleep(Duration::from_secs(2)).await;
             let q = world
                 .call(
@@ -675,7 +674,7 @@ mod tests {
             let home_id = cluster::rendezvous(&a1_id, &live).unwrap().id.clone();
             let home = (0..2).find(|&i| world.node(i).id == home_id).unwrap();
             let other = 1 - home;
-            // A write sent to the non-home node forwards to `home` without spawning a worker on `other`.
+            // The non-home node forwards the write to `home` without starting a worker on `other`.
             let r = world.call(other, "PUT", "/v1/dbs/a1/kv/k", &alice, Bytes::from_static(b"1")).await;
             assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
             assert!(world.node(other).workers().is_empty(), "non-home node spawned a worker while forwarding");
@@ -689,7 +688,7 @@ mod tests {
             world.node(other).env.spawn(async move {
                 let _ = sd_tx.send(departing_sd.shutdown().await);
             });
-            // Let shutdown enter Leave/release_leases, then send Bob's write directly to `home` with no forwarding.
+            // Let shutdown enter Leave/release_leases, then send Bob's write directly to `home` without forwarding.
             tokio::time::sleep(Duration::from_millis(50)).await;
             let req = Request::builder()
                 .method("PUT")
@@ -703,9 +702,9 @@ mod tests {
             let _ = sd_rx.await.unwrap();
             world.node(other).refresh_members().await.unwrap();
 
-            // Bob's write on the surviving node must succeed immediately without a stale lease.
+            // Bob's write on the remaining node must succeed immediately without a stale lease.
             let r = world.call(other, "PUT", "/v1/dbs/b1/kv/k", &bob, Bytes::from_static(b"3")).await;
-            assert_eq!(r.status, 200, "surviving node saw stale lease: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(r.status, 200, "remaining node saw stale lease: {}", String::from_utf8_lossy(&r.body));
         });
     }
 
@@ -739,8 +738,7 @@ mod tests {
             assert_eq!(resp.status(), http::StatusCode::OK);
             assert!(world.node(home).workers().is_empty());
 
-            // Starting an interactive transaction on cold `home` forwards to `other`, so follow-up
-            // ops and commit succeed instead of returning 404 txn_not_found.
+            // Cold `home` forwards `BeginTxn` to `other`, so follow-up ops and commit succeed.
             let begun = world.call(home, "POST", "/v1/dbs/d/transactions", &token, Bytes::from("{}")).await;
             assert_eq!(begun.status, 201, "{}", String::from_utf8_lossy(&begun.body));
             let txn_id = begun.json()["txn_id"].as_str().unwrap().to_string();
@@ -754,8 +752,9 @@ mod tests {
                 )
                 .await;
             assert_eq!(op.status, 200, "{}", String::from_utf8_lossy(&op.body));
-            let committed =
-                world.call(home, "POST", &format!("/v1/dbs/d/transactions/{txn_id}/commit"), &token, Bytes::from("{}")).await;
+            let committed = world
+                .call(home, "POST", &format!("/v1/dbs/d/transactions/{txn_id}/commit"), &token, Bytes::from("{}"))
+                .await;
             assert_eq!(committed.status, 200, "{}", String::from_utf8_lossy(&committed.body));
             let got = world.call(home, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
             assert_eq!((got.status, got.body.as_ref()), (200, b"v".as_slice()));
@@ -780,7 +779,7 @@ mod tests {
                 "cold home uploaded orphan blob chunks before rejecting foreign-leased write"
             );
 
-            // Warm stale home (open DB whose cached lease expired) still forwards small writes to the peer holder.
+            // A warm home node with an expired cached lease still forwards small writes to the peer holder.
             let t = world
                 .call(
                     other,
@@ -805,11 +804,19 @@ mod tests {
                 .header("x-baserunna-hops", "2")
                 .body(Body::from("2"))
                 .unwrap();
-            assert_eq!(world.node(other).router().unwrap().oneshot(renew).await.unwrap().status(), http::StatusCode::OK);
+            assert_eq!(
+                world.node(other).router().unwrap().oneshot(renew).await.unwrap().status(),
+                http::StatusCode::OK
+            );
             let fwd_put = world.call(home, "PUT", "/v1/dbs/d/kv/k3", &token, Bytes::from_static(b"3")).await;
-            assert_eq!(fwd_put.status, 200, "warm stale home did not forward: {}", String::from_utf8_lossy(&fwd_put.body));
+            assert_eq!(
+                fwd_put.status,
+                200,
+                "warm stale home did not forward: {}",
+                String::from_utf8_lossy(&fwd_put.body)
+            );
 
-            // If the lease holder stops abruptly, surviving nodes serve POST reads immediately.
+            // If the lease holder stops, remaining nodes serve POST reads immediately.
             world.node(other).stop();
             for _ in 0..2 {
                 let (tx, rx) = tokio::sync::mpsc::channel(2);

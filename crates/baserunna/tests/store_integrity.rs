@@ -1175,7 +1175,15 @@ fn blob_meta_layout(meta: &[u8]) -> BlobMetaLayout {
 /// The `BlobRef` that the database stores for `key`, read from the engine, as `BlobMeta` JSON.
 async fn bound_blob(d: &Deployment, db_id: &str, key: &str) -> Json {
     let owner = d.node().db_owner(db_id).await.expect("db owner").expect("db exists");
-    let v = d.node().worker(&owner).expect("worker").engine.db(db_id).read_version(Consistency::Strong).await.expect("read version");
+    let v = d
+        .node()
+        .worker(&owner)
+        .expect("worker")
+        .engine
+        .db(db_id)
+        .read_version(Consistency::Strong)
+        .await
+        .expect("read version");
     let k = baserunna_storage::ops::user_key(key.as_bytes()).expect("key");
     match v.get(&k, v.read_time()).await.expect("get").map(|e| e.value) {
         Some(baserunna_storage::engine::Value::Blob(r)) => json!({"blob_id": r.id, "size": r.size,
@@ -1338,7 +1346,15 @@ impl EventData {
 
 async fn part_refs(d: &Deployment, db_id: &str) -> Vec<baserunna_storage::engine::events::PartRef> {
     let owner = d.node().db_owner(db_id).await.expect("db owner").expect("db exists");
-    let v = d.node().worker(&owner).expect("worker").engine.db(db_id).read_version(Consistency::Strong).await.expect("read version");
+    let v = d
+        .node()
+        .worker(&owner)
+        .expect("worker")
+        .engine
+        .db(db_id)
+        .read_version(Consistency::Strong)
+        .await
+        .expect("read version");
     let range = baserunna_storage::engine::KeyRange::prefix(&[baserunna_storage::engine::events::PARTS]);
     let entries = v.scan(&range, false, usize::MAX, v.read_time()).await.expect("scan part references");
     entries.iter().filter_map(baserunna_storage::engine::events::ref_of).collect()

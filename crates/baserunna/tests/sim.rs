@@ -202,9 +202,8 @@ fn optimistic_txn_revalidation() {
         let holder_id = owner.call_settled("GET", "/v1/dbs/t", None).await.json["stats"]["lease_holder"].clone();
         let holder = (0..2)
             .find(|&i| {
-                sim.node(i).is_some_and(|n| {
-                    holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id)
-                })
+                sim.node(i)
+                    .is_some_and(|n| holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id))
             })
             .unwrap();
         let other = 1 - holder;
@@ -269,9 +268,8 @@ fn optimistic_stream_revalidation() {
         let holder_id = owner.call_settled("GET", "/v1/dbs/t", None).await.json["stats"]["lease_holder"].clone();
         let holder = (0..2)
             .find(|&i| {
-                sim.node(i).is_some_and(|n| {
-                    holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id)
-                })
+                sim.node(i)
+                    .is_some_and(|n| holder_id.as_str().is_some_and(|h| baserunna::cluster::node_id_of(h) == n.node.id))
             })
             .unwrap();
         let other = 1 - holder;

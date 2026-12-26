@@ -61,7 +61,7 @@ impl SharedResources {
     }
 }
 
-/// Callback invoked to unload idle databases across all engines sharing [`SharedResources`].
+/// Callback that unloads idle databases across all engines sharing [`SharedResources`].
 pub type ReclaimHook = Box<dyn Fn() + Send + Sync>;
 
 /// State shared by every database handle in an [`Engine`].
@@ -90,7 +90,7 @@ pub struct Shared {
     stopping: std::sync::atomic::AtomicBool,
     /// True once [`Engine::end_waits`] is called.
     waits_ended: std::sync::atomic::AtomicBool,
-    /// Called with a database id and version after this engine commits a new data version.
+    /// Called with a database ID and version after this engine commits a new data version.
     commit_hook: std::sync::OnceLock<CommitHook>,
     event_hook: std::sync::OnceLock<EventHook>,
 }
@@ -317,8 +317,9 @@ impl Engine {
         Engine::with_resources(store, env, cfg, node_id, resources)
     }
 
-    /// Creates an engine that shares node-wide cache, memory, clock, and compaction limits with
-    /// other in-process engines while keeping its own database handles, metrics, and lease ID.
+    /// Creates an engine that shares node-wide resources with other in-process engines.
+    ///
+    /// The engine keeps its own database handles and lease ID.
     pub fn with_resources(
         store: DynStore,
         env: Arc<Env>,
@@ -367,7 +368,7 @@ impl Engine {
         }
     }
 
-    /// Sets the callback invoked to reclaim idle databases across engines sharing resources.
+    /// Sets the callback that reclaims idle databases across engines sharing resources.
     pub fn set_reclaim_hook(&self, h: ReclaimHook) {
         let _ = self.shared.reclaim_hook.set(h);
     }
@@ -442,7 +443,9 @@ impl Engine {
     }
 
     /// Unloads least-recently-used idle databases across `engines` until shared memory usage is at
-    /// or below 7/8 of the budget, and removes unreferenced unloaded handles.
+    /// or below 7/8 of the budget.
+    ///
+    /// Also removes unreferenced unloaded handles.
     pub fn unload_idle_across(engines: &[Arc<Engine>]) {
         let Some(first) = engines.first() else { return };
         let shared = &first.shared;
@@ -478,7 +481,9 @@ impl Engine {
     }
 
     /// Unloads least-recently-used idle databases until memory usage is at or below 7/8 of the
-    /// budget, and removes unreferenced unloaded handles.
+    /// budget.
+    ///
+    /// Also removes unreferenced unloaded handles.
     pub(crate) fn unload_idle(&self) {
         if let Some(me) = self.shared.engine.get().and_then(std::sync::Weak::upgrade) {
             Engine::unload_idle_across(&[me]);

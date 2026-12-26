@@ -358,6 +358,20 @@ impl ProcessWorkers {
             let mut g = self.start_locks.lock();
             g.entry(owner_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
         };
+        struct LockCleanup<'a> {
+            locks: &'a Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+            owner_id: &'a str,
+            lock: &'a Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for LockCleanup<'_> {
+            fn drop(&mut self) {
+                let mut g = self.locks.lock();
+                if g.get(self.owner_id).is_some_and(|cur| Arc::ptr_eq(cur, self.lock) && Arc::strong_count(cur) == 2) {
+                    g.remove(self.owner_id);
+                }
+            }
+        }
+        let _cleanup = LockCleanup { locks: &self.start_locks, owner_id, lock: &lock };
         let _guard = lock.lock().await;
         if let Some(w) = self.running.lock().get(owner_id).cloned()
             && !w.exited.is_set()
@@ -434,6 +448,17 @@ impl ProcessWorkers {
     ) -> std::result::Result<(Child, ChildStdin), TransportError> {
         let mut cmd = Command::new(&self.cfg.worker_bin);
         cmd.arg("worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
+        for key in [
+            "BASERUNNA_CLUSTER_SECRET",
+            "BASERUNNA_ADMIN_EMAIL",
+            "BASERUNNA_ADMIN_PASSWORD",
+            "BASERUNNA_GOOGLE_CLIENT_ID",
+            "BASERUNNA_GOOGLE_CLIENT_SECRET",
+            "BASERUNNA_MAIL_WEBHOOK_URL",
+            "BASERUNNA_MAIL_WEBHOOK_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
         let mut child = cmd.spawn().map_err(|e| TransportError {
             message: format!("spawn worker {}: {e}", self.cfg.worker_bin.display()),
             maybe_delivered: false,

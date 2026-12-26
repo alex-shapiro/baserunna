@@ -71,3 +71,15 @@ Estimated net size: roughly 750–950 lines of production code plus 250–350 li
   - Standalone worker processes run their own `timing::scoped` middleware to attach `Server-Timing` (which the server's `request_context` already preserves) and refresh their `StoreClock` periodically in housekeeping.
 - **Benchmarking:**
   - Extend `benches/throughput.rs` with `BENCH_WORKERS=process|in-process` (using `FsStore` on a temp dir when comparing both modes on the same store) so we can measure exact throughput, p50/p99 latency, and CPU time per request in both modes and apply Amdahl's law to the gap.
+
+## 3. Review Triage (Round 1)
+
+- Accepted (Bug 1): Reset `req.version` to `HTTP_11` in `UnixHttpClient::call` and `HttpTransport::call` so `h2c` client requests do not fail with `UserUnsupportedVersion`.
+- Accepted (Bug 2 + Design 5e): Catch `SIGTERM`/`SIGINT` in standalone workers so the parent server coordinates draining and lease release, and add a 2 s hard `std::process::exit(0)` fallback in `parent-watch`.
+- Accepted (Bug 3 + Design 3): Return `x-baserunna-lease-holder` from `worker_db_routing` so `db_proxy` updates `lease_cache` per database, invalidates only the affected database on `503`, skips single-node polling, and checks `db.current().is_some()` in `worker_lease_holder`.
+- Accepted (Design 4a): Separate `drain` (`end_waits=false`) from `end_waits` (`end_waits=true`) so `BASERUNNA_DRAIN_DELAY_MS` does not abort active long polls, and report `worker_processes` in `/healthz`.
+- Accepted (Design 1 + Design 5a/5c/5d): Keep `BASERUNNA_WORKERS` defaulting to `in-process` until idle worker eviction, per-owner budgets, and cgroups land; scrub server secret env vars in `spawn_child`; unify `ProcessWorkerTransport::call`; prune `start_locks`.
+- Rejected (Design 2): Introducing an async `WorkerPool` trait and routing simulator control calls through HTTP JSON adds boilerplate and slows down `tests/sim.rs`; `standalone_worker_router` already wraps `worker_router` without duplicating DB routes, and the crate split is deferred.
+- Rejected (Design 5b): `crates/baserunna/tests/lint.rs` explicitly forbids `tokio::sync::watch`.
+- Rejected (Design 5f): Merging `worker_request_context` into `request_context` couples `Node` metrics/logging to `Worker` for ~10 lines saved.
+- Rejected as out of scope (Bug 4 + Design 4b, recorded in `TODO.md`): Cross-process `/v1/admin/metrics` histogram bucket aggregation belongs with idle worker eviction; `BASERUNNA_WORKERS` defaults to `in-process` until both land.

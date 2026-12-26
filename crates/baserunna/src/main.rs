@@ -87,7 +87,7 @@ fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
     };
     let store = var("BASERUNNA_STORE").unwrap_or_else(|| "fs:./data".into());
     let is_mem = store == "mem" || store == "mem:";
-    let workers_mode = var("BASERUNNA_WORKERS").unwrap_or_else(|| if is_mem { "in-process" } else { "process" }.into());
+    let workers_mode = var("BASERUNNA_WORKERS").unwrap_or_else(|| "in-process".into());
     match workers_mode.as_str() {
         "in-process" => {}
         "process" => {

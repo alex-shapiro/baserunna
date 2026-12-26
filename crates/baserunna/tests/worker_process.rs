@@ -209,10 +209,19 @@ async fn distinct_owner_processes_isolate_and_recover_from_crash() {
     create_db(&app, &alice, "app").await;
     create_db(&app, &bob, "app").await;
 
-    // Exercise KV, table, and stream APIs on Alice and KV on Bob.
+    // Exercise KV (including HTTP/2 client requests), table, and stream APIs on Alice and KV on Bob.
     let (s, hdrs, _) = call_app(&app, "PUT", "/v1/dbs/app/kv/hello", &alice, Bytes::from("world")).await;
     assert_eq!(s, 200);
     assert!(hdrs.contains_key("server-timing"), "expected Server-Timing header from worker");
+    let h2_req = Request::builder()
+        .method("GET")
+        .uri("/v1/dbs/app/kv/hello")
+        .version(http::Version::HTTP_2)
+        .header("authorization", format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let h2_resp = app.clone().oneshot(h2_req).await.unwrap();
+    assert_eq!(h2_resp.status(), 200, "HTTP/2 request failed over Unix HTTP/1.1 transport");
 
     let (s, _) = call_json(
         &app,

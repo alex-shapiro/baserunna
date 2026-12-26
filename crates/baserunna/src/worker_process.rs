@@ -213,6 +213,7 @@ impl UnixHttpClient {
         }
         *req.uri_mut() =
             Uri::from_parts(parts).map_err(|e| TransportError { message: e.to_string(), maybe_delivered: false })?;
+        *req.version_mut() = http::Version::HTTP_11;
         req.headers_mut().remove(http::header::HOST);
         match self.client.request(req).await {
             Ok(resp) => Ok(resp.map(Body::new)),

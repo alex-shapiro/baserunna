@@ -74,3 +74,11 @@ The smallest change that solves the problem adds `Worker` and `WorkerTransport`,
 - Design #2 (per-worker `StoreMetrics` wastes ~18 KiB/worker and loses metrics on idle stop): **Accepted** — share `StoreMetrics` in `SharedResources` and delete `Histogram::add_from`, `StoreMetrics::fill_all`, and the `api/account.rs` loops.
 - Design #3 (`db_proxy_routes()` duplicates routes without a parity test): **Accepted** — add a server-vs-worker route parity check in `tests/openapi.rs`.
 - Design Q5 cleanups (redundant `Node::waits_ended` and `Node::stopped` flags): **Accepted** — delete both redundant flags.
+
+## 5. Review Triage (Round 3)
+
+- Correctness #1 & Design #1 (`allow_redirect` stayed enabled on suspect/dead peers and read routes, blocking immediate `POST` reads after node kill/restart and failing warm-stale-home small writes): **Accepted** — proven by 5 failing tests; gate `allow_redirect` on `holder.is_none()`, `!read_route`, and `has_live_peers`, and delete `cold`.
+- Correctness #2 (stale-name re-resolution skipped peer routing and forwarded `DELETE /v1/dbs/{db}` skipped `forget_db_name`): **Accepted** — proven by 2 failing tests; route stale-name re-resolution through the same 2-pass loop in `db_proxy` and forget cached names on forwarded `DELETE /v1/dbs/{db}`.
+- Design #3 (`CommitNotice` and `ForwardedBind` omit `owner_id`, causing `O(W)` `worker_for_open_db` scans): **Accepted** — include `owner_id` in both internal payloads and delete `Node::worker_for_open_db`.
+- Design Q5 #1 & #5 (stale multi-worker summing in limit tests and duplicate worker JSON POST boilerplate in `node.rs`): **Accepted** — read shared `Memory`/`Queries`/`Cache` directly in limit tests and extract `call_worker_json`.
+- Design #2 (move worker housekeeping back into `Node::housekeeping` and add partial empty-worker eviction): **Rejected** — per-worker background jobs are required by this task, and idle worker shutdown is the next dedicated task in `ISOLATION_PLAN.md`.

@@ -774,6 +774,51 @@ mod tests {
                 world.mem.keys().into_iter().all(|k| !k.starts_with(&blob_prefix)),
                 "cold home uploaded orphan blob chunks before rejecting foreign-leased write"
             );
+
+            // Warm stale home (open DB whose cached lease expired) still forwards small writes to the peer holder.
+            let t = world
+                .call(
+                    other,
+                    "POST",
+                    "/v1/dbs/d/tables",
+                    &token,
+                    Bytes::from(r#"{"name":"items","columns":[{"name":"id","type":"int"}],"primary_key":["id"]}"#),
+                )
+                .await;
+            assert_eq!(t.status, 201, "{}", String::from_utf8_lossy(&t.body));
+            let row = world
+                .call(other, "POST", "/v1/dbs/d/tables/items/rows", &token, Bytes::from(r#"{"rows":[{"id":1}]}"#))
+                .await;
+            assert_eq!(row.status, 201, "{}", String::from_utf8_lossy(&row.body));
+            let w_home_get = world.call(home, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
+            assert_eq!(w_home_get.status, 200);
+            tokio::time::sleep(Duration::from_millis(world.node(0).cfg.engine.read_lease_ms + 1_000)).await;
+            let renew = Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/d/kv/k2")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-baserunna-hops", "2")
+                .body(Body::from("2"))
+                .unwrap();
+            assert_eq!(world.node(other).router().unwrap().oneshot(renew).await.unwrap().status(), http::StatusCode::OK);
+            let fwd_put = world.call(home, "PUT", "/v1/dbs/d/kv/k3", &token, Bytes::from_static(b"3")).await;
+            assert_eq!(fwd_put.status, 200, "warm stale home did not forward: {}", String::from_utf8_lossy(&fwd_put.body));
+
+            // If the lease holder stops abruptly, surviving nodes serve POST reads immediately.
+            world.node(other).stop();
+            for _ in 0..2 {
+                let (tx, rx) = tokio::sync::mpsc::channel(2);
+                tx.send(Bytes::from_static(b"{}")).await.unwrap();
+                drop(tx);
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/dbs/d/tables/items/rows/query")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::new(ChannelBody(rx)))
+                    .unwrap();
+                let resp = world.node(home).router().unwrap().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), http::StatusCode::OK, "POST read failed after lease holder stop");
+            }
         });
     }
 }

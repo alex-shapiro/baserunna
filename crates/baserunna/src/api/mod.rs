@@ -549,6 +549,12 @@ async fn send_to_worker(
     Ok(WorkerReply { resp, db_gone, lease_holder })
 }
 
+fn is_read_only_route(method: &http::Method, path: &str) -> bool {
+    matches!(*method, http::Method::GET | http::Method::HEAD)
+        || (*method == http::Method::POST
+            && (path.ends_with("/rows/query") || path.ends_with("/rows/get") || path.ends_with("/records/query")))
+}
+
 /// Authenticates database-scoped requests on the node server, forwards them to a peer node if
 /// another node owns the route, and otherwise streams them to the owner's worker over
 /// [`crate::cluster::Transport`].
@@ -580,38 +586,8 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
         req.headers_mut().remove(WORKER_CONTEXT_HEADER);
         let hops = hops(req.headers());
         let long_poll = is_long_poll(&req);
-        let can_forward = hops < 2
-            && !events::served_locally(req.method(), req.uri().path())
-            && !baserunna_util::buggify::fault(0.02);
-        let open_db = node.worker_if_running(&rec.owner_id).and_then(|w| w.engine.db_if_open(&rec.id));
-        let cold = open_db.is_none();
-        let mut tried_peer = false;
-        if can_forward {
-            let holder = (!long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();
-            if let Some((target, addr)) = node.peer_target(&rec.id, holder.as_deref()).await {
-                match forward_to_peer(&node, req, &target, &addr, hops, &deadline).await? {
-                    ForwardOutcome::Forwarded(resp) => return Ok(resp),
-                    ForwardOutcome::HandleLocally(recovered) => {
-                        req = recovered;
-                        tried_peer = true;
-                    }
-                }
-            }
-        }
-        let allow_redirect = can_forward && !tried_peer && !long_poll;
-        let saved = if matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::DELETE) {
-            Some((req.method().clone(), req.uri().clone(), req.version(), req.headers().clone(), Bytes::new()))
-        } else if cold && allow_redirect && is_small_request(&req) {
-            let (parts, body) = req.into_parts();
-            let bytes = axum::body::to_bytes(body, BUFFER_FORWARD_MAX as usize)
-                .await
-                .map_err(|e| Error::invalid(format!("could not read body: {e}")))?;
-            let saved = (parts.method.clone(), parts.uri.clone(), parts.version, parts.headers.clone(), bytes.clone());
-            req = Request::from_parts(parts, Body::from(bytes));
-            Some(saved)
-        } else {
-            None
-        };
+        let read_route = is_read_only_route(req.method(), req.uri().path());
+        let served_locally = events::served_locally(req.method(), req.uri().path());
         let rebuild = |method: http::Method, uri: http::Uri, version: http::Version, headers: HeaderMap, body: Bytes| {
             let mut r = http::Request::builder()
                 .method(method)
@@ -622,69 +598,100 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
             *r.headers_mut() = headers;
             Ok::<Request, Error>(r)
         };
-        let org_name = if is_get_db { node.org_name_for(&rec.owner_id).await? } else { None };
-        let wctx = WorkerContext {
-            user_id: principal.user.id.clone(),
-            rec: rec.clone(),
-            access,
-            org_name: org_name.clone(),
-            allow_redirect,
+        let finish_forwarded = |resp: Response, rec: &DbRecord| -> Response {
+            if (is_delete_db && resp.status().is_success()) || resp.status() == StatusCode::NOT_FOUND {
+                node.forget_db_name(&rec.owner_id, &rec.name);
+            }
+            resp
         };
-        let mut reply = send_to_worker(&node, req, &wctx, &deadline).await?;
-        if let Some(holder) = reply.lease_holder {
-            if let Some((method, uri, version, headers, body)) = saved {
-                let retry_req = rebuild(method, uri, version, headers, body)?;
-                if let Some((target, addr)) = node.peer_target(&rec.id, Some(&holder)).await {
-                    match forward_to_peer(&node, retry_req, &target, &addr, hops, &deadline).await? {
-                        ForwardOutcome::Forwarded(resp) => return Ok(resp),
-                        ForwardOutcome::HandleLocally(recovered) => {
-                            let local_ctx = WorkerContext { allow_redirect: false, ..wctx };
-                            reply = send_to_worker(&node, recovered, &local_ctx, &deadline).await?;
+        let mut reply: Option<WorkerReply> = None;
+        for attempt in 0..2 {
+            let has_live_peers = node.live_members().iter().any(|m| m.id != node.id);
+            let can_forward = hops < 2 && !served_locally && has_live_peers && !baserunna_util::buggify::fault(0.02);
+            let open_db = node.worker_if_running(&rec.owner_id).and_then(|w| w.engine.db_if_open(&rec.id));
+            let holder = (can_forward && !long_poll)
+                .then(|| open_db.as_ref().and_then(|d| d.lease_holder()))
+                .flatten();
+            let mut tried_peer = false;
+            if can_forward && let Some((target, addr)) = node.peer_target(&rec.id, holder.as_deref()).await {
+                match forward_to_peer(&node, req, &target, &addr, hops, &deadline).await? {
+                    ForwardOutcome::Forwarded(resp) => return Ok(finish_forwarded(resp, &rec)),
+                    ForwardOutcome::HandleLocally(recovered) => {
+                        req = recovered;
+                        tried_peer = true;
+                    }
+                }
+            }
+            let allow_redirect = can_forward && !tried_peer && !long_poll && !read_route && holder.is_none();
+            let saved = if matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::DELETE) {
+                Some((req.method().clone(), req.uri().clone(), req.version(), req.headers().clone(), Bytes::new()))
+            } else if allow_redirect && is_small_request(&req) {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, BUFFER_FORWARD_MAX as usize)
+                    .await
+                    .map_err(|e| Error::invalid(format!("could not read body: {e}")))?;
+                let saved =
+                    (parts.method.clone(), parts.uri.clone(), parts.version, parts.headers.clone(), bytes.clone());
+                req = Request::from_parts(parts, Body::from(bytes));
+                Some(saved)
+            } else {
+                None
+            };
+            let org_name = if is_get_db { node.org_name_for(&rec.owner_id).await? } else { None };
+            let wctx = WorkerContext {
+                user_id: principal.user.id.clone(),
+                rec: rec.clone(),
+                access,
+                org_name,
+                allow_redirect,
+            };
+            let mut r = send_to_worker(&node, req, &wctx, &deadline).await?;
+            if let Some(holder) = r.lease_holder {
+                if let Some((method, uri, version, headers, body)) = saved {
+                    let retry_req = rebuild(method, uri, version, headers, body)?;
+                    if let Some((target, addr)) = node.peer_target(&rec.id, Some(&holder)).await {
+                        match forward_to_peer(&node, retry_req, &target, &addr, hops, &deadline).await? {
+                            ForwardOutcome::Forwarded(resp) => return Ok(finish_forwarded(resp, &rec)),
+                            ForwardOutcome::HandleLocally(recovered) => {
+                                let local_ctx = WorkerContext { allow_redirect: false, ..wctx };
+                                r = send_to_worker(&node, recovered, &local_ctx, &deadline).await?;
+                            }
                         }
+                    } else {
+                        let local_ctx = WorkerContext { allow_redirect: false, ..wctx };
+                        r = send_to_worker(&node, retry_req, &local_ctx, &deadline).await?;
                     }
                 } else {
-                    let local_ctx = WorkerContext { allow_redirect: false, ..wctx };
-                    reply = send_to_worker(&node, retry_req, &local_ctx, &deadline).await?;
+                    return Ok(r.resp);
                 }
-            } else {
-                return Ok(reply.resp);
-            }
-        } else if reply.db_gone && !name.starts_with("id:") {
-            match node.resolve_db_strong(&principal, &name).await {
-                Err(Error::NotFound(_)) => {
-                    node.forget_db_name(&rec.owner_id, &rec.name);
-                    return Ok(reply.resp);
-                }
-                Err(e) => return Err(e),
-                Ok((fresh, _)) if fresh.id == rec.id => {
-                    // Finish any interrupted deletion where the manifest was marked deleted before metadata removal.
-                    probe::hit(Probe::DeletionRepaired);
-                    let delete =
-                        crate::meta::MetaCmd::DeleteDb { id: rec.id.clone(), actor: principal.user.id.clone() };
-                    match node.run_meta(delete).await {
-                        Ok(_) | Err(Error::NotFound(_)) => node.forget_db_name(&rec.owner_id, &rec.name),
-                        Err(e) => return Err(e),
+            } else if r.db_gone && attempt == 0 && !name.starts_with("id:") {
+                match node.resolve_db_strong(&principal, &name).await {
+                    Err(Error::NotFound(_)) => {
+                        node.forget_db_name(&rec.owner_id, &rec.name);
+                        return Ok(r.resp);
                     }
-                    return Ok(reply.resp);
-                }
-                Ok((fresh, fresh_access)) => {
-                    probe::hit(Probe::NameResolvedAgain);
-                    (rec, access) = (fresh, fresh_access);
-                    if let Some((method, uri, version, headers, body)) = saved {
-                        if is_delete_db {
-                            node.access_strong(&principal, &rec).await?.require_admin()?;
+                    Err(e) => return Err(e),
+                    Ok((fresh, _)) if fresh.id == rec.id => {
+                        // Finish any interrupted deletion where the manifest was marked deleted before metadata removal.
+                        probe::hit(Probe::DeletionRepaired);
+                        let delete =
+                            crate::meta::MetaCmd::DeleteDb { id: rec.id.clone(), actor: principal.user.id.clone() };
+                        match node.run_meta(delete).await {
+                            Ok(_) | Err(Error::NotFound(_)) => node.forget_db_name(&rec.owner_id, &rec.name),
+                            Err(e) => return Err(e),
                         }
-                        let org_name = if is_get_db { node.org_name_for(&rec.owner_id).await? } else { None };
-                        let retry = rebuild(method, uri, version, headers, body)?;
-                        let retry_ctx = WorkerContext {
-                            user_id: principal.user.id.clone(),
-                            rec: rec.clone(),
-                            access,
-                            org_name,
-                            allow_redirect: false,
-                        };
-                        reply = send_to_worker(&node, retry, &retry_ctx, &deadline).await?;
-                    } else {
+                        return Ok(r.resp);
+                    }
+                    Ok((fresh, fresh_access)) => {
+                        probe::hit(Probe::NameResolvedAgain);
+                        (rec, access) = (fresh, fresh_access);
+                        if let Some((method, uri, version, headers, body)) = saved {
+                            if is_delete_db {
+                                node.access_strong(&principal, &rec).await?.require_admin()?;
+                            }
+                            req = rebuild(method, uri, version, headers, body)?;
+                            continue;
+                        }
                         return Err(Error::Unavailable {
                             message: "database was replaced; retry".into(),
                             retry_after_ms: Some(10),
@@ -693,7 +700,10 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                     }
                 }
             }
+            reply = Some(r);
+            break;
         }
+        let reply = reply.expect("db_proxy loop produces a reply or returns");
         if is_delete_db && reply.resp.status().is_success() {
             node.env.crash_point().await;
             // Ignore `NotFound` if a concurrent repair already removed the metadata record after the manifest was marked deleted.

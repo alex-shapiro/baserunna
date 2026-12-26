@@ -431,7 +431,7 @@ impl Db {
         if self.holds_lease(&st, &cur.m) {
             return Some(self.shared.node_id.clone());
         }
-        self.observed_lease(&cur).map(|(l, _)| l.node.clone())
+        self.foreign_lease(&cur).map(|(l, _)| l.node.clone())
     }
 
     /// Storage statistics at version `v`.

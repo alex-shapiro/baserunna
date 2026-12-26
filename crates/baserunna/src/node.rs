@@ -634,7 +634,7 @@ impl Node {
             w.drain();
         }
         if let Some(pw) = self.process_workers.get() {
-            pw.drain_and_end_waits();
+            pw.notify_drain(false);
         }
     }
 
@@ -650,7 +650,7 @@ impl Node {
             w.engine.end_waits();
         }
         if let Some(pw) = self.process_workers.get() {
-            pw.drain_and_end_waits();
+            pw.notify_drain(true);
         }
     }
 
@@ -1624,7 +1624,7 @@ impl Node {
     pub fn status_json(&self) -> Json {
         let cache = self.engine.shared.cache.stats();
         let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
-        json!({
+        let mut out = json!({
             "node_id": self.id,
             "addr": self.cfg.addr,
             "open_databases": self.open_db_count(),
@@ -1638,7 +1638,11 @@ impl Node {
                 "hits": cache.hits,
                 "misses": cache.misses,
             },
-        })
+        });
+        if let Some(pw) = self.process_workers.get() {
+            out["worker_processes"] = json!(pw.worker_count());
+        }
+        out
     }
 }
 

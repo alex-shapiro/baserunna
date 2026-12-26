@@ -580,8 +580,8 @@ impl ProcessWorkers {
         Ok(())
     }
 
-    /// Notifies all running worker processes to drain streams and wake change waiters.
-    pub(crate) fn drain_and_end_waits(&self) {
+    /// Notifies all running worker processes to drain, and optionally wake active change waiters.
+    pub(crate) fn notify_drain(&self, end_waits: bool) {
         let workers: Vec<Arc<RunningWorker>> = self.running.lock().values().cloned().collect();
         let client = self.client.clone();
         self.env.spawn(async move {
@@ -590,7 +590,7 @@ impl ProcessWorkers {
                 async move {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
-                        client.post_json(&w.authority, "/internal/v1/worker/drain", &json!({})),
+                        client.post_json(&w.authority, "/internal/v1/worker/drain", &json!({"end_waits": end_waits})),
                     )
                     .await;
                 }

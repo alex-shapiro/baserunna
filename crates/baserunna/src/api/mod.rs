@@ -1398,9 +1398,17 @@ async fn worker_mark_deleted(State(worker): State<Arc<Worker>>, axum::Json(b): a
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn worker_drain(State(worker): State<Arc<Worker>>) -> Response {
+#[derive(serde::Deserialize)]
+struct WorkerDrainBody {
+    #[serde(default)]
+    end_waits: bool,
+}
+
+async fn worker_drain(State(worker): State<Arc<Worker>>, axum::Json(b): axum::Json<WorkerDrainBody>) -> Response {
     worker.drain();
-    worker.engine.end_waits();
+    if b.end_waits {
+        worker.engine.end_waits();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

@@ -1,10 +1,11 @@
 //! Server binary entry point and environment configuration.
 
+use baserunna::cgroup::{CgroupConfig, CgroupLimits};
 use baserunna::cluster::{HttpTransport, Transport};
 use baserunna::limits::Rate;
 use baserunna::meta::SignupPolicy;
 use baserunna::node::{Node, NodeConfig, Services};
-use baserunna::worker_process::{ProcessWorkersConfig, run_worker_main, store_from_url};
+use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode, run_worker_main, store_from_url};
 use baserunna_storage::engine::local::{DiskCache, LocalTier};
 use baserunna_util::env::Env;
 use std::net::SocketAddr;
@@ -60,20 +61,20 @@ fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
         pbkdf2_iterations: parse("BASERUNNA_PBKDF2_ITERATIONS", 600_000u32)?,
         ..NodeConfig::default()
     };
-    cfg.engine.cache_bytes = parse("BASERUNNA_CACHE_MB", 512usize)? * 1024 * 1024;
-    cfg.engine.memory_bytes = parse("BASERUNNA_DB_MEMORY_MB", 256usize)? * 1024 * 1024;
+    cfg.worker.engine.cache_bytes = parse("BASERUNNA_CACHE_MB", 512usize)? * 1024 * 1024;
+    cfg.worker.engine.memory_bytes = parse("BASERUNNA_DB_MEMORY_MB", 256usize)? * 1024 * 1024;
     let disk_cache = if let Some(dir) = var("BASERUNNA_DISK_CACHE_DIR") {
         let bytes = parse("BASERUNNA_DISK_CACHE_MB", 10_240u64)? * 1024 * 1024;
         let tier = DiskCache::open(&dir, bytes).map_err(|e| format!("cannot open disk cache {dir}: {e}"))?;
-        cfg.engine.local_tier = Some(LocalTier(Arc::new(tier)));
+        cfg.worker.engine.local_tier = Some(LocalTier(Arc::new(tier)));
         Some((PathBuf::from(dir), bytes))
     } else {
         None
     };
-    cfg.engine.lease_ms = parse("BASERUNNA_LEASE_MS", 5_000u64)?;
-    cfg.engine.read_lease_ms = 3 * cfg.engine.lease_ms;
-    cfg.engine.manifest_put_hedge_ms = parse("BASERUNNA_PUT_HEDGE_MS", 250u64)?;
-    cfg.engine.db_max_bytes = parse("BASERUNNA_DB_MAX_MB", 10_240u64)? * 1024 * 1024;
+    cfg.worker.engine.lease_ms = parse("BASERUNNA_LEASE_MS", 5_000u64)?;
+    cfg.worker.engine.read_lease_ms = 3 * cfg.worker.engine.lease_ms;
+    cfg.worker.engine.manifest_put_hedge_ms = parse("BASERUNNA_PUT_HEDGE_MS", 250u64)?;
+    cfg.worker.engine.db_max_bytes = parse("BASERUNNA_DB_MAX_MB", 10_240u64)? * 1024 * 1024;
     let l = &mut cfg.limits;
     l.user = Rate::per_sec(parse("BASERUNNA_USER_RPS", 500.0)?);
     l.api_key = Rate::per_sec(parse("BASERUNNA_API_KEY_RPS", 500.0)?);
@@ -96,10 +97,27 @@ fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
             }
             let worker_bin = std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}"))?;
             let worker_threads = parse("BASERUNNA_WORKER_THREADS", 1usize)?.max(1);
-            cfg.process_workers =
-                Some(ProcessWorkersConfig { worker_bin, store_url: store.clone(), disk_cache, worker_threads });
+            let memory_mb = parse("BASERUNNA_WORKER_MEMORY_MB", 1024u64)?;
+            let cpu_pct = parse("BASERUNNA_WORKER_CPU_PCT", 100u32)?;
+            let reserve_mb = parse("BASERUNNA_SERVER_RESERVE_MB", 256u64)?;
+            let cgroups = CgroupConfig {
+                root: var("BASERUNNA_CGROUP_ROOT").map(PathBuf::from),
+                server_reserve_bytes: reserve_mb.saturating_mul(1024 * 1024),
+                limits: CgroupLimits {
+                    memory_max_bytes: (memory_mb > 0).then(|| memory_mb.saturating_mul(1024 * 1024)),
+                    cpu_max_pct: (cpu_pct > 0).then_some(cpu_pct),
+                    ..CgroupLimits::default()
+                },
+            };
+            cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
+                worker_bin,
+                store_url: store.clone(),
+                disk_cache,
+                worker_threads,
+                cgroups,
+            });
         }
-        other => return Err(format!("invalid BASERUNNA_WORKERS {other:?} (expected \"process\" or \"in-process\")")),
+        other => return Err(format!("invalid BASERUNNA_WORKERS {other:?}; expected \"process\" or \"in-process\"")),
     }
     Ok((cfg, listen, store, shutdown))
 }
@@ -189,9 +207,10 @@ async fn run() -> Result<(), String> {
     let listener =
         tokio::net::TcpListener::bind(&listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     baserunna_util::info!("listening on {listen} (store {store_url})");
-    if node.process_workers().is_some() {
+    if node.worker_pool.is_process_mode() {
+        let cgroup_state = if node.worker_pool.cgroups_active() { "active" } else { "inactive" };
         baserunna_util::warn!(
-            "process worker mode active: cache and memory budgets apply per owner, and idle workers stay running until shutdown"
+            "process worker mode active; cgroups {cgroup_state}; cache and memory budgets apply per owner; idle workers stay running until shutdown"
         );
     }
     let n2 = node.clone();

@@ -13,8 +13,8 @@ use std::sync::Arc;
 pub fn config(base: SimConfig) -> SimConfig {
     let mut c = base;
     c.engine.cache_bytes = 16 * 1024;
-    c.node.db_idle_evict_ms = 2_000;
-    c.node.engine = c.engine.clone();
+    c.node.worker.db_idle_evict_ms = 2_000;
+    c.node.worker.engine = c.engine.clone();
     c
 }
 
@@ -61,7 +61,7 @@ async fn client(c: Client, k: usize, dbs: usize, steps: usize) -> Result<(Model,
         let ctx = format!("client {k} step {step}");
         if rng.chance(0.1) {
             // Long enough for idle handles to be evicted.
-            c.pause(c.sim.cfg.node.db_idle_evict_ms + 6_000).await;
+            c.pause(c.sim.cfg.node.worker.db_idle_evict_ms + 6_000).await;
         } else {
             c.pause(rng.below(200)).await;
         }
@@ -144,7 +144,7 @@ pub async fn run(sim: Arc<Sim>, clients: usize, dbs: usize, steps: usize, chaos:
             check_db(c, db, want, "final").await?;
         }
     }
-    let deadline = sim.now_ms() + sim.cfg.node.db_idle_evict_ms + 10_000 + 2 * sim.cfg.store.stall_ms.1;
+    let deadline = sim.now_ms() + sim.cfg.node.worker.db_idle_evict_ms + 10_000 + 2 * sim.cfg.store.stall_ms.1;
     loop {
         sim.sleep(1_000).await;
         let r = idle_resources(&sim);

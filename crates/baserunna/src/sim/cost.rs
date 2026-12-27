@@ -94,7 +94,7 @@ pub fn node_config(name: &str, addr: &str) -> NodeConfig {
         signup: SignupPolicy::Open,
         max_dbs_per_owner: 1_000_000,
         limits: crate::limits::LimitConfig::unlimited(),
-        engine: EngineConfig::default(),
+        worker: crate::worker::WorkerConfig { engine: EngineConfig::default(), ..Default::default() },
         ..NodeConfig::default()
     }
 }
@@ -163,7 +163,7 @@ impl World {
         let store: DynStore = self.store.clone();
         let transport = Arc::new(PeerTransport { peers: self.peers.clone() });
         let mut cfg = node_config(&format!("n{i}"), &addr);
-        cfg.engine.local_tier = Some(self.disks[i].clone());
+        cfg.worker.engine.local_tier = Some(self.disks[i].clone());
         (self.configure)(&mut cfg);
         let services = crate::node::Services { transport, oidc: None, mailer: None };
         let node = Node::start(cfg, env, store, services).await.expect("node starts");

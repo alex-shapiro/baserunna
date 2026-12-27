@@ -30,7 +30,7 @@ pub fn config(base: SimConfig) -> SimConfig {
     c.engine.blob_stage_ttl_ms = 4_000;
     c.engine.orphan_grace_ms = 8_000;
     c.engine.sweep_interval_ms = 1_000;
-    c.node.engine = c.engine.clone();
+    c.node.worker.engine = c.engine.clone();
     c
 }
 

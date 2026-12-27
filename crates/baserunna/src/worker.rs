@@ -1,13 +1,12 @@
-//! Per-owner in-process database worker and its in-process HTTP transport.
+//! Per-owner database worker and its host callback client.
 
-use crate::cluster::{self, Transport, TransportError};
+use crate::cluster::{self, TransportError};
 use crate::meta::DbRecord;
-use crate::node::{Node, NodeConfig};
+use crate::worker_process::{UnixHttpClient, read_json_response};
 use axum::body::Body;
 use baserunna_storage::engine::{Committed, Db, Engine, EngineConfig};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
 use baserunna_storage::events::maint::Maintainer;
-use baserunna_storage::queries::Queries;
 use baserunna_storage::txns::{OpenTxns, TxnLimits};
 use baserunna_util::access::Access;
 use baserunna_util::env::Env;
@@ -27,7 +26,7 @@ use tower::ServiceExt;
 pub const WORKER_CONTEXT_HEADER: &str = "x-baserunna-worker-context";
 
 /// Internal response header set if the worker finds a missing or deleted database manifest.
-pub const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
+pub(crate) const WORKER_DB_GONE_HEADER: &str = "x-baserunna-db-gone";
 
 /// Internal response header with the active lease holder identity for the database, if any.
 pub(crate) const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
@@ -35,46 +34,54 @@ pub(crate) const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Worker-relevant subset of [`NodeConfig`], excluding server secrets.
+/// Worker configuration shared between the server and child worker processes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct WorkerConfig {
-    pub(crate) index_backfill_batch_rows: usize,
-    pub(crate) json_value_max: u64,
-    pub(crate) max_json_body: usize,
-    pub(crate) txn_idle_ms: u64,
-    pub(crate) txn_max_ms: u64,
-    pub(crate) txns_per_user: usize,
-    pub(crate) db_idle_evict_ms: u64,
-    pub(crate) txn_retries: u32,
-    pub(crate) watch_poll_ms: u64,
-    pub(crate) engine: EngineConfig,
-    pub(crate) event_insert_buffer_ms: u64,
-    pub(crate) event_insert_buffer_bytes: usize,
-    pub(crate) query_limits: baserunna_storage::events::exec::Limits,
-    pub(crate) query_concurrency: usize,
+pub struct WorkerConfig {
+    /// Maximum rows per transaction during index backfill.
+    pub index_backfill_batch_rows: usize,
+    pub json_value_max: u64,
+    pub max_json_body: usize,
+    pub txn_idle_ms: u64,
+    pub txn_max_ms: u64,
+    pub txns_per_user: usize,
+    pub db_idle_evict_ms: u64,
+    pub txn_retries: u32,
+    /// Manifest poll interval while waiting on a change feed.
+    pub watch_poll_ms: u64,
+    pub engine: EngineConfig,
+    /// Maximum time in milliseconds before a bulk insert buffer is flushed.
+    pub event_insert_buffer_ms: u64,
+    /// Byte threshold at which a bulk insert buffer is flushed.
+    pub event_insert_buffer_bytes: usize,
+    /// Resource limits for an event query.
+    pub query_limits: baserunna_storage::events::exec::Limits,
+    /// Maximum number of concurrent event queries per worker.
+    pub query_concurrency: usize,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> WorkerConfig {
+        WorkerConfig {
+            index_backfill_batch_rows: 1000,
+            json_value_max: 1024 * 1024,
+            max_json_body: 32 * 1024 * 1024,
+            txn_idle_ms: 30_000,
+            txn_max_ms: 5 * 60_000,
+            txns_per_user: 100,
+            db_idle_evict_ms: 5 * 60_000,
+            txn_retries: 4,
+            watch_poll_ms: 1_000,
+            engine: EngineConfig { db_max_bytes: 10 << 30, ..EngineConfig::default() },
+            event_insert_buffer_ms: 200,
+            event_insert_buffer_bytes: 16 << 20,
+            query_limits: baserunna_storage::events::exec::Limits::default(),
+            query_concurrency: std::thread::available_parallelism().map_or(4, |n| n.get()),
+        }
+    }
 }
 
 impl WorkerConfig {
-    pub(crate) fn from_node(cfg: &NodeConfig) -> WorkerConfig {
-        WorkerConfig {
-            index_backfill_batch_rows: cfg.index_backfill_batch_rows,
-            json_value_max: cfg.json_value_max,
-            max_json_body: cfg.max_json_body,
-            txn_idle_ms: cfg.txn_idle_ms,
-            txn_max_ms: cfg.txn_max_ms,
-            txns_per_user: cfg.txns_per_user,
-            db_idle_evict_ms: cfg.db_idle_evict_ms,
-            txn_retries: cfg.txn_retries,
-            watch_poll_ms: cfg.watch_poll_ms,
-            engine: cfg.engine.clone(),
-            event_insert_buffer_ms: cfg.event_insert_buffer_ms,
-            event_insert_buffer_bytes: cfg.event_insert_buffer_bytes,
-            query_limits: cfg.query_limits,
-            query_concurrency: cfg.query_concurrency,
-        }
-    }
-
-    fn txn_limits(&self) -> TxnLimits {
+    pub(crate) fn txn_limits(&self) -> TxnLimits {
         TxnLimits {
             per_user: self.txns_per_user,
             idle: Duration::from_millis(self.txn_idle_ms),
@@ -83,85 +90,114 @@ impl WorkerConfig {
     }
 }
 
-/// Host operations that a [`Worker`] calls on its parent node server.
-pub(crate) trait WorkerHost: Send + Sync + 'static {
-    /// Returns true if `db_id` exists in the system database using a strong read.
-    fn db_exists(&self, db_id: String) -> BoxFut<'static, Result<bool>>;
-
-    /// Updates whether the parent node has live peer nodes in the cluster.
-    fn set_has_peers(&self, _has_peers: bool) {}
-
-    /// Returns true if commits on `db` may need a notice sent to a remote home peer.
-    fn may_have_remote_home(&self, db: &str) -> bool;
-
-    /// Sends a best-effort commit notice to the rendezvous home peer if another node owns `db`.
-    fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()>;
-
-    /// Forwards a staged event bind to peer `holder`.
-    ///
-    /// Returns `Ok(None)` if `holder` is this node or its address is unknown.
-    fn forward_bind(
-        &self,
-        holder: String,
-        body: crate::api::ForwardedBind,
-    ) -> BoxFut<'static, std::result::Result<Option<Json>, std::result::Result<Error, TransportError>>>;
+/// HTTP transport from a worker to its parent node.
+#[derive(Clone)]
+pub(crate) enum HostTransport {
+    InProcess(Arc<Mutex<Option<axum::Router>>>),
+    Unix(UnixHttpClient),
 }
 
-struct InProcessHost(Weak<Node>);
-
-impl WorkerHost for InProcessHost {
-    fn db_exists(&self, db_id: String) -> BoxFut<'static, Result<bool>> {
-        let host = self.0.clone();
-        Box::pin(async move {
-            let node = host.upgrade().ok_or_else(|| Error::unavailable("this node is shutting down"))?;
-            Ok(node.db_owner(&db_id).await?.is_some())
-        })
-    }
-
-    fn may_have_remote_home(&self, db: &str) -> bool {
-        self.0.upgrade().is_some_and(|n| n.peer_home_addr(db).is_some())
-    }
-
-    fn notify_home(&self, owner_id: String, db: String, version: u64) -> BoxFut<'static, ()> {
-        let host = self.0.clone();
-        Box::pin(async move {
-            let call = host.upgrade().and_then(|node| {
-                let addr = node.peer_home_addr(&db)?;
-                let req = node
-                    .internal_request(
-                        "/internal/v1/notice",
-                        &json!({"owner_id": owner_id, "db": db, "version": version}),
-                    )
-                    .ok()?;
-                Some(node.services.transport.call(&addr, req))
-            });
-            if let Some(call) = call {
-                let _ = tokio::time::timeout(NOTICE_TIMEOUT, call).await;
+impl HostTransport {
+    fn send(&self, req: Request<Body>) -> BoxFut<'static, std::result::Result<Response<Body>, TransportError>> {
+        match self {
+            HostTransport::InProcess(router) => {
+                let router = router.lock().clone();
+                Box::pin(async move {
+                    let Some(router) = router else {
+                        return Err(TransportError {
+                            message: "this node is shutting down".into(),
+                            maybe_delivered: false,
+                        });
+                    };
+                    match router.oneshot(req).await {
+                        Ok(resp) => Ok(resp),
+                        Err(e) => match e {},
+                    }
+                })
             }
-        })
+            HostTransport::Unix(client) => {
+                let client = client.clone();
+                Box::pin(async move { client.call(&http::uri::Authority::from_static("host.local"), req).await })
+            }
+        }
     }
 
-    fn forward_bind(
+    async fn post_json<T: Serialize>(
         &self,
-        holder: String,
-        body: crate::api::ForwardedBind,
-    ) -> BoxFut<'static, std::result::Result<Option<Json>, std::result::Result<Error, TransportError>>> {
-        let host = self.0.clone();
-        Box::pin(async move {
-            let node = host.upgrade().ok_or_else(|| Ok(Error::unavailable("this node is shutting down")))?;
-            let Some(addr) = node.addr_of_or_refresh(&holder).await.filter(|a| *a != node.cfg.addr) else {
-                return Ok(None);
-            };
-            baserunna_util::probe::hit(baserunna_util::probe::Probe::BindForwarded);
-            match node.forward_internal(&holder, &addr, "/internal/v1/events/bind", &body).await {
-                Ok(j) => Ok(Some(j)),
-                Err(Err(te)) if !te.maybe_delivered => {
-                    node.mark_suspect(&holder);
-                    Err(Err(te))
-                }
-                Err(e) => Err(e),
-            }
-        })
+        path: &str,
+        body: &T,
+    ) -> std::result::Result<Response<Body>, TransportError> {
+        let bytes =
+            serde_json::to_vec(body).map_err(|e| TransportError { message: e.to_string(), maybe_delivered: false })?;
+        let req = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(bytes))
+            .map_err(|e| TransportError { message: e.to_string(), maybe_delivered: false })?;
+        self.send(req).await
+    }
+}
+
+/// HTTP client for worker callbacks to the parent node.
+pub(crate) struct WorkerHost {
+    transport: HostTransport,
+    has_peers: AtomicBool,
+}
+
+impl WorkerHost {
+    pub(crate) fn new(transport: HostTransport, has_peers: bool) -> WorkerHost {
+        WorkerHost { transport, has_peers: AtomicBool::new(has_peers) }
+    }
+
+    /// Returns true if `db_id` exists in the system database using a strong read.
+    async fn db_exists(&self, db_id: &str) -> Result<bool> {
+        let req = Request::get(format!("/internal/v1/host/db-exists/{db_id}"))
+            .body(Body::empty())
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let resp = self
+            .transport
+            .send(req)
+            .await
+            .map_err(|e| Error::unavailable(format!("host db-exists failed: {}", e.message)))?;
+        let (status, j) = read_json_response(resp).await?;
+        if !status.is_success() {
+            return Err(crate::api::error_from_json(status.as_u16(), &j));
+        }
+        Ok(j["exists"].as_bool().unwrap_or(false))
+    }
+
+    fn set_has_peers(&self, has_peers: bool) {
+        self.has_peers.store(has_peers, Ordering::Relaxed);
+    }
+
+    fn has_peers(&self) -> bool {
+        self.has_peers.load(Ordering::Relaxed)
+    }
+
+    async fn notify_home(&self, owner_id: &str, db: &str, version: u64) {
+        let _ = tokio::time::timeout(
+            NOTICE_TIMEOUT,
+            self.transport
+                .post_json("/internal/v1/host/notice", &json!({"owner_id": owner_id, "db": db, "version": version})),
+        )
+        .await;
+    }
+
+    async fn forward_bind(
+        &self,
+        holder: &str,
+        body: &crate::api::ForwardedBind,
+    ) -> std::result::Result<Option<Json>, std::result::Result<Error, TransportError>> {
+        let path = format!("/internal/v1/host/events/bind/{holder}");
+        let resp = self.transport.post_json(&path, body).await.map_err(Err)?;
+        let status = resp.status();
+        if status == http::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let (_, j) = read_json_response(resp).await.map_err(Ok)?;
+        if status.is_success() {
+            return Ok(Some(j));
+        }
+        Err(Ok(crate::api::error_from_json(status.as_u16(), &j)))
     }
 }
 
@@ -196,7 +232,7 @@ impl WorkerContext {
     }
 }
 
-/// Per-owner worker that serves all databases of an owner on a node.
+/// Serves all databases of an owner on a node.
 pub struct Worker {
     /// Unique lease identity `{node_id}/{suffix}` for this worker.
     pub id: String,
@@ -208,61 +244,22 @@ pub struct Worker {
     pub maintainer: Arc<Maintainer>,
     pub event_buffers: Arc<Buffers>,
     pending_notices: Mutex<DetHashMap<String, u64>>,
-    host: Arc<dyn WorkerHost>,
+    host: Arc<WorkerHost>,
     draining: AtomicBool,
     refresh_clock: bool,
-    /// Worker HTTP router. [`Worker::stop`] clears this field to break the reference cycle.
-    router: Mutex<Option<axum::Router>>,
 }
 
 impl Worker {
-    /// Starts an in-process worker for `owner_id` on `node`.
-    pub(crate) fn start(node: &Arc<Node>, owner_id: String) -> Arc<Worker> {
-        let env = node.env.child();
-        let id = format!("{}/{}", node.id, env.random_hex(6));
-        let engine = node.engine.fork_shared(env.clone(), node.cfg.engine.clone(), id.clone());
-        if node.engine.shared.waits_ended() {
-            engine.end_waits();
-        }
-        let cfg = WorkerConfig::from_node(&node.cfg);
-        let txns = OpenTxns::new(engine.clone(), cfg.txn_limits(), node.queries.clone());
-        let host_weak = Arc::downgrade(node);
-        txns.set_peers(Arc::new(move || {
-            host_weak.upgrade().map(|n| n.workers().into_iter().map(|w| w.txns.clone()).collect()).unwrap_or_default()
-        }));
-        let host: Arc<dyn WorkerHost> = Arc::new(InProcessHost(Arc::downgrade(node)));
-        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, node.draining(), false);
-        *worker.router.lock() = Some(crate::api::worker_router(worker.clone()));
-        worker.spawn_background();
-        worker
-    }
-
-    /// Starts a standalone worker for an out-of-process worker executable.
-    pub(crate) fn start_standalone(
-        id: String,
-        owner_id: String,
-        cfg: WorkerConfig,
-        env: Arc<Env>,
-        engine: Arc<Engine>,
-        host: Arc<dyn WorkerHost>,
-        draining: bool,
-    ) -> Arc<Worker> {
-        let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
-        let txns = OpenTxns::new(engine.clone(), cfg.txn_limits(), queries);
-        let worker = Worker::init(id, owner_id, cfg, env, engine, txns, host, draining, true);
-        worker.spawn_background();
-        worker
-    }
-
+    /// Starts a worker and its background tasks.
     #[allow(clippy::too_many_arguments)]
-    fn init(
+    pub(crate) fn start(
         id: String,
         owner_id: String,
         cfg: WorkerConfig,
         env: Arc<Env>,
         engine: Arc<Engine>,
         txns: Arc<OpenTxns>,
-        host: Arc<dyn WorkerHost>,
+        host: Arc<WorkerHost>,
         draining: bool,
         refresh_clock: bool,
     ) -> Arc<Worker> {
@@ -291,7 +288,6 @@ impl Worker {
                 host,
                 draining: AtomicBool::new(draining),
                 refresh_clock,
-                router: Mutex::new(None),
             }
         });
         let maintainer = worker.maintainer.clone();
@@ -304,18 +300,15 @@ impl Worker {
                 w.notify_home(db, version);
             }
         }));
-        worker
-    }
-
-    fn spawn_background(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        self.env.spawn(async move {
+        let weak = Arc::downgrade(&worker);
+        worker.env.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(5_000)).await;
                 let Some(w) = weak.upgrade() else { return };
                 w.housekeeping();
             }
         });
+        worker
     }
 
     fn housekeeping(&self) {
@@ -326,20 +319,15 @@ impl Worker {
         self.txns.expire();
     }
 
-    fn router(&self) -> Option<axum::Router> {
-        self.router.lock().clone()
-    }
-
     /// Marks this worker as draining so long-lived streams exit cleanly.
     pub(crate) fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
     }
 
-    /// Aborts worker background tasks and drops the worker router immediately.
+    /// Aborts worker background tasks immediately.
     pub(crate) fn stop(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.env.shutdown();
-        self.router.lock().take();
     }
 
     /// Returns true if this worker is draining or stopped.
@@ -352,7 +340,7 @@ impl Worker {
         self.engine.shared.time_ms()
     }
 
-    /// Updates whether the parent node has live peer nodes in the cluster.
+    /// Records whether the parent node has live peers.
     pub(crate) fn set_has_peers(&self, has_peers: bool) {
         self.host.set_has_peers(has_peers);
     }
@@ -363,7 +351,7 @@ impl Worker {
         match db.open(false).await {
             Ok(_) => Ok(db),
             Err(Error::NotFound(_)) => {
-                if !self.host.db_exists(rec.id.clone()).await? {
+                if !self.host.db_exists(&rec.id).await? {
                     return Err(Error::not_found("database not found"));
                 }
                 db.open(true).await?;
@@ -373,7 +361,7 @@ impl Worker {
         }
     }
 
-    /// Returns true if `rec`'s manifest is marked deleted on storage.
+    /// Returns true if the manifest for `rec` is marked deleted on storage.
     pub(crate) async fn is_db_manifest_deleted(&self, rec: &DbRecord) -> Result<bool> {
         let db = self.open_db(rec).await?;
         let deleted = db.read_version(baserunna_storage::engine::Consistency::Strong).await.is_err()
@@ -381,7 +369,7 @@ impl Worker {
         Ok(deleted)
     }
 
-    /// Marks `db_id`'s manifest deleted if present and forgets its cached handle.
+    /// Marks the manifest for `db_id` deleted if it exists, then drops its cached handle.
     pub(crate) async fn mark_db_deleted(&self, db_id: &str) {
         let db = self.engine.db(db_id);
         if db.open(false).await.is_ok()
@@ -401,7 +389,7 @@ impl Worker {
                 *v = (*v).max(version);
                 return;
             }
-            if !self.host.may_have_remote_home(db) {
+            if !self.host.has_peers() {
                 return;
             }
             pending.insert(db.to_string(), version);
@@ -422,7 +410,7 @@ impl Worker {
                 };
                 let (host, owner_id) = (w.host.clone(), w.owner_id.clone());
                 drop(w);
-                host.notify_home(owner_id, db.clone(), version).await;
+                host.notify_home(&owner_id, &db, version).await;
                 sent = version;
             }
         });
@@ -452,7 +440,7 @@ impl Worker {
                         db: db.id.clone(),
                         bind: baserunna_api::b64::encode(&bind.encode()),
                     };
-                    match self.host.forward_bind(holder, body).await {
+                    match self.host.forward_bind(&holder, &body).await {
                         Ok(Some(j)) => crate::api::bind_results_from_json(&j, n)?,
                         Ok(None) => db.bind(bind.clone()).await?,
                         Err(Ok(e @ Error::Unavailable { outcome_unknown: false, .. }))
@@ -483,30 +471,6 @@ impl Worker {
             return Ok(rs);
         }
         Err(last)
-    }
-}
-
-/// In-process [`Transport`] that streams requests and responses to an owner's [`Worker`].
-pub struct WorkerTransport {
-    pub(crate) node: Weak<Node>,
-}
-
-impl Transport for WorkerTransport {
-    fn call(&self, owner_id: &str, mut req: Request<Body>) -> BoxFut<'static, Result<Response<Body>, TransportError>> {
-        let router = self.node.upgrade().and_then(|node| node.worker(owner_id)).and_then(|w| w.router());
-        req.extensions_mut().clear();
-        Box::pin(async move {
-            let Some(router) = router else {
-                return Err(TransportError { message: "worker is stopped".into(), maybe_delivered: false });
-            };
-            match router.oneshot(req).await {
-                Ok(mut resp) => {
-                    resp.extensions_mut().clear();
-                    Ok(resp)
-                }
-                Err(e) => match e {},
-            }
-        })
     }
 }
 
@@ -669,8 +633,8 @@ mod tests {
     fn worker_transport_streams_request_and_response_bodies() {
         run_paused(async {
             let world = World::with_config(1, 1, |c| {
-                c.engine.value_inline_max = 1024;
-                c.engine.blob_chunk_size = 4096;
+                c.worker.engine.value_inline_max = 1024;
+                c.worker.engine.blob_chunk_size = 4096;
             })
             .await;
             let node = world.node(0).clone();
@@ -807,7 +771,7 @@ mod tests {
             assert_eq!(reported_puts, actual_puts, "metrics={metrics}");
 
             let timing_get = {
-                tokio::time::sleep(Duration::from_millis(node.cfg.engine.read_lease_ms + 1_000)).await;
+                tokio::time::sleep(Duration::from_millis(node.cfg.worker.engine.read_lease_ms + 1_000)).await;
                 let before_get = world.store.total();
                 let get = world.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
                 assert_eq!(get.status, 200, "{}", String::from_utf8_lossy(&get.body));
@@ -872,8 +836,8 @@ mod tests {
     fn cold_home_forwards_to_peer_lease_holder() {
         run_paused(async {
             let world = World::with_config(2, 1, |c| {
-                c.engine.value_inline_max = 1024;
-                c.engine.blob_chunk_size = 4096;
+                c.worker.engine.value_inline_max = 1024;
+                c.worker.engine.blob_chunk_size = 4096;
             })
             .await;
             for i in 0..2 {
@@ -921,6 +885,7 @@ mod tests {
             // Evict `d` on `home` so `home` is cold again; a streamed upload forwards to `other` directly.
             let owner = world.node(0).db_owner(&db_id).await.unwrap().unwrap();
             world.node(home).worker(&owner).unwrap().engine.forget(&db_id);
+            world.node(home).worker_pool.forget_lease(&db_id);
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             tx.send(Bytes::from(vec![b'z'; 8192])).await.unwrap();
             drop(tx);

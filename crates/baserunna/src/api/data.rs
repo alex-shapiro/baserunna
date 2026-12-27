@@ -155,7 +155,7 @@ pub async fn create_db(
         Err(Error::AlreadyExists(m)) => {
             // If a prior deletion stopped after marking the manifest deleted, finish it and retry.
             let (existing, _) = node.resolve_db_strong(&p, &DbRef::format(c.org.as_deref(), &c.name)).await?;
-            if !node.is_db_manifest_deleted(&existing).await? {
+            if !node.worker_pool.is_db_manifest_deleted(&existing).await? {
                 return Err(Error::AlreadyExists(m));
             }
             node.run_meta(MetaCmd::DeleteDb { id: existing.id.clone(), actor: p.user.id.clone() }).await?;

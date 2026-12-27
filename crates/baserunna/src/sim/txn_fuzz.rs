@@ -3089,7 +3089,7 @@ impl Harness {
             staged: BTreeMap::new(),
             query_cursors: BTreeMap::new(),
             inline_max: cfg.engine.value_inline_max,
-            json_max: cfg.node.json_value_max,
+            json_max: cfg.node.worker.json_value_max,
             record_max: cfg.engine.stream_record_max,
             stream_log: BTreeMap::new(),
         };

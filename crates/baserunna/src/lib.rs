@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod cgroup;
 pub mod cluster;
 pub mod console;
 pub mod limits;

@@ -1,5 +1,5 @@
-//! Wall-clock throughput benchmark for a single node serving active databases
-//! through its HTTP router, comparing in-process and out-of-process owner workers.
+//! Wall-clock throughput benchmark for a single node serving active databases.
+//! Supports both in-process and out-of-process owner workers.
 //!
 //! ```text
 //! cargo bench --bench throughput
@@ -24,9 +24,10 @@
 //! | `BENCH_VALUE_BYTES`   | 8          | bytes per written value                              |
 //! | `BENCH_TAIL_KB`       | default    | manifest `tail_max_bytes` limit in KiB               |
 
+use baserunna::cgroup::CgroupConfig;
 use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{call_router, node_config};
-use baserunna::worker_process::ProcessWorkersConfig;
+use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode};
 use baserunna_storage::store::metered::MeteredStore;
 use baserunna_storage::store::{DynStore, FsStore, MemStore};
 use baserunna_util::env::Env;
@@ -98,7 +99,7 @@ fn find_worker_bin() -> PathBuf {
             return cand;
         }
     }
-    panic!("build the `baserunna` binary first (e.g. `cargo build --release --bin baserunna`) or set BENCH_BIN");
+    panic!("build the `baserunna` binary with `cargo build --release --bin baserunna` or set BENCH_BIN");
 }
 
 fn value(seed: u64, len: usize) -> Bytes {
@@ -116,7 +117,7 @@ async fn bench(threads: usize) {
     let use_process = match workers_mode.as_str() {
         "in-process" => false,
         "process" => true,
-        other => panic!("invalid BENCH_WORKERS {other:?} (expected in-process or process)"),
+        other => panic!("invalid BENCH_WORKERS {other:?}; expected in-process or process"),
     };
     let store_mode = env_str("BENCH_STORE", if use_process { "fs" } else { "mem" });
     let worker_threads = env("BENCH_WORKER_THREADS", 1) as usize;
@@ -126,6 +127,7 @@ async fn bench(threads: usize) {
     let secs = env("BENCH_SECS", 10);
     let write_pct = env("BENCH_WRITE_PCT", 10);
     let latency = env("BENCH_LATENCY_MS", 0);
+    assert!(latency == 0 || !use_process, "BENCH_LATENCY_MS applies only in in-process mode");
     let keys = env("BENCH_KEYS", 1).max(1);
     let value_bytes = env("BENCH_VALUE_BYTES", 8) as usize;
     baserunna_util::log::set_level(Some(baserunna_util::log::Level::Error));
@@ -145,21 +147,26 @@ async fn bench(threads: usize) {
             Arc::new(MemStore::with_system_clock())
         }
         "fs" => Arc::new(FsStore::new(temp_dir.as_ref().unwrap()).expect("FsStore")),
-        other => panic!("invalid BENCH_STORE {other:?} (expected mem or fs)"),
+        other => panic!("invalid BENCH_STORE {other:?}; expected mem or fs"),
     };
-    let store = Arc::new(MeteredStore::new(base_store, 0));
+    let metered = (!use_process).then(|| Arc::new(MeteredStore::new(base_store.clone(), 0)));
+    let dyn_store: DynStore = match &metered {
+        Some(m) => m.clone(),
+        None => base_store,
+    };
     let mut cfg = node_config("bench", "http://127.0.0.1:0");
-    cfg.engine.cache_bytes = env("BENCH_CACHE_MB", 64) as usize * 1024 * 1024;
-    cfg.engine.tail_max_bytes = env("BENCH_TAIL_KB", cfg.engine.tail_max_bytes as u64 / 1024) as usize * 1024;
+    cfg.worker.engine.cache_bytes = env("BENCH_CACHE_MB", 64) as usize * 1024 * 1024;
+    cfg.worker.engine.tail_max_bytes =
+        env("BENCH_TAIL_KB", cfg.worker.engine.tail_max_bytes as u64 / 1024) as usize * 1024;
     if use_process {
-        cfg.process_workers = Some(ProcessWorkersConfig {
+        cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
             worker_bin: find_worker_bin(),
             store_url: format!("fs:{}", temp_dir.as_ref().unwrap().display()),
             disk_cache: None,
             worker_threads,
+            cgroups: CgroupConfig::default(),
         });
     }
-    let dyn_store: DynStore = store.clone();
     let node = Node::start(cfg, Arc::new(Env::real()), dyn_store, Services::local()).await.expect("node starts");
     let router = baserunna::api::router(node.clone());
 
@@ -188,10 +195,12 @@ async fn bench(threads: usize) {
         t0.elapsed().as_secs_f64()
     );
 
-    let worker_pids: Vec<u32> = node.process_workers().map(|pw| pw.running_pids()).unwrap_or_default();
+    let worker_pids: Vec<u32> = node.worker_pool.worker_pids();
 
-    store.set_latency_ms(latency);
-    let before = store.total();
+    if let Some(m) = &metered {
+        m.set_latency_ms(latency);
+    }
+    let before = metered.as_ref().map(|m| m.total());
     let cpu_before = cpu_secs();
     let worker_cpu_before = proc_cpu_secs(&worker_pids);
     let stop = Arc::new(AtomicBool::new(false));
@@ -235,11 +244,9 @@ async fn bench(threads: usize) {
     let worker_cpu = proc_cpu_secs(&worker_pids) - worker_cpu_before;
     let total_cpu = server_cpu + worker_cpu;
     let worker_rss = proc_rss_bytes(&worker_pids);
-    let reqs = store.total().total() - before.total();
     lat.sort_unstable();
     let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied();
     let ms = |v: Option<u32>| v.map(|v| v as f64 / 1000.0).unwrap_or(0.0);
-    let cache = node.engine.shared.cache.stats();
     println!(
         "throughput ({workers_mode}, store={store_mode}): {dbs} dbs ({} owners) × {keys} keys of {value_bytes} B, \
          {clients} clients, {threads} server threads, {write_pct}% writes, {latency} ms store latency",
@@ -273,6 +280,8 @@ async fn bench(threads: usize) {
             worker_rss as f64 / (1024.0 * 1024.0) / worker_pids.len().max(1) as f64
         );
     } else {
+        let reqs = metered.as_ref().unwrap().total().total() - before.unwrap().total();
+        let cache = node.engine.shared.cache.stats();
         println!(
             "  cpu              {:.1} µs per op ({:.0}% of one core)",
             server_cpu * 1e6 / ops,

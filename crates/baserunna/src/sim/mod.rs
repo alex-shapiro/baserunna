@@ -190,11 +190,6 @@ impl SimConfig {
                 auth_cache_ms: 1_000,
                 sys_staleness_ms: 200,
                 db_delete_grace_ms: 60_000,
-                txn_idle_ms: 10_000,
-                txn_max_ms: 30_000,
-                db_idle_evict_ms: 20_000,
-                json_value_max: 4096,
-                index_backfill_batch_rows: 8,
                 signup: SignupPolicy::Open,
                 limits: crate::limits::LimitConfig {
                     user: crate::limits::Rate::per_sec(400.0),
@@ -210,9 +205,17 @@ impl SimConfig {
                     hash_wait_ms: 5_000,
                     trusted_proxy_hops: 1,
                 },
-                engine: engine.clone(),
-                // Below request_timeout_ms so timed-out client queries release their execution slot first.
-                query_limits: baserunna_storage::events::exec::Limits { max_ms: 20_000, ..Default::default() },
+                worker: crate::worker::WorkerConfig {
+                    txn_idle_ms: 10_000,
+                    txn_max_ms: 30_000,
+                    db_idle_evict_ms: 20_000,
+                    json_value_max: 4096,
+                    index_backfill_batch_rows: 8,
+                    engine: engine.clone(),
+                    // Below request_timeout_ms so timed-out client queries release their execution slot first.
+                    query_limits: baserunna_storage::events::exec::Limits { max_ms: 20_000, ..Default::default() },
+                    ..Default::default()
+                },
                 ..NodeConfig::default()
             },
             engine,
@@ -605,8 +608,8 @@ impl Sim {
         cfg.name = format!("n{i}");
         cfg.addr = addr_of(i);
         cfg.public_url = "https://baserunna.test".into();
-        cfg.engine = self.cfg.engine.clone();
-        cfg.engine.local_tier = self.disks[i].clone();
+        cfg.worker.engine = self.cfg.engine.clone();
+        cfg.worker.engine.local_tier = self.disks[i].clone();
         let mut failures = 0u64;
         for attempt in 0u64.. {
             let env = Arc::new(Env::sim(self.seed ^ (n * 7919 + attempt + 1), self.base_ms, self.origin, skew));

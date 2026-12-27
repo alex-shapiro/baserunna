@@ -56,7 +56,7 @@ async fn fill_memory(w: &World, token: &str, db: &str) -> (Vec<String>, Option<S
 #[test]
 fn interactive_transactions_are_capped_per_user() {
     run_paused(async {
-        let w = World::with_config(1, 1, |c| c.txns_per_user = 3).await;
+        let w = World::with_config(1, 1, |c| c.worker.txns_per_user = 3).await;
         let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
         w.create_db(0, &alice, "a").await;
         w.create_db(0, &bob, "b").await;
@@ -130,7 +130,7 @@ fn expired_transaction_returns_abort_reason() {
         let token = w.signup(0, "a@x.io").await;
         w.create_db(0, &token, "a").await;
         let id = begin(&w, &token, "a").await.json()["txn_id"].as_str().unwrap().to_string();
-        tokio::time::sleep(Duration::from_millis(w.node(0).cfg.txn_idle_ms)).await;
+        tokio::time::sleep(Duration::from_millis(w.node(0).cfg.worker.txn_idle_ms)).await;
         for worker in w.node(0).workers() {
             worker.txns.expire();
         }
@@ -150,7 +150,7 @@ fn canceled_ops_request_aborts_transaction() {
         let w = World::new(1, 1).await;
         let token = w.signup(0, "a@x.io").await;
         w.create_db(0, &token, "a").await;
-        let big = "b".repeat(w.node(0).cfg.engine.value_inline_max + 1);
+        let big = "b".repeat(w.node(0).cfg.worker.engine.value_inline_max + 1);
         let r =
             w.json(0, "POST", "/v1/dbs/a/txn", &token, json!({"ops": [{"put": {"key": "blob", "value": big}}]})).await;
         assert!(r["error"].is_null(), "{r}");
@@ -169,7 +169,7 @@ fn canceled_ops_request_aborts_transaction() {
 #[test]
 fn transactions_are_bounded_by_memory_budget_and_can_finish() {
     run_paused(async {
-        let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
+        let w = World::with_config(1, 1, |c| c.worker.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
         w.create_db(0, &token, "a").await;
         let (open, rejected) = fill_memory(&w, &token, "a").await;
@@ -192,7 +192,7 @@ fn transactions_are_bounded_by_memory_budget_and_can_finish() {
 #[test]
 fn concurrent_transaction_growth_is_bounded_by_memory_budget() {
     run_paused(async {
-        let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
+        let w = World::with_config(1, 1, |c| c.worker.engine.memory_bytes = 16 << 20).await;
         let token = w.signup(0, "a@x.io").await;
         let db_id = w.create_db(0, &token, "a").await;
         let owner = w.node(0).db_owner(&db_id).await.unwrap().unwrap();
@@ -228,7 +228,7 @@ fn concurrent_transaction_growth_is_bounded_by_memory_budget() {
 #[test]
 fn user_at_memory_budget_cannot_starve_other_users() {
     run_paused(async {
-        let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
+        let w = World::with_config(1, 1, |c| c.worker.engine.memory_bytes = 16 << 20).await;
         let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
         w.create_db(0, &alice, "a").await;
         w.create_db(0, &bob, "b").await;
@@ -261,7 +261,7 @@ fn user_at_memory_budget_cannot_starve_other_users() {
 #[test]
 fn transactions_pinning_stale_versions_count_against_their_user() {
     run_paused(async {
-        let w = World::with_config(1, 1, |c| c.engine.memory_bytes = 16 << 20).await;
+        let w = World::with_config(1, 1, |c| c.worker.engine.memory_bytes = 16 << 20).await;
         let (alice, bob) = (w.signup(0, "alice@x.io").await, w.signup(0, "bob@x.io").await);
         w.create_db(0, &alice, "a").await;
         w.create_db(0, &bob, "b").await;

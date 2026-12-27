@@ -499,7 +499,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 let mut c = world(k, faulty((1, 4)));
                 c.engine.event_granule_rows = k.log_range("events.granule_rows", 2, 16) as usize;
                 events::short_gc(k, &mut c);
-                c.node.engine = c.engine.clone();
+                c.node.worker.engine = c.engine.clone();
                 c
             },
             run: |s| Box::pin(events::run(s.clone(), s.knobs.range("events.steps", 10, 40) as usize, true)),

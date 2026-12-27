@@ -238,12 +238,12 @@ fn node_knobs(k: &Knobs, c: &mut SimConfig) {
     n.members_refresh_ms = k.log_range("node.members_refresh_ms", 200, 10_000);
     n.auth_cache_ms = k.log_range("node.auth_cache_ms", 0, 3_000);
     n.sys_staleness_ms = k.log_range("node.sys_staleness_ms", 0, 1_000);
-    n.db_idle_evict_ms = k.log_range("node.db_idle_evict_ms", 500, 60_000);
-    n.index_backfill_batch_rows = k.log_range("node.index_backfill_batch_rows", 1, 64) as usize;
-    n.event_insert_buffer_ms = k.pick("node.event_insert_buffer_ms", &[0, 5, 50, 200]);
-    n.event_insert_buffer_bytes = k.log_range("node.event_insert_buffer_bytes", 512, 64 * 1024) as usize;
-    n.query_concurrency = k.range("node.query_concurrency", 1, 8) as usize;
-    n.engine = c.engine.clone();
+    n.worker.db_idle_evict_ms = k.log_range("node.db_idle_evict_ms", 500, 60_000);
+    n.worker.index_backfill_batch_rows = k.log_range("node.index_backfill_batch_rows", 1, 64) as usize;
+    n.worker.event_insert_buffer_ms = k.pick("node.event_insert_buffer_ms", &[0, 5, 50, 200]);
+    n.worker.event_insert_buffer_bytes = k.log_range("node.event_insert_buffer_bytes", 512, 64 * 1024) as usize;
+    n.worker.query_concurrency = k.range("node.query_concurrency", 1, 8) as usize;
+    n.worker.engine = c.engine.clone();
 }
 
 #[cfg(test)]

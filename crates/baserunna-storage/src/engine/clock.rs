@@ -70,7 +70,7 @@ impl StoreClock {
         Some((now, m.error_ms))
     }
 
-    /// Seeds the clock from a measurement captured by a parent process.
+    /// Sets the clock offset and error bound from an external measurement.
     pub fn seed(&self, store_now_ms: u64, error_ms: u64) {
         let at = Instant::now();
         let offset_ms = store_now_ms as i64 - self.mono_ms(at);

@@ -1,4 +1,4 @@
-//! Local filesystem object store for local development and multi-process testing.
+//! Local filesystem object store for single-host development and testing.
 //!
 //! Each object is a file prefixed with a 16-byte random etag. Writes rename a temporary file into
 //! place under an in-process mutex and a cross-process file lock on `.lock`.
@@ -27,7 +27,7 @@ pub struct FsStore {
 impl FsStore {
     /// Opens or creates a store in `root`.
     ///
-    /// Multiple processes can open the same directory. Conditional writes acquire a lock on `.lock`.
+    /// Multiple processes can open the same directory. Writes acquire an exclusive lock on `.lock`.
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<FsStore> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
@@ -96,20 +96,25 @@ impl FsStore {
         buf.extend_from_slice(&tag);
         buf.extend_from_slice(data);
         std::fs::write(&tmp, &buf).map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        let _g = cas_lock.lock();
-        lock_file.lock().map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        let _fg = FileLockGuard(lock_file);
-        let ok = match mode {
-            PutMode::Overwrite => true,
-            PutMode::Create => Self::current_etag(path)?.is_none(),
-            PutMode::IfMatch(e) => Self::current_etag(path)?.as_deref() == Some(e.as_str()),
-        };
-        if !ok {
+        let res = (|| -> SResult<String> {
+            let _g = cas_lock.lock();
+            lock_file.lock().map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            let _fg = FileLockGuard(lock_file);
+            let ok = match mode {
+                PutMode::Overwrite => true,
+                PutMode::Create => Self::current_etag(path)?.is_none(),
+                PutMode::IfMatch(e) => Self::current_etag(path)?.as_deref() == Some(e.as_str()),
+            };
+            if !ok {
+                return Err(StoreError::PreconditionFailed);
+            }
+            std::fs::rename(&tmp, path).map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            Ok(baserunna_api::b64::hex(&tag))
+        })();
+        if res.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(StoreError::PreconditionFailed);
         }
-        std::fs::rename(&tmp, path).map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        Ok(baserunna_api::b64::hex(&tag))
+        res
     }
 
     fn list_blocking(root: &Path, prefix: &str, start_after: Option<&str>, limit: usize) -> SResult<ListPage> {

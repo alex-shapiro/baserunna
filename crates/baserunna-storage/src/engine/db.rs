@@ -180,6 +180,7 @@ struct State {
     quota_pressure: bool,
     trim_queue: BTreeSet<u64>,
     trimming: bool,
+    deleting_obsolete: usize,
     /// Stored bytes from the last unloaded manifest, used for quota checks while unloaded.
     unloaded_stored_bytes: u64,
 }
@@ -187,6 +188,17 @@ struct State {
 impl State {
     fn hot(&self, threshold: u32) -> bool {
         self.reads_in_window.max(self.reads_last_window) >= threshold
+    }
+
+    fn busy(&self, q: &Queue) -> bool {
+        q.running
+            || !q.items.is_empty()
+            || q.parked_flush.is_some()
+            || self.compacting
+            || self.flushing
+            || self.sweeping
+            || self.trimming
+            || self.deleting_obsolete > 0
     }
 }
 
@@ -269,6 +281,7 @@ impl Db {
                 quota_pressure: false,
                 trim_queue: BTreeSet::new(),
                 trimming: false,
+                deleting_obsolete: 0,
                 unloaded_stored_bytes: 0,
             }),
             q: Mutex::new(Queue { items: VecDeque::new(), running: false, parked_flush: None }),
@@ -296,23 +309,17 @@ impl Db {
         self.st.lock().current.clone()
     }
 
-    /// Returns true if commits, compaction, sweeps, or retention trims are running or queued.
+    /// Returns true if commits, compaction, flushes, sweeps, trims, or obsolete deletions are active.
     pub fn busy(&self) -> bool {
         let st = self.st.lock();
         let q = self.q.lock();
-        q.running || !q.items.is_empty() || st.compacting || st.flushing || st.sweeping || st.trimming
+        st.busy(&q)
     }
 
     pub(crate) fn idle_for(&self, ms: u64) -> bool {
         let st = self.st.lock();
         let q = self.q.lock();
-        !q.running
-            && q.items.is_empty()
-            && !st.compacting
-            && !st.flushing
-            && !st.sweeping
-            && !st.trimming
-            && st.last_access.elapsed() >= Duration::from_millis(ms)
+        !st.busy(&q) && st.last_access.elapsed() >= Duration::from_millis(ms)
     }
 
     pub(crate) fn last_access_seq(&self) -> u64 {
@@ -1974,18 +1981,19 @@ impl Db {
         Ok(Plan { manifest: Some(m), outcomes, gc, quota_refused, probes: Some(probes), due, events })
     }
 
-    fn delete_obsolete(&self, gc: Vec<Obsolete>) {
+    fn delete_obsolete(self: &Arc<Self>, gc: Vec<Obsolete>) {
         if gc.is_empty() {
             return;
         }
-        let shared = self.shared.clone();
-        let db = self.id.clone();
+        self.st.lock().deleting_obsolete += 1;
+        let me = self.clone();
         self.shared.env.spawn(async move {
             for o in gc {
-                if let Err(e) = delete_object(&shared, &db, &o).await {
-                    baserunna_util::warn!("gc delete {}/{} failed: {e}", db, o.id);
+                if let Err(e) = delete_object(&me.shared, &me.id, &o).await {
+                    baserunna_util::warn!("gc delete {}/{} failed: {e}", me.id, o.id);
                 }
             }
+            me.st.lock().deleting_obsolete -= 1;
         });
     }
 

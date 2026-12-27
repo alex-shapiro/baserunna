@@ -127,11 +127,13 @@ impl ServerConfig {
         }
 
         let store_url = env.take("BASERUNNA_STORE").unwrap_or_else(|| DEFAULT_STORE_URL.into());
-        let worker_mode = env.take("BASERUNNA_WORKER_MODE").unwrap_or_else(|| "in-process".into());
+        let is_mem = store_url == "mem" || store_url == "mem:";
+        let default_mode = if is_mem { "in-process" } else { "process" };
+        let worker_mode = env.take("BASERUNNA_WORKER_MODE").unwrap_or_else(|| default_mode.into());
         match worker_mode.as_str() {
             "in-process" => {}
             "process" => {
-                if store_url == "mem" || store_url == "mem:" {
+                if is_mem {
                     return Err("BASERUNNA_WORKER_MODE=process cannot be used with an in-memory store".into());
                 }
                 let worker_threads =
@@ -497,14 +499,24 @@ mod tests {
 
     #[test]
     fn reports_unrecognized_and_unused_baserunna_vars() {
-        let (_, ignored) = load(&[
+        let (cfg, ignored) = load(&[
             ("BASERUNNA_SIGNUP", "closed"),
+            ("BASERUNNA_WORKER_MODE", "in-process"),
             ("BASERUNNA_WORKER_MEMORY_MB", "512"),
             ("BASERUNNA_LOG_LEVEL", "warn"),
             ("AWS_REGION", "us-east-1"),
         ])
         .unwrap();
+        assert!(matches!(cfg.node.worker_mode, WorkerMode::InProcess));
         assert_eq!(ignored, vec!["BASERUNNA_SIGNUP", "BASERUNNA_WORKER_MEMORY_MB"]);
+
+        let (default_cfg, ignored) = load(&[]).unwrap();
+        assert!(ignored.is_empty());
+        assert!(matches!(default_cfg.node.worker_mode, WorkerMode::Process(_)));
+
+        let (mem_cfg, ignored) = load(&[("BASERUNNA_STORE", "mem:")]).unwrap();
+        assert!(ignored.is_empty());
+        assert!(matches!(mem_cfg.node.worker_mode, WorkerMode::InProcess));
     }
 
     #[test]

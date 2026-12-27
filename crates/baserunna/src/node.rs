@@ -414,9 +414,11 @@ impl Node {
             }
         });
         let me = Arc::downgrade(self);
+        let housekeeping_tick = Duration::from_millis(self.cfg.worker.db_idle_evict_ms / 2)
+            .clamp(Duration::from_millis(50), Duration::from_secs(5));
         self.env.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(5_000)).await;
+                tokio::time::sleep(housekeeping_tick).await;
                 let Some(n) = me.upgrade() else { return };
                 n.housekeeping();
             }
@@ -1371,6 +1373,7 @@ impl Node {
         self.forwards.expire();
         self.limiter.prune(&self.cfg.limits);
         self.meta_cmd_limiter.prune();
+        self.worker_pool.evict_idle(self.cfg.worker.db_idle_evict_ms);
         self.worker_pool.prune_cache();
     }
 

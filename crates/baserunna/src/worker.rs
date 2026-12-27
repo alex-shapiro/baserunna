@@ -271,6 +271,16 @@ impl Worker {
         self.draining.load(Ordering::SeqCst)
     }
 
+    /// Returns true if the worker has open transactions or active background work.
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.txns.expire();
+        self.txns.len() > 0
+            || self.engine.has_background_work()
+            || self.maintainer.active() > 0
+            || self.event_buffers.pending() > 0
+            || !self.pending_notices.lock().is_empty()
+    }
+
     /// Returns cluster time in milliseconds from the worker's object store clock.
     pub(crate) fn now_ms(&self) -> u64 {
         self.engine.shared.time_ms()

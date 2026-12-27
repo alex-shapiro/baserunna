@@ -473,6 +473,11 @@ impl Engine {
         g.retain(|_, db| Arc::strong_count(db) > 1 || !db.idle_for(idle_ms));
     }
 
+    /// Returns true if any open database has running or queued background work.
+    pub fn has_background_work(&self) -> bool {
+        self.dbs.lock().values().any(|db| db.busy())
+    }
+
     /// Removes the handle and cached entries for database `id`.
     pub fn forget(&self, id: &str) {
         self.dbs.lock().remove(id);

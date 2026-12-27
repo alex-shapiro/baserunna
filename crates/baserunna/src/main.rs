@@ -110,8 +110,8 @@ async fn run() -> Result<(), String> {
     baserunna_util::info!("listening on {addr} (store {store_url})");
     if node.worker_pool.is_process_mode() {
         let cgroup_state = if node.worker_pool.cgroups_active() { "active" } else { "inactive" };
-        baserunna_util::info!(
-            "process worker mode active; cgroups {cgroup_state}; idle workers stop after {}s",
+        baserunna_util::warn!(
+            "process worker mode active (cgroups {cgroup_state}): cache and database memory budgets apply per owner; idle workers stop after {}s",
             node.cfg.worker.db_idle_evict_ms / 1_000
         );
     }

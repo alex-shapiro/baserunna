@@ -449,7 +449,7 @@ impl WorkerPool {
 
     /// Returns the OS PID of the active worker process for `owner_id`.
     pub fn worker_pid(&self, owner_id: &str) -> Option<u32> {
-        self.active_worker(owner_id).and_then(|w| w.pid())
+        self.running.lock().get(owner_id).filter(|w| w.is_available()).and_then(|w| w.pid())
     }
 
     /// Returns the number of running workers.
@@ -473,16 +473,12 @@ impl WorkerPool {
 
     /// Returns the in-process [`Worker`] for `owner_id`, starting it if needed.
     pub(crate) fn in_process_worker(&self, owner_id: &str) -> Option<Arc<Worker>> {
-        self.ensure_in_process(owner_id).ok()?.in_process()
+        self.ensure_in_process(owner_id).ok()?.worker.in_process()
     }
 
     /// Returns all active in-process [`Worker`] handles in deterministic owner-ID order.
     pub(crate) fn in_process_workers(&self) -> Vec<Arc<Worker>> {
         self.running.lock().values().filter(|w| !w.stopped.is_set()).filter_map(|w| w.in_process()).collect()
-    }
-
-    fn active_worker(&self, owner_id: &str) -> Option<Arc<RunningWorker>> {
-        self.running.lock().get(owner_id).filter(|w| w.is_available()).cloned()
     }
 
     fn acquire_active(&self, owner_id: &str) -> Option<ActiveWorker> {
@@ -557,14 +553,13 @@ impl WorkerPool {
         Some(self.send_to(active, req).await)
     }
 
-    fn ensure_in_process(&self, owner_id: &str) -> std::result::Result<Arc<RunningWorker>, TransportError> {
+    fn ensure_in_process(&self, owner_id: &str) -> std::result::Result<ActiveWorker, TransportError> {
         let WorkerBackend::InProcess { host_router } = &self.backend else {
             return Err(undelivered("worker backend mismatch"));
         };
         let mut g = self.running.lock();
         if let Some(w) = g.get(owner_id).filter(|w| w.is_available()) {
-            w.touch();
-            return Ok(w.clone());
+            return Ok(ActiveWorker::acquire(w.clone()));
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(undelivered("node is shutting down"));
@@ -572,7 +567,7 @@ impl WorkerPool {
         let node = self.node.upgrade().ok_or_else(|| undelivered("node is stopped"))?;
         let worker = spawn_in_process(&node, owner_id, host_router.clone());
         g.insert(owner_id.to_string(), worker.clone());
-        Ok(worker)
+        Ok(ActiveWorker::acquire(worker))
     }
 
     async fn ensure_active(self: &Arc<Self>, owner_id: &str) -> std::result::Result<ActiveWorker, TransportError> {
@@ -591,17 +586,7 @@ impl WorkerPool {
             return Err(undelivered("node is shutting down"));
         }
         match &self.backend {
-            WorkerBackend::InProcess { host_router } => {
-                let node = self.node.upgrade().ok_or_else(|| undelivered("node is stopped"))?;
-                let worker = spawn_in_process(&node, owner_id, host_router.clone());
-                let mut g = self.running.lock();
-                if self.stopping.load(Ordering::SeqCst) {
-                    worker.terminate();
-                    return Err(undelivered("node is shutting down"));
-                }
-                g.insert(owner_id.to_string(), worker.clone());
-                Ok(ActiveWorker::acquire(worker))
-            }
+            WorkerBackend::InProcess { .. } => self.ensure_in_process(owner_id),
             WorkerBackend::Process(p) => self.spawn_process_worker_locked(p, owner_id).await,
         }
     }

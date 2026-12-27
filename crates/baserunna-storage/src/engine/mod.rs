@@ -409,13 +409,10 @@ impl Engine {
     /// were released.
     pub async fn release_leases(&self, per_db: Duration) -> Vec<String> {
         self.begin_stopping();
-        let mut released = Vec::new();
-        for db in self.open_dbs() {
-            if let Ok(Ok(true)) = tokio::time::timeout(per_db, db.release_lease()).await {
-                released.push(db.id.clone());
-            }
-        }
-        released
+        let futs = self.open_dbs().into_iter().map(|db| async move {
+            matches!(tokio::time::timeout(per_db, db.release_lease()).await, Ok(Ok(true))).then_some(db.id.clone())
+        });
+        futures_util::future::join_all(futs).await.into_iter().flatten().collect()
     }
 
     /// Unloads least-recently-used idle databases across `engines` until shared memory usage is at

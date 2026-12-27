@@ -169,8 +169,8 @@ struct State {
     reads_in_window: u32,
     reads_last_window: u32,
     lease_requested: bool,
-    /// `(write_seq, expires_at)` for the lease granted by this node's last successful manifest `PUT`.
-    own_lease: Option<(u64, Instant)>,
+    /// Lease granted by this node's last successful manifest `PUT`.
+    own_lease: Option<OwnLease>,
     /// Start instant of this node's in-flight manifest write.
     manifest_write_started_at: Option<Instant>,
     compacting: bool,
@@ -200,6 +200,13 @@ impl State {
             || self.trimming
             || self.deleting_obsolete > 0
     }
+}
+
+#[derive(Clone, Copy)]
+struct OwnLease {
+    write_seq: u64,
+    valid_until: Instant,
+    written_at: Instant,
 }
 
 struct Queue {
@@ -319,7 +326,7 @@ impl Db {
     pub(crate) fn idle_for(&self, ms: u64) -> bool {
         let st = self.st.lock();
         let q = self.q.lock();
-        !st.busy(&q) && st.last_access.elapsed() >= Duration::from_millis(ms)
+        !st.busy(&q) && !self.lease_may_block_peers(&st) && st.last_access.elapsed() >= Duration::from_millis(ms)
     }
 
     pub(crate) fn last_access_seq(&self) -> u64 {
@@ -366,7 +373,9 @@ impl Db {
     fn own_lease_left(&self, st: &State, m: &Manifest) -> Duration {
         let ours = m.lease.as_ref().is_some_and(|l| l.node == self.shared.node_id);
         match st.own_lease {
-            Some((ws, until)) if ours && ws == m.write_seq => until.saturating_duration_since(Instant::now()),
+            Some(own) if ours && own.write_seq == m.write_seq => {
+                own.valid_until.saturating_duration_since(Instant::now())
+            }
             _ => Duration::ZERO,
         }
     }
@@ -375,10 +384,14 @@ impl Db {
         !self.own_lease_left(st, m).is_zero()
     }
 
-    fn note_own_lease(&self, m: &Manifest, sent: Instant) {
+    fn note_own_lease(&self, m: &Manifest, sent: Instant, written_at: Instant) {
         if let Some(l) = m.lease.as_ref().filter(|l| l.node == self.shared.node_id) {
             let margin = self.shared.cfg.lease_margin_ms.min(l.ms);
-            self.st.lock().own_lease = Some((m.write_seq, sent + Duration::from_millis(l.ms - margin)));
+            self.st.lock().own_lease = Some(OwnLease {
+                write_seq: m.write_seq,
+                valid_until: sent + Duration::from_millis(l.ms - margin),
+                written_at,
+            });
         }
     }
 
@@ -386,14 +399,14 @@ impl Db {
     /// immediately after `sent`.
     fn limit_own_lease(&self, m: &Manifest, sent: Instant) {
         let mut st = self.st.lock();
-        let Some((ws, until)) = st.own_lease else { return };
+        let Some(own) = st.own_lease else { return };
         let granted = match m.lease.as_ref().filter(|l| l.node == self.shared.node_id) {
             Some(l) => sent + Duration::from_millis(l.ms - self.shared.cfg.lease_margin_ms.min(l.ms)),
             None => sent,
         };
-        if granted < until {
+        if granted < own.valid_until {
             probe::hit(Probe::LeaseShortenedInFlight);
-            st.own_lease = Some((ws, granted));
+            st.own_lease = Some(OwnLease { valid_until: granted, ..own });
         }
     }
 
@@ -423,6 +436,28 @@ impl Db {
             probe::hit(Probe::ExpiredLeaseByStoreClock);
         }
         expired
+    }
+
+    fn own_lease_expired_for_peers(&self, st: &State, m: &Manifest, l: &Lease) -> bool {
+        let Some(own) = st.own_lease.filter(|o| o.write_seq == m.write_seq) else {
+            return false;
+        };
+        let bound_ms = self.shared.store.time_precision_ms()
+            + 2 * l.ms
+            + self.shared.cfg.lease_margin_ms
+            + self.shared.cfg.clock_sync_max_error_ms;
+        own.written_at.elapsed() > Duration::from_millis(bound_ms)
+    }
+
+    fn lease_may_block_peers(&self, st: &State) -> bool {
+        let in_manifest = st.current.as_ref().is_some_and(|c| {
+            c.m.lease.as_ref().is_some_and(|l| {
+                l.node == self.shared.node_id
+                    && !self.lease_expired_on_store(c, l)
+                    && !self.own_lease_expired_for_peers(st, &c.m, l)
+            })
+        });
+        in_manifest || st.own_lease.is_some_and(|o| o.valid_until > Instant::now())
     }
 
     /// Returns `(write_seq, etag, has_in_flight_write)` if this node holds a valid lease for strong reads.
@@ -894,13 +929,7 @@ impl Db {
     /// Releases this node's lease so other nodes can take over immediately. Returns whether
     /// this node held the lease, and released it.
     pub async fn release_lease(self: &Arc<Self>) -> Result<bool> {
-        let held = {
-            let st = self.st.lock();
-            let in_manifest =
-                st.current.as_ref().is_some_and(|c| c.m.lease.as_ref().is_some_and(|l| l.node == self.shared.node_id));
-            in_manifest || st.own_lease.is_some_and(|(_, until)| until > Instant::now())
-        };
-        if !held {
+        if !self.lease_may_block_peers(&self.st.lock()) {
             return Ok(false);
         }
         let (tx, rx) = oneshot::channel();
@@ -1167,7 +1196,7 @@ impl Db {
             }
             match res {
                 Ok(etag) => {
-                    self.note_own_lease(&m, attempt_started);
+                    self.note_own_lease(&m, attempt_started, Instant::now());
                     for (p, n) in plan.probes.into_iter().flatten() {
                         probe::hit_n(p, n);
                     }

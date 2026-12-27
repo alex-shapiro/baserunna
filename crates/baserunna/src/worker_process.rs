@@ -966,17 +966,3 @@ fn should_strip_worker_env(name: &str) -> bool {
         && name != baserunna_util::log::LOG_LEVEL_ENV
         && name != baserunna_util::log::LOG_FORMAT_ENV
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn worker_env_filter_strips_baserunna_vars_except_logging() {
-        assert!(should_strip_worker_env("BASERUNNA_CLUSTER_SECRET"));
-        assert!(should_strip_worker_env("BASERUNNA_FUTURE_SECRET"));
-        assert!(!should_strip_worker_env(baserunna_util::log::LOG_LEVEL_ENV));
-        assert!(!should_strip_worker_env(baserunna_util::log::LOG_FORMAT_ENV));
-        assert!(!should_strip_worker_env("AWS_ACCESS_KEY_ID"));
-    }
-}

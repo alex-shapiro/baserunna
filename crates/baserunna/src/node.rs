@@ -527,6 +527,10 @@ impl Node {
             nodes.iter().any(|n| n.id == *id && n.started_at == s.started_at && n.heartbeat_at <= s.heartbeat_at)
         });
         *self.members.lock() = nodes;
+        let has_peers = self.live_members().len() > 1;
+        for worker in self.worker_pool.in_process_workers() {
+            worker.set_has_peers(has_peers);
+        }
         Ok(())
     }
 

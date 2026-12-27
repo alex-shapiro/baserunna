@@ -58,6 +58,10 @@ fn cpu_secs() -> f64 {
     secs(u.ru_utime) + secs(u.ru_stime)
 }
 
+// Indices into `/proc/<pid>/stat` fields after the closing `)` of `comm`: 0=state, 11=utime, 12=stime.
+const PROC_STAT_UTIME_IDX: usize = 11;
+const PROC_STAT_STIME_IDX: usize = 12;
+
 fn proc_cpu_secs(pids: &[u32]) -> f64 {
     // SAFETY: sysconf(_SC_CLK_TCK) is a read-only POSIX query.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
@@ -66,9 +70,8 @@ fn proc_cpu_secs(pids: &[u32]) -> f64 {
         let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
         let Some((_, rest)) = text.rsplit_once(')') else { continue };
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        // Fields after ')': 0=state, ..., 11=utime, 12=stime.
-        let utime: u64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let stime: u64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let utime: u64 = fields.get(PROC_STAT_UTIME_IDX).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let stime: u64 = fields.get(PROC_STAT_STIME_IDX).and_then(|s| s.parse().ok()).unwrap_or(0);
         total += (utime + stime) as f64 / hz;
     }
     total

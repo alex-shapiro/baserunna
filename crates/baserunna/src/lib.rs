@@ -14,5 +14,6 @@ pub mod mail;
 pub mod meta;
 pub mod node;
 pub mod sim;
+pub(crate) mod unix_http;
 pub mod worker;
 pub mod worker_process;

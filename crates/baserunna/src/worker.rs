@@ -2,7 +2,8 @@
 
 use crate::cluster::{self, TransportError};
 use crate::meta::DbRecord;
-use crate::worker_process::{UnixHttpClient, read_json_response};
+use crate::unix_http::{HOST_AUTHORITY, UnixHttpClient};
+use crate::worker_process::{DbExistsReply, ROUTE_HOST_NOTICE, read_json_body};
 use axum::body::Body;
 use baserunna_storage::engine::{Committed, Db, Engine, EngineConfig};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
@@ -117,7 +118,7 @@ impl HostTransport {
             }
             HostTransport::Unix(client) => {
                 let client = client.clone();
-                Box::pin(async move { client.call(&http::uri::Authority::from_static("host.local"), req).await })
+                Box::pin(async move { client.call(&HOST_AUTHORITY, req).await })
             }
         }
     }
@@ -158,11 +159,7 @@ impl WorkerHost {
             .send(req)
             .await
             .map_err(|e| Error::unavailable(format!("host db-exists failed: {}", e.message)))?;
-        let (status, j) = read_json_response(resp).await?;
-        if !status.is_success() {
-            return Err(crate::api::error_from_json(status.as_u16(), &j));
-        }
-        Ok(j["exists"].as_bool().unwrap_or(false))
+        Ok(read_json_body::<DbExistsReply>(resp).await?.1?.exists)
     }
 
     fn set_has_peers(&self, has_peers: bool) {
@@ -176,8 +173,7 @@ impl WorkerHost {
     async fn notify_home(&self, owner_id: &str, db: &str, version: u64) {
         let _ = tokio::time::timeout(
             NOTICE_TIMEOUT,
-            self.transport
-                .post_json("/internal/v1/host/notice", &json!({"owner_id": owner_id, "db": db, "version": version})),
+            self.transport.post_json(ROUTE_HOST_NOTICE, &json!({"owner_id": owner_id, "db": db, "version": version})),
         )
         .await;
     }
@@ -189,15 +185,10 @@ impl WorkerHost {
     ) -> std::result::Result<Option<Json>, std::result::Result<Error, TransportError>> {
         let path = format!("/internal/v1/host/events/bind/{holder}");
         let resp = self.transport.post_json(&path, body).await.map_err(Err)?;
-        let status = resp.status();
-        if status == http::StatusCode::NO_CONTENT {
+        if resp.status() == http::StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let (_, j) = read_json_response(resp).await.map_err(Ok)?;
-        if status.is_success() {
-            return Ok(Some(j));
-        }
-        Err(Ok(crate::api::error_from_json(status.as_u16(), &j)))
+        read_json_body::<Json>(resp).await.map_err(Ok)?.1.map(Some).map_err(Ok)
     }
 }
 

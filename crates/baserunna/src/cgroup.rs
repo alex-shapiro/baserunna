@@ -6,9 +6,25 @@
 
 use baserunna_util::error::{Error, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// CPU period in microseconds for `cpu.max` quotas: 100 ms.
+const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
+#[cfg(target_os = "linux")]
+const SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
+const PROC_MEMINFO_PATH: &str = "/proc/meminfo";
+const SUBTREE_CONTROLLERS: &str = "+memory +cpu";
+
 const CPU_PERIOD_US: u64 = 100_000;
+const CPU_WEIGHT_MIN: u32 = 1;
+const CPU_WEIGHT_MAX: u32 = 10_000;
+
+const DEFAULT_MEMORY_MAX_BYTES: u64 = 1024 << 20;
+const DEFAULT_CPU_MAX_PCT: u32 = 100;
+const DEFAULT_CPU_WEIGHT: u32 = 100;
+const DEFAULT_SERVER_RESERVE_BYTES: u64 = 256 << 20;
+
+const KILL_REMOVE_ATTEMPTS: usize = 10;
+const KILL_REMOVE_POLL: Duration = Duration::from_millis(5);
 
 /// Resource limits enforced on an owner worker cgroup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +39,11 @@ pub struct CgroupLimits {
 
 impl Default for CgroupLimits {
     fn default() -> CgroupLimits {
-        CgroupLimits { memory_max_bytes: Some(1024 << 20), cpu_max_pct: Some(100), cpu_weight: 100 }
+        CgroupLimits {
+            memory_max_bytes: Some(DEFAULT_MEMORY_MAX_BYTES),
+            cpu_max_pct: Some(DEFAULT_CPU_MAX_PCT),
+            cpu_weight: DEFAULT_CPU_WEIGHT,
+        }
     }
 }
 
@@ -40,7 +60,7 @@ pub struct CgroupConfig {
 
 impl Default for CgroupConfig {
     fn default() -> CgroupConfig {
-        CgroupConfig { root: None, server_reserve_bytes: 256 << 20, limits: CgroupLimits::default() }
+        CgroupConfig { root: None, server_reserve_bytes: DEFAULT_SERVER_RESERVE_BYTES, limits: CgroupLimits::default() }
     }
 }
 
@@ -130,18 +150,17 @@ impl CgroupManager {
             }
         }
 
-        write_cgroup_file(&root.join("cgroup.subtree_control"), "+memory +cpu")?;
+        write_cgroup_file(&root.join("cgroup.subtree_control"), SUBTREE_CONTROLLERS)?;
 
         let tenants_dir = root.join("tenants");
         std::fs::create_dir_all(&tenants_dir)
             .map_err(|e| Error::internal(format!("create {}: {e}", tenants_dir.display())))?;
-        write_cgroup_file(&tenants_dir.join("cgroup.subtree_control"), "+memory +cpu")?;
+        write_cgroup_file(&tenants_dir.join("cgroup.subtree_control"), SUBTREE_CONTROLLERS)?;
 
         if let Some(total) = available_memory_bytes(root)
             && total > server_reserve_bytes
         {
-            let cap = total - server_reserve_bytes;
-            write_cgroup_file(&tenants_dir.join("memory.max"), &cap.to_string())?;
+            write_cgroup_file(&tenants_dir.join("memory.max"), &(total - server_reserve_bytes).to_string())?;
         }
 
         Ok(CgroupManager { tenants_dir, default_limits })
@@ -177,19 +196,16 @@ impl OwnerCgroup {
         self.apply_limits(limits)
     }
 
-    /// Writes `limits` to this owner cgroup.
     fn apply_limits(&self, limits: &CgroupLimits) -> Result<()> {
-        let mem = match limits.memory_max_bytes {
-            Some(bytes) => bytes.to_string(),
-            None => "max".into(),
-        };
+        let mem = limits.memory_max_bytes.map_or_else(|| "max".into(), |b| b.to_string());
         write_cgroup_file(&self.dir.join("memory.max"), &mem)?;
         let cpu = match limits.cpu_max_pct {
             Some(pct) => format!("{} {CPU_PERIOD_US}", (pct as u64).max(1) * (CPU_PERIOD_US / 100)),
             None => format!("max {CPU_PERIOD_US}"),
         };
         write_cgroup_file(&self.dir.join("cpu.max"), &cpu)?;
-        write_cgroup_file(&self.dir.join("cpu.weight"), &limits.cpu_weight.clamp(1, 10_000).to_string())?;
+        let weight = limits.cpu_weight.clamp(CPU_WEIGHT_MIN, CPU_WEIGHT_MAX);
+        write_cgroup_file(&self.dir.join("cpu.weight"), &weight.to_string())?;
         Ok(())
     }
 
@@ -203,12 +219,11 @@ impl OwnerCgroup {
         let kill_file = self.dir.join("cgroup.kill");
         if kill_file.exists() {
             let _ = std::fs::write(&kill_file, "1");
-            // Wait briefly for the kernel to tear down killed tasks before removing the cgroup.
-            for _ in 0..10 {
+            for _ in 0..KILL_REMOVE_ATTEMPTS {
                 if std::fs::remove_dir(&self.dir).is_ok() {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(KILL_REMOVE_POLL);
             }
         }
         let _ = std::fs::remove_dir(&self.dir);
@@ -238,11 +253,11 @@ fn sanitize_name(s: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn detect_self_cgroup_dir() -> std::result::Result<PathBuf, String> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("read /proc/self/cgroup: {e}"))?;
+    let text = std::fs::read_to_string(SELF_CGROUP_PATH).map_err(|e| format!("read {SELF_CGROUP_PATH}: {e}"))?;
     for line in text.lines() {
         if let Some(rel) = line.strip_prefix("0::") {
             let rel = rel.trim().trim_start_matches('/');
-            let base = Path::new("/sys/fs/cgroup");
+            let base = Path::new(CGROUP_FS_ROOT);
             let dir = if rel.is_empty() { base.to_path_buf() } else { base.join(rel) };
             // Reuse the parent root if an earlier `Node::start` already moved this process into `<root>/server`.
             if dir.file_name().and_then(|n| n.to_str()) == Some("server")
@@ -254,17 +269,18 @@ fn detect_self_cgroup_dir() -> std::result::Result<PathBuf, String> {
             return Ok(dir);
         }
     }
-    Err("missing cgroup v2 hierarchy entry in /proc/self/cgroup".into())
+    Err(format!("missing cgroup v2 hierarchy entry in {SELF_CGROUP_PATH}"))
 }
 
 fn available_memory_bytes(root: &Path) -> Option<u64> {
     let mut cap = read_proc_meminfo_bytes();
     let mut dir = Some(root);
+    let fs_root = Path::new(CGROUP_FS_ROOT);
     while let Some(d) = dir {
         if let Some(v) = std::fs::read_to_string(d.join("memory.max")).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
             cap = Some(cap.map_or(v, |c| c.min(v)));
         }
-        if d == Path::new("/sys/fs/cgroup") || !d.starts_with("/sys/fs/cgroup") {
+        if d == fs_root || !d.starts_with(fs_root) {
             break;
         }
         dir = d.parent();
@@ -273,7 +289,7 @@ fn available_memory_bytes(root: &Path) -> Option<u64> {
 }
 
 fn read_proc_meminfo_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let text = std::fs::read_to_string(PROC_MEMINFO_PATH).ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
@@ -311,8 +327,8 @@ mod tests {
         let limits = CgroupLimits { memory_max_bytes: Some(256 << 20), cpu_max_pct: Some(50), cpu_weight: 100 };
         let mgr = CgroupManager::setup_tree(&dir.0, 256 << 20, limits, false).unwrap();
 
-        assert_eq!(std::fs::read_to_string(dir.0.join("cgroup.subtree_control")).unwrap(), "+memory +cpu");
-        assert_eq!(std::fs::read_to_string(dir.0.join("tenants/cgroup.subtree_control")).unwrap(), "+memory +cpu");
+        assert_eq!(std::fs::read_to_string(dir.0.join("cgroup.subtree_control")).unwrap(), SUBTREE_CONTROLLERS);
+        assert_eq!(std::fs::read_to_string(dir.0.join("tenants/cgroup.subtree_control")).unwrap(), SUBTREE_CONTROLLERS);
         assert_eq!(
             std::fs::read_to_string(dir.0.join("tenants/memory.max")).unwrap(),
             ((2u64 << 30) - (256 << 20)).to_string()

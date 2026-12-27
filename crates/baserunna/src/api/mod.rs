@@ -1304,7 +1304,7 @@ async fn host_db_exists(
     axum::extract::Path(db): axum::extract::Path<String>,
 ) -> Result<Response> {
     let exists = node.db_owner(&db).await?.is_some();
-    Ok(axum::Json(json!({"exists": exists})).into_response())
+    Ok(axum::Json(crate::worker_process::DbExistsReply { exists }).into_response())
 }
 
 async fn host_notice(State(node): State<Arc<Node>>, axum::Json(n): axum::Json<CommitNotice>) -> Response {
@@ -1345,13 +1345,11 @@ async fn host_forward_bind(
 
 /// Builds the router that serves host callbacks from owner workers.
 pub(crate) fn host_router(node: Arc<Node>) -> Router {
+    use crate::worker_process as wp;
     Router::new()
-        .route("/internal/v1/host/db-exists/{db}", get(host_db_exists))
-        .route("/internal/v1/host/notice", post(host_notice))
-        .route(
-            "/internal/v1/host/events/bind/{holder}",
-            post(host_forward_bind).layer(DefaultBodyLimit::max(BIND_BODY_MAX)),
-        )
+        .route(wp::ROUTE_HOST_DB_EXISTS, get(host_db_exists))
+        .route(wp::ROUTE_HOST_NOTICE, post(host_notice))
+        .route(wp::ROUTE_HOST_EVENTS_BIND, post(host_forward_bind).layer(DefaultBodyLimit::max(BIND_BODY_MAX)))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(META_BODY_MAX))
         .with_state(node)
@@ -1363,13 +1361,12 @@ async fn worker_lease_holder(
     q: Params,
 ) -> Response {
     if q.get("open").map(String::as_str) == Some("1") {
-        let db = worker.engine.db(&db_id);
-        let _ = db.open(false).await;
+        let _ = worker.engine.db(&db_id).open(false).await;
     }
     let open_db = worker.engine.db_if_open(&db_id).filter(|d| d.current().is_some());
-    let open = open_db.is_some();
-    let holder = open_db.and_then(|d| d.lease_holder());
-    axum::Json(json!({"open": open, "holder": holder})).into_response()
+    let reply =
+        crate::worker_process::LeaseReply { open: open_db.is_some(), holder: open_db.and_then(|d| d.lease_holder()) };
+    axum::Json(reply).into_response()
 }
 
 async fn worker_is_deleted(
@@ -1377,7 +1374,7 @@ async fn worker_is_deleted(
     axum::Json(rec): axum::Json<DbRecord>,
 ) -> Result<Response> {
     let deleted = worker.is_db_manifest_deleted(&rec).await?;
-    Ok(axum::Json(json!({"deleted": deleted})).into_response())
+    Ok(axum::Json(crate::worker_process::DeletedReply { deleted }).into_response())
 }
 
 async fn worker_mark_deleted(
@@ -1388,18 +1385,9 @@ async fn worker_mark_deleted(
     StatusCode::NO_CONTENT.into_response()
 }
 
-#[derive(serde::Deserialize)]
-struct WorkerControl {
-    #[serde(default)]
-    draining: bool,
-    #[serde(default)]
-    end_waits: bool,
-    shutdown_per_db_ms: Option<u64>,
-}
-
 async fn worker_control(
     State((worker, shutdown)): State<(Arc<Worker>, Arc<crate::worker_process::OnceSignal>)>,
-    axum::Json(b): axum::Json<WorkerControl>,
+    axum::Json(b): axum::Json<crate::worker_process::WorkerControlRequest>,
 ) -> Response {
     if b.draining || b.shutdown_per_db_ms.is_some() {
         worker.drain();
@@ -1411,7 +1399,7 @@ async fn worker_control(
         worker.engine.begin_stopping();
         let released = worker.engine.release_leases(Duration::from_millis(ms)).await;
         shutdown.trigger();
-        let mut resp = axum::Json(json!({"released": released})).into_response();
+        let mut resp = axum::Json(crate::worker_process::ShutdownReply { released }).into_response();
         resp.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         return resp;
     }
@@ -1483,6 +1471,7 @@ async fn not_found() -> Error {
 
 /// Builds the HTTP router for an owner [`Worker`].
 pub(crate) fn worker_router(worker: Arc<Worker>, shutdown: Arc<crate::worker_process::OnceSignal>) -> Router {
+    use crate::worker_process as wp;
     let db_routes = data::routes()
         .merge(streams::routes())
         .merge(events::routes())
@@ -1497,11 +1486,11 @@ pub(crate) fn worker_router(worker: Arc<Worker>, shutdown: Arc<crate::worker_pro
         .with_state(worker.clone())
         .layer(middleware::from_fn_with_state(worker.clone(), worker_request_context));
     let control = Router::new()
-        .route("/internal/v1/worker/lease/{db}", get(worker_lease_holder))
-        .route("/internal/v1/worker/is-deleted", post(worker_is_deleted))
-        .route("/internal/v1/worker/mark-deleted/{db}", post(worker_mark_deleted))
+        .route(wp::ROUTE_WORKER_LEASE, get(worker_lease_holder))
+        .route(wp::ROUTE_WORKER_IS_DELETED, post(worker_is_deleted))
+        .route(wp::ROUTE_WORKER_MARK_DELETED, post(worker_mark_deleted))
         .with_state(worker.clone())
-        .merge(Router::new().route("/internal/v1/worker/control", post(worker_control)).with_state((worker, shutdown)))
+        .merge(Router::new().route(wp::ROUTE_WORKER_CONTROL, post(worker_control)).with_state((worker, shutdown)))
         .layer(DefaultBodyLimit::max(META_BODY_MAX));
     data_and_internal.merge(control).layer(middleware::from_fn(close_if_body_unread))
 }

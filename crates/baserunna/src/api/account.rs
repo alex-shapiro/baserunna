@@ -430,7 +430,7 @@ async fn admin_nodes(State(node): State<Arc<Node>>, Auth(p): Auth) -> Result<axu
         let started_at = node.started_ms as i64;
         members.push(crate::meta::NodeRecord {
             id: node.id.clone(),
-            addr: node.cfg.addr.clone(),
+            addr: node.cfg.peer_url.clone(),
             started_at,
             heartbeat_at: started_at,
         });

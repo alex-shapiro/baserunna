@@ -39,7 +39,7 @@ pub async fn start(store: DynStore, name: &str, signup: SignupPolicy) -> Server 
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let cfg = NodeConfig {
         name: name.into(),
-        addr: url.clone(),
+        peer_url: url.clone(),
         public_url: url.clone(),
         signup,
         pbkdf2_iterations: 10_000,
@@ -48,7 +48,7 @@ pub async fn start(store: DynStore, name: &str, signup: SignupPolicy) -> Server 
         members_refresh_ms: 1_000,
         ..NodeConfig::default()
     };
-    if std::env::var("BASERUNNA_LOG").is_err() {
+    if std::env::var(baserunna_util::log::LOG_LEVEL_ENV).is_err() {
         baserunna_util::log::set_level(Some(baserunna_util::log::Level::Warn));
     }
     let services = Services { transport: Arc::new(HttpTransport::new()), oidc: None, mailer: None };

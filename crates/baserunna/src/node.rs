@@ -2,8 +2,8 @@
 
 use crate::auth::{self, OidcProvider};
 use crate::cluster::{self, CLUSTER_KEY_HEADER, DEADLINE_HEADER, NoTransport, Transport};
-use crate::config::{NodeConfig, Rate};
-use crate::limits::{Limiter, MetaCmdLimiter};
+use crate::config::NodeConfig;
+use crate::limits::{Limiter, MetaCmdLimiter, Rate};
 use crate::mail::{Mail, Mailer};
 use crate::meta::{
     self, ApiKey, Batch, DbRecord, DbRef, MetaCmd, NodeRecord, Org, SYS_DB, SignInMethod, SignedUp, SignupPolicy, User,
@@ -311,14 +311,14 @@ impl Node {
 
     /// Returns true if this node has a live peer.
     pub(crate) fn has_live_peers(&self) -> bool {
-        self.live_members().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr)
+        self.live_members().iter().any(|m| m.id != self.id && m.addr != self.cfg.peer_url)
     }
 
     /// Returns the address of the rendezvous home node for `db` if the home node is a remote peer.
     pub(crate) fn peer_home_addr(&self, db: &str) -> Option<String> {
         let live = self.live_members();
         let home = cluster::rendezvous(db, &live)?;
-        (home.id != self.id && home.addr != self.cfg.addr).then(|| home.addr.clone())
+        (home.id != self.id && home.addr != self.cfg.peer_url).then(|| home.addr.clone())
     }
 
     /// Builds a JSON `POST` request to `path` authenticated with the cluster key.
@@ -500,12 +500,12 @@ impl Node {
         let now = self.now_ms() as i64;
         let mut live: Vec<NodeRecord> = cluster::live(&self.members(), now, self.cfg.heartbeat_ms as i64)
             .into_iter()
-            .filter(|n| n.id != self.id && !self.is_suspect(&n.id) && n.addr != self.cfg.addr)
+            .filter(|n| n.id != self.id && !self.is_suspect(&n.id) && n.addr != self.cfg.peer_url)
             .collect();
         if !self.draining() {
             live.push(NodeRecord {
                 id: self.id.clone(),
-                addr: self.cfg.addr.clone(),
+                addr: self.cfg.peer_url.clone(),
                 started_at: 0,
                 heartbeat_at: now,
             });
@@ -533,7 +533,7 @@ impl Node {
         self.run_meta(MetaCmd::Heartbeat {
             node: NodeRecord {
                 id: self.id.clone(),
-                addr: self.cfg.addr.clone(),
+                addr: self.cfg.peer_url.clone(),
                 started_at: self.started_ms as i64,
                 heartbeat_at: now,
             },
@@ -596,7 +596,7 @@ impl Node {
         let home = cluster::rendezvous(db_id, &live)?.id.clone();
         let has_live_peers = live.iter().any(|m| m.id != self.id);
         let allow_query =
-            has_live_peers || self.members.lock().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr);
+            has_live_peers || self.members.lock().iter().any(|m| m.id != self.id && m.addr != self.cfg.peer_url);
         let holder = if is_long_poll {
             None
         } else {
@@ -618,7 +618,7 @@ impl Node {
             self.env.trace(|| format!("{db_id}: address for {target} is missing, handling locally"));
             return None;
         };
-        if addr == self.cfg.addr {
+        if addr == self.cfg.peer_url {
             baserunna_util::probe::hit(baserunna_util::probe::Probe::OwnAddressIgnored);
             return None;
         }
@@ -665,7 +665,7 @@ impl Node {
                 }
             }
             let forward_to = match sys.lease_holder().filter(|h| *h != self.id) {
-                Some(h) => self.addr_of_or_refresh(&h).await.filter(|a| *a != self.cfg.addr).map(|a| (a, h)),
+                Some(h) => self.addr_of_or_refresh(&h).await.filter(|a| *a != self.cfg.peer_url).map(|a| (a, h)),
                 None => None,
             };
             if let Some((addr, holder)) = forward_to {
@@ -1413,7 +1413,7 @@ impl Node {
         let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
         let mut out = json!({
             "node_id": self.id,
-            "addr": self.cfg.addr,
+            "addr": self.cfg.peer_url,
             "open_databases": self.open_db_count(),
             "open_transactions": open_txns,
             "memory": {
@@ -1509,7 +1509,7 @@ mod tests {
             let a = w.node(0).clone();
             let ghost = super::NodeRecord {
                 id: "earlier-run".into(),
-                addr: a.cfg.addr.clone(),
+                addr: a.cfg.peer_url.clone(),
                 started_at: 1,
                 heartbeat_at: a.now_ms() as i64,
             };

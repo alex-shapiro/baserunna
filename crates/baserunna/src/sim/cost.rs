@@ -89,7 +89,7 @@ impl Resp {
 pub fn node_config(name: &str, addr: &str) -> NodeConfig {
     NodeConfig {
         name: name.into(),
-        addr: addr.into(),
+        peer_url: addr.into(),
         public_url: addr.into(),
         pbkdf2_iterations: 10,
         signup: SignupPolicy::Open,

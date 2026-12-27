@@ -4,7 +4,7 @@
 //! - Exponential backoff limits consecutive authentication failures.
 //! - [`MetaCmdLimiter`] limits concurrent metadata commands for each user.
 
-use crate::config::{LimitConfig, Rate};
+use crate::config::LimitConfig;
 use baserunna_util::DetHashMap;
 use baserunna_util::error::Error;
 use parking_lot::Mutex;
@@ -12,6 +12,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+
+/// A sustained rate with a burst allowance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate {
+    pub per_sec: f64,
+    pub burst: f64,
+}
+
+impl Rate {
+    /// Disables rate limiting.
+    pub const OFF: Rate = Rate { per_sec: f64::INFINITY, burst: f64::INFINITY };
+
+    /// Sustained rate of `n` requests per second with a burst capacity of `2n` (minimum 1.0).
+    /// Zero or negative disables the limit.
+    pub fn per_sec(n: f64) -> Rate {
+        if n <= 0.0 { Rate::OFF } else { Rate { per_sec: n, burst: (2.0 * n).max(1.0) } }
+    }
+
+    /// Sustained rate of `n` requests per hour with custom `burst` capacity.
+    pub fn per_hour(n: f64, burst: f64) -> Rate {
+        if n <= 0.0 { Rate::OFF } else { Rate { per_sec: n / 3600.0, burst: burst.max(1.0) } }
+    }
+
+    fn unlimited(&self) -> bool {
+        self.per_sec.is_infinite()
+    }
+}
 
 struct Bucket {
     tokens: f64,
@@ -76,7 +103,7 @@ impl Limiter {
             prune_buckets(&mut g, now);
         }
         let mut wait = Duration::ZERO;
-        for (k, rate) in keys.iter().filter(|(_, r)| !r.is_unlimited()) {
+        for (k, rate) in keys.iter().filter(|(_, r)| !r.unlimited()) {
             let b = g.entry(k.to_string()).or_insert(Bucket { tokens: rate.burst, at: now, rate: *rate });
             b.rate = *rate;
             b.refill(now);
@@ -85,7 +112,7 @@ impl Limiter {
         if !wait.is_zero() {
             return Err(limited(what, wait));
         }
-        for (k, _) in keys.iter().filter(|(_, r)| !r.is_unlimited()) {
+        for (k, _) in keys.iter().filter(|(_, r)| !r.unlimited()) {
             if let Some(b) = g.get_mut(*k) {
                 b.tokens -= 1.0;
             }

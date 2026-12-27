@@ -3057,7 +3057,7 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(seed: u64) -> Harness {
-        if std::env::var("BASERUNNA_LOG").is_err() {
+        if std::env::var(baserunna_util::log::LOG_LEVEL_ENV).is_err() {
             baserunna_util::log::set_level(Some(baserunna_util::log::Level::Error));
         }
         let rt =

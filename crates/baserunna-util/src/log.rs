@@ -153,12 +153,18 @@ pub fn set_process_node(id: &str) {
     let _ = PROCESS_NODE.set(id.to_string());
 }
 
-/// Configures log level and format from `BASERUNNA_LOG` and `BASERUNNA_LOG_FORMAT`.
+/// Environment variable that sets the process log level.
+pub const LOG_LEVEL_ENV: &str = "BASERUNNA_LOG_LEVEL";
+
+/// Environment variable that sets the process log format.
+pub const LOG_FORMAT_ENV: &str = "BASERUNNA_LOG_FORMAT";
+
+/// Configures log level and format from `BASERUNNA_LOG_LEVEL` and `BASERUNNA_LOG_FORMAT`.
 pub fn init_from_env() -> Result<(), String> {
-    if let Ok(v) = std::env::var("BASERUNNA_LOG") {
+    if let Ok(v) = std::env::var(LOG_LEVEL_ENV) {
         set_level(Level::parse(&v)?);
     }
-    match std::env::var("BASERUNNA_LOG_FORMAT").as_deref() {
+    match std::env::var(LOG_FORMAT_ENV).as_deref() {
         Err(_) | Ok("json") => set_format(Format::Json),
         Ok("text") => set_format(Format::Text),
         Ok(o) => return Err(format!("unknown log format {o:?} (json or text)")),

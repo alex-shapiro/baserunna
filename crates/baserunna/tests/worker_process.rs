@@ -422,13 +422,13 @@ async fn child_workers_exit_after_parent_sigkill() {
 
     let mut server = Command::new(worker_bin())
         .envs([
-            ("BASERUNNA_LISTEN", addr.as_str()),
-            ("BASERUNNA_ADVERTISE", url.as_str()),
+            ("BASERUNNA_ADDR", addr.as_str()),
+            ("BASERUNNA_PEER_URL", url.as_str()),
             ("BASERUNNA_STORE", &format!("fs:{}", dir.0.display())),
-            ("BASERUNNA_WORKERS", "process"),
+            ("BASERUNNA_WORKER_MODE", "process"),
             ("BASERUNNA_WORKER_THREADS", "1"),
-            ("BASERUNNA_SIGNUP", "open"),
-            ("BASERUNNA_LOG", "error"),
+            ("BASERUNNA_SIGNUP_POLICY", "open"),
+            ("BASERUNNA_LOG_LEVEL", "error"),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

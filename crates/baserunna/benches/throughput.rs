@@ -4,7 +4,7 @@
 //! ```text
 //! cargo bench --bench throughput
 //! BENCH_WORKERS=process BENCH_DBS=8 BENCH_CLIENTS=32 BENCH_WRITE_PCT=0 \
-//!   BASERUNNA_LOG=error cargo bench --bench throughput
+//!   BASERUNNA_LOG_LEVEL=error cargo bench --bench throughput
 //! ```
 //!
 //! | variable              | default    | meaning                                              |

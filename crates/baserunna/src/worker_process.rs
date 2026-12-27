@@ -2,7 +2,7 @@
 
 use crate::cgroup::{CgroupManager, OwnerCgroup};
 use crate::cluster::TransportError;
-use crate::config::{DiskCacheConfig, ProcessWorkerConfig, REDACTED_WORKER_ENV, WorkerConfig, WorkerMode};
+use crate::config::{DiskCacheConfig, ProcessWorkerConfig, WorkerConfig, WorkerMode};
 use crate::meta::DbRecord;
 use crate::node::Node;
 use crate::unix_http::UnixHttpClient;
@@ -776,8 +776,10 @@ async fn spawn_child(
 ) -> std::result::Result<(Child, ChildStdin), TransportError> {
     let mut cmd = Command::new(&p.cfg.worker_bin);
     cmd.arg("worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
-    for key in REDACTED_WORKER_ENV {
-        cmd.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(should_strip_worker_env) {
+            cmd.env_remove(key);
+        }
     }
     let mut child =
         cmd.spawn().map_err(|e| undelivered(format!("spawn worker {}: {e}", p.cfg.worker_bin.display())))?;
@@ -957,4 +959,24 @@ async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<OnceSignal
     worker.stop();
     let _ = std::fs::remove_file(&start.socket_path);
     served.map_err(|e| e.to_string())
+}
+
+fn should_strip_worker_env(name: &str) -> bool {
+    name.starts_with("BASERUNNA_")
+        && name != baserunna_util::log::LOG_LEVEL_ENV
+        && name != baserunna_util::log::LOG_FORMAT_ENV
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_env_filter_strips_baserunna_vars_except_logging() {
+        assert!(should_strip_worker_env("BASERUNNA_CLUSTER_SECRET"));
+        assert!(should_strip_worker_env("BASERUNNA_FUTURE_SECRET"));
+        assert!(!should_strip_worker_env(baserunna_util::log::LOG_LEVEL_ENV));
+        assert!(!should_strip_worker_env(baserunna_util::log::LOG_FORMAT_ENV));
+        assert!(!should_strip_worker_env("AWS_ACCESS_KEY_ID"));
+    }
 }

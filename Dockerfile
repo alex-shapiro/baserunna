@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /baserunna /usr/local/bin/baserunna
 USER baserunna
 WORKDIR /var/lib/baserunna
-ENV BASERUNNA_LISTEN=0.0.0.0:8080
+ENV BASERUNNA_ADDR=0.0.0.0:8080
 EXPOSE 8080
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/baserunna"]

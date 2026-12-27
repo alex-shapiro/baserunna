@@ -18,7 +18,8 @@ pub use storage_check::StorageReport;
 
 use crate::api;
 use crate::cluster::{Transport, TransportError};
-use crate::config::{LimitConfig, NodeConfig, Rate, WorkerConfig};
+use crate::config::{LimitConfig, NodeConfig, WorkerConfig};
+use crate::limits::Rate;
 use crate::meta::SignupPolicy;
 use crate::node::{Node, Services};
 use axum::body::Body;
@@ -607,7 +608,7 @@ impl Sim {
         };
         let mut cfg = self.cfg.node.clone();
         cfg.name = format!("n{i}");
-        cfg.addr = addr_of(i);
+        cfg.peer_url = addr_of(i);
         cfg.public_url = "https://baserunna.test".into();
         cfg.worker.engine = self.cfg.engine.clone();
         cfg.worker.engine.local_tier = self.disks[i].clone();
@@ -928,7 +929,7 @@ where
     F: FnOnce(Arc<Sim>) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    if std::env::var("BASERUNNA_LOG").is_err() {
+    if std::env::var(baserunna_util::log::LOG_LEVEL_ENV).is_err() {
         baserunna_util::log::set_level(Some(baserunna_util::log::Level::Error));
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().expect("runtime");

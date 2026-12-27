@@ -4,7 +4,8 @@ use super::super::client::{Client, Resp};
 use super::super::swarm::{Knobs, Profile, Skew, world};
 use super::super::{Sim, SimConfig};
 use super::expect;
-use crate::config::{LimitConfig, Rate};
+use crate::config::LimitConfig;
+use crate::limits::Rate;
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 

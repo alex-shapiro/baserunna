@@ -70,7 +70,7 @@ async fn run() -> Result<(), String> {
         cfg.node.worker.engine.local_tier = Some(LocalTier(Arc::new(tier)));
     }
     let store_url = cfg.store_url;
-    let listen = cfg.listen;
+    let addr = cfg.addr;
     let shutdown = cfg.shutdown;
     let store = store_from_url(&store_url)?;
     #[cfg(feature = "cloud")]
@@ -106,9 +106,8 @@ async fn run() -> Result<(), String> {
     });
     baserunna_util::log::set_process_node(&node.id);
     let app = baserunna::api::router(node.clone());
-    let listener =
-        tokio::net::TcpListener::bind(&listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    baserunna_util::info!("listening on {listen} (store {store_url})");
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    baserunna_util::info!("listening on {addr} (store {store_url})");
     if node.worker_pool.is_process_mode() {
         let cgroup_state = if node.worker_pool.cgroups_active() { "active" } else { "inactive" };
         baserunna_util::warn!(

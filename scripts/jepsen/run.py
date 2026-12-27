@@ -164,10 +164,10 @@ class Cluster:
         env = dict(os.environ,
                    AWS_ACCESS_KEY_ID="minioadmin", AWS_SECRET_ACCESS_KEY="minioadmin", AWS_REGION="us-east-1",
                    AWS_ENDPOINT=f"http://127.0.0.1:{17080 + i}", AWS_ALLOW_HTTP="true",
-                   BASERUNNA_STORE="s3://jepsen/c", BASERUNNA_LISTEN=f"127.0.0.1:{18080 + i}",
-                   BASERUNNA_ADVERTISE=f"http://127.0.0.1:{19080 + i}", BASERUNNA_CLUSTER_SECRET=CLUSTER_SECRET,
-                   BASERUNNA_SIGNUP="open", BASERUNNA_PBKDF2_ITERATIONS="1000", BASERUNNA_USER_RPS="0",
-                   BASERUNNA_DISK_CACHE_DIR=os.path.join(self.out_dir, f"cache{i}"), BASERUNNA_LOG="warn",
+                   BASERUNNA_STORE="s3://jepsen/c", BASERUNNA_ADDR=f"127.0.0.1:{18080 + i}",
+                   BASERUNNA_PEER_URL=f"http://127.0.0.1:{19080 + i}", BASERUNNA_CLUSTER_SECRET=CLUSTER_SECRET,
+                   BASERUNNA_SIGNUP_POLICY="open", BASERUNNA_PBKDF2_ITERATIONS="1000", BASERUNNA_USER_RPS="0",
+                   BASERUNNA_DISK_CACHE_DIR=os.path.join(self.out_dir, f"cache{i}"), BASERUNNA_LOG_LEVEL="warn",
                    BASERUNNA_LEASE_MS=str(self.args.lease_ms))
         log = open(os.path.join(self.out_dir, f"n{i}.log"), "a")
         self.nodes[i] = subprocess.Popen([self.args.binary], env=env, stdout=log, stderr=log)

@@ -22,7 +22,7 @@ docker build -t baserunna .
 docker run -p 8080:8080 \
   -e BASERUNNA_STORE=s3://my-bucket/baserunna \
   -e BASERUNNA_CLUSTER_SECRET=$(openssl rand -hex 32) \
-  -e BASERUNNA_ADVERTISE=http://10.0.1.17:8080 \
+  -e BASERUNNA_PEER_URL=http://10.0.1.17:8080 \
   -e BASERUNNA_PUBLIC_URL=https://db.example.com \
   -e AWS_REGION=us-east-1 \
   baserunna
@@ -31,7 +31,7 @@ docker run -p 8080:8080 \
 Each node in a cluster requires:
 
 - identical `BASERUNNA_STORE` and `BASERUNNA_CLUSTER_SECRET` values;
-- a node-specific `BASERUNNA_ADVERTISE` URL reachable by peer nodes on a
+- a node-specific `BASERUNNA_PEER_URL` URL reachable by peer nodes on a
   private network (a pod or instance IP, not the load balancer);
 - `BASERUNNA_PUBLIC_URL`: the browser-facing URL used for OAuth redirects,
   email links, and `Secure` session cookies (if `https://`).
@@ -113,7 +113,7 @@ forward database requests to the node holding the database's lease. Set up:
 ## Logs
 
 Nodes write JSON log lines to stderr (see SPEC §12). At the default `info`
-level, each node logs every request it handles; set `BASERUNNA_LOG=warn` to
+level, each node logs every request it handles; set `BASERUNNA_LOG_LEVEL=warn` to
 log only warnings and errors. Filter by `request_id` to trace a request across
 nodes. If a reverse proxy sets `x-request-id` to a 1–64 character string
 matching `[A-Za-z0-9._:-]`, nodes preserve that ID; otherwise, nodes generate
@@ -268,12 +268,12 @@ above their fair share. A single event query can use at most this budget.
 Nodes are configured via environment variables (see [`SPEC.md`](SPEC.md) §12 for the complete list):
 
 - `BASERUNNA_STORE` (default `fs:./data`): `fs:<dir>`, `mem:`, or `s3://bucket/prefix` (Tigris).
-- `BASERUNNA_LISTEN` (default `0.0.0.0:8080`): HTTP listen address.
-- `BASERUNNA_ADVERTISE` (default `http://127.0.0.1:<port>`): URL that peer nodes use to reach this node.
-- `BASERUNNA_PUBLIC_URL` (default: advertise URL): browser-facing URL for OAuth redirects, email links, and `Secure` cookies.
+- `BASERUNNA_ADDR` (default `0.0.0.0:8080`): HTTP bind address.
+- `BASERUNNA_PEER_URL` (default `http://127.0.0.1:<port>`): URL that peer nodes use to reach this node.
+- `BASERUNNA_PUBLIC_URL` (default: peer URL): browser-facing URL for OAuth redirects, email links, and `Secure` cookies.
 - `BASERUNNA_CLUSTER_SECRET` (default: unset): shared secret protecting internal endpoints in multi-node clusters.
-- `BASERUNNA_SIGNUP` (default `first_user_only`): `open`, `first_user_only`, or `closed`.
+- `BASERUNNA_SIGNUP_POLICY` (default `first_user_only`): `open`, `first_user_only`, or `closed`.
 - `BASERUNNA_ADMIN_EMAIL` / `BASERUNNA_ADMIN_PASSWORD` (default: unset): bootstrap credentials for an admin account.
 - `BASERUNNA_GOOGLE_CLIENT_ID` / `BASERUNNA_GOOGLE_CLIENT_SECRET` (default: unset): Google OAuth credentials.
 - `BASERUNNA_MAIL_WEBHOOK_URL` (default: unset): HTTP webhook URL for verification and password-reset emails.
-- `BASERUNNA_LOG` (default `info`): log level (`error`, `warn`, `info`, `debug`, or `off`).
+- `BASERUNNA_LOG_LEVEL` (default `info`): log level (`error`, `warn`, `info`, `debug`, or `off`).

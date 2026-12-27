@@ -1,28 +1,13 @@
-//! Server binary entry point and environment configuration.
+//! Server binary entry point.
 
-use baserunna::cgroup::{CgroupConfig, CgroupLimits};
 use baserunna::cluster::{HttpTransport, Transport};
-use baserunna::limits::Rate;
-use baserunna::meta::SignupPolicy;
-use baserunna::node::{Node, NodeConfig, Services};
-use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode, run_worker_main, store_from_url};
+use baserunna::config::ServerConfig;
+use baserunna::node::{Node, Services};
+use baserunna::worker_process::{run_worker_main, store_from_url};
 use baserunna_storage::engine::local::{DiskCache, LocalTier};
 use baserunna_util::env::Env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-
-fn var(k: &str) -> Option<String> {
-    std::env::var(k).ok().filter(|v| !v.is_empty())
-}
-
-fn parse<T: std::str::FromStr>(k: &str, default: T) -> Result<T, String> {
-    match var(k) {
-        None => Ok(default),
-        Some(v) => v.parse().map_err(|_| format!("invalid value for {k}: {v:?}")),
-    }
-}
 
 #[cfg(feature = "cloud")]
 async fn verify_store_conditional_writes(url: &str) -> Result<(), String> {
@@ -32,94 +17,6 @@ async fn verify_store_conditional_writes(url: &str) -> Result<(), String> {
     baserunna_storage::store::conformance::preflight(store)
         .await
         .map_err(|e| format!("object store at {url} failed conditional-write verification: {e}"))
-}
-
-struct Shutdown {
-    /// Delay before stopping connection acceptance to allow health-check draining.
-    drain_delay: Duration,
-    /// Grace period for in-flight requests before forced termination.
-    timeout: Duration,
-}
-
-fn config() -> Result<(NodeConfig, String, String, Shutdown), String> {
-    let listen = var("BASERUNNA_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into());
-    let port = listen.rsplit(':').next().unwrap_or("8080").to_string();
-    let advertise = var("BASERUNNA_ADVERTISE").unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    let public_url = var("BASERUNNA_PUBLIC_URL").unwrap_or_else(|| advertise.clone());
-    let mut cfg = NodeConfig {
-        name: var("BASERUNNA_NODE_ID").unwrap_or_else(|| "node".into()),
-        addr: advertise,
-        secure_cookies: public_url.starts_with("https://"),
-        public_url,
-        cluster_secret: var("BASERUNNA_CLUSTER_SECRET"),
-        signup: match var("BASERUNNA_SIGNUP") {
-            None => SignupPolicy::FirstUserOnly,
-            Some(s) => SignupPolicy::parse(&s).ok_or_else(|| format!("invalid BASERUNNA_SIGNUP {s:?}"))?,
-        },
-        admin_email: var("BASERUNNA_ADMIN_EMAIL"),
-        admin_password: var("BASERUNNA_ADMIN_PASSWORD"),
-        pbkdf2_iterations: parse("BASERUNNA_PBKDF2_ITERATIONS", 600_000u32)?,
-        ..NodeConfig::default()
-    };
-    cfg.worker.engine.cache_bytes = parse("BASERUNNA_CACHE_MB", 512usize)? * 1024 * 1024;
-    cfg.worker.engine.memory_bytes = parse("BASERUNNA_DB_MEMORY_MB", 256usize)? * 1024 * 1024;
-    let disk_cache = if let Some(dir) = var("BASERUNNA_DISK_CACHE_DIR") {
-        let bytes = parse("BASERUNNA_DISK_CACHE_MB", 10_240u64)? * 1024 * 1024;
-        let tier = DiskCache::open(&dir, bytes).map_err(|e| format!("cannot open disk cache {dir}: {e}"))?;
-        cfg.worker.engine.local_tier = Some(LocalTier(Arc::new(tier)));
-        Some((PathBuf::from(dir), bytes))
-    } else {
-        None
-    };
-    cfg.worker.engine.lease_ms = parse("BASERUNNA_LEASE_MS", 5_000u64)?;
-    cfg.worker.engine.read_lease_ms = 3 * cfg.worker.engine.lease_ms;
-    cfg.worker.engine.manifest_put_hedge_ms = parse("BASERUNNA_PUT_HEDGE_MS", 250u64)?;
-    cfg.worker.engine.db_max_bytes = parse("BASERUNNA_DB_MAX_MB", 10_240u64)? * 1024 * 1024;
-    let l = &mut cfg.limits;
-    l.user = Rate::per_sec(parse("BASERUNNA_USER_RPS", 500.0)?);
-    l.api_key = Rate::per_sec(parse("BASERUNNA_API_KEY_RPS", 500.0)?);
-    l.auth_per_client = Rate { per_sec: parse("BASERUNNA_AUTH_RPS_PER_CLIENT", 1.0)?, burst: 20.0 };
-    l.signup_per_client = Rate::per_hour(parse("BASERUNNA_SIGNUPS_PER_HOUR_PER_CLIENT", 20.0)?, 5.0);
-    l.trusted_proxy_hops = parse("BASERUNNA_TRUSTED_PROXY_HOPS", 0usize)?;
-    l.hash_concurrency = parse("BASERUNNA_HASH_CONCURRENCY", l.hash_concurrency)?;
-    let shutdown = Shutdown {
-        drain_delay: Duration::from_millis(parse("BASERUNNA_DRAIN_DELAY_MS", 0u64)?),
-        timeout: Duration::from_millis(parse("BASERUNNA_SHUTDOWN_TIMEOUT_MS", 20_000u64)?),
-    };
-    let store = var("BASERUNNA_STORE").unwrap_or_else(|| "fs:./data".into());
-    let is_mem = store == "mem" || store == "mem:";
-    let workers_mode = var("BASERUNNA_WORKERS").unwrap_or_else(|| "in-process".into());
-    match workers_mode.as_str() {
-        "in-process" => {}
-        "process" => {
-            if is_mem {
-                return Err("BASERUNNA_WORKERS=process cannot be used with an in-memory store".into());
-            }
-            let worker_bin = std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}"))?;
-            let worker_threads = parse("BASERUNNA_WORKER_THREADS", 1usize)?.max(1);
-            let memory_mb = parse("BASERUNNA_WORKER_MEMORY_MB", 1024u64)?;
-            let cpu_pct = parse("BASERUNNA_WORKER_CPU_PCT", 100u32)?;
-            let reserve_mb = parse("BASERUNNA_SERVER_RESERVE_MB", 256u64)?;
-            let cgroups = CgroupConfig {
-                root: var("BASERUNNA_CGROUP_ROOT").map(PathBuf::from),
-                server_reserve_bytes: reserve_mb.saturating_mul(1024 * 1024),
-                limits: CgroupLimits {
-                    memory_max_bytes: (memory_mb > 0).then(|| memory_mb.saturating_mul(1024 * 1024)),
-                    cpu_max_pct: (cpu_pct > 0).then_some(cpu_pct),
-                    ..CgroupLimits::default()
-                },
-            };
-            cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-                worker_bin,
-                store_url: store.clone(),
-                disk_cache,
-                worker_threads,
-                cgroups,
-            });
-        }
-        other => return Err(format!("invalid BASERUNNA_WORKERS {other:?}; expected \"process\" or \"in-process\"")),
-    }
-    Ok((cfg, listen, store, shutdown))
 }
 
 /// Resolves on SIGTERM or SIGINT.
@@ -166,25 +63,30 @@ fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    let (cfg, listen, store_url, shutdown) = config()?;
+    let mut cfg = ServerConfig::from_env()?;
+    if let Some(dc) = &cfg.disk_cache {
+        let tier = DiskCache::open(&dc.dir, dc.max_bytes)
+            .map_err(|e| format!("cannot open disk cache {}: {e}", dc.dir.display()))?;
+        cfg.node.worker.engine.local_tier = Some(LocalTier(Arc::new(tier)));
+    }
+    let store_url = cfg.store_url;
+    let listen = cfg.listen;
+    let shutdown = cfg.shutdown;
     let store = store_from_url(&store_url)?;
     #[cfg(feature = "cloud")]
     if store_url.starts_with("s3://") {
         verify_store_conditional_writes(&store_url).await?;
     }
-    let oidc: Option<Arc<dyn baserunna::auth::OidcProvider>> =
-        match (var("BASERUNNA_GOOGLE_CLIENT_ID"), var("BASERUNNA_GOOGLE_CLIENT_SECRET")) {
-            #[cfg(feature = "cloud")]
-            (Some(id), Some(secret)) => Some(Arc::new(baserunna::auth::GoogleOidc::new(id, secret))),
-            _ => None,
-        };
-    let mailer: Option<Arc<dyn baserunna::mail::Mailer>> = match var("BASERUNNA_MAIL_WEBHOOK_URL") {
+    let oidc: Option<Arc<dyn baserunna::auth::OidcProvider>> = match cfg.google_oidc {
         #[cfg(feature = "cloud")]
-        Some(url) => Some(Arc::new(baserunna::mail::WebhookMailer::new(
-            url,
-            var("BASERUNNA_MAIL_WEBHOOK_TOKEN"),
-            var("BASERUNNA_MAIL_FROM").unwrap_or_else(|| "Baserunna <noreply@localhost>".into()),
-        ))),
+        Some(g) => Some(Arc::new(baserunna::auth::GoogleOidc::new(g.client_id, g.client_secret))),
+        #[cfg(not(feature = "cloud"))]
+        Some(_) => None,
+        None => None,
+    };
+    let mailer: Option<Arc<dyn baserunna::mail::Mailer>> = match cfg.mail_webhook {
+        #[cfg(feature = "cloud")]
+        Some(m) => Some(Arc::new(baserunna::mail::WebhookMailer::new(m.url, m.token, m.from))),
         #[cfg(not(feature = "cloud"))]
         Some(_) => return Err("BASERUNNA_MAIL_WEBHOOK_URL needs the `cloud` feature".into()),
         None => None,
@@ -192,7 +94,7 @@ async fn run() -> Result<(), String> {
     let transport: Arc<dyn Transport> = Arc::new(HttpTransport::new());
     let env = Arc::new(Env::real());
     let services = Services { transport, oidc, mailer };
-    let node = Node::start(cfg, env.clone(), store, services).await.map_err(|e| format!("startup failed: {e}"))?;
+    let node = Node::start(cfg.node, env.clone(), store, services).await.map_err(|e| format!("startup failed: {e}"))?;
     let n = node.clone();
     env.spawn(async move {
         const PERIOD: std::time::Duration = std::time::Duration::from_millis(100);

@@ -6,8 +6,9 @@
 
 pub mod api;
 pub mod auth;
-pub mod cgroup;
+pub(crate) mod cgroup;
 pub mod cluster;
+pub mod config;
 pub mod console;
 pub mod limits;
 pub mod mail;

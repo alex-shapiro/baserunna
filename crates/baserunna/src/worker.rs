@@ -1,14 +1,15 @@
 //! Per-owner database worker and its host callback client.
 
 use crate::cluster::{self, TransportError};
+use crate::config::WorkerConfig;
 use crate::meta::DbRecord;
 use crate::unix_http::{HOST_AUTHORITY, UnixHttpClient};
 use crate::worker_process::{DbExistsReply, ROUTE_HOST_NOTICE, read_json_body};
 use axum::body::Body;
-use baserunna_storage::engine::{Committed, Db, Engine, EngineConfig};
+use baserunna_storage::engine::{Committed, Db, Engine};
 use baserunna_storage::events::bulk::{BindFn, BufferConfig, Buffers};
 use baserunna_storage::events::maint::Maintainer;
-use baserunna_storage::txns::{OpenTxns, TxnLimits};
+use baserunna_storage::txns::OpenTxns;
 use baserunna_util::access::Access;
 use baserunna_util::env::Env;
 use baserunna_util::error::{Error, Result};
@@ -34,62 +35,6 @@ pub(crate) const WORKER_LEASE_HOLDER_HEADER: &str = "x-baserunna-lease-holder";
 
 /// Timeout for a `/internal/v1/notice` request to a peer node.
 pub(crate) const NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Worker configuration shared between the server and child worker processes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkerConfig {
-    /// Maximum rows per transaction during index backfill.
-    pub index_backfill_batch_rows: usize,
-    pub json_value_max: u64,
-    pub max_json_body: usize,
-    pub txn_idle_ms: u64,
-    pub txn_max_ms: u64,
-    pub txns_per_user: usize,
-    pub db_idle_evict_ms: u64,
-    pub txn_retries: u32,
-    /// Manifest poll interval while waiting on a change feed.
-    pub watch_poll_ms: u64,
-    pub engine: EngineConfig,
-    /// Maximum time in milliseconds before a bulk insert buffer is flushed.
-    pub event_insert_buffer_ms: u64,
-    /// Byte threshold at which a bulk insert buffer is flushed.
-    pub event_insert_buffer_bytes: usize,
-    /// Resource limits for an event query.
-    pub query_limits: baserunna_storage::events::exec::Limits,
-    /// Maximum number of concurrent event queries per worker.
-    pub query_concurrency: usize,
-}
-
-impl Default for WorkerConfig {
-    fn default() -> WorkerConfig {
-        WorkerConfig {
-            index_backfill_batch_rows: 1000,
-            json_value_max: 1024 * 1024,
-            max_json_body: 32 * 1024 * 1024,
-            txn_idle_ms: 30_000,
-            txn_max_ms: 5 * 60_000,
-            txns_per_user: 100,
-            db_idle_evict_ms: 5 * 60_000,
-            txn_retries: 4,
-            watch_poll_ms: 1_000,
-            engine: EngineConfig { db_max_bytes: 10 << 30, ..EngineConfig::default() },
-            event_insert_buffer_ms: 200,
-            event_insert_buffer_bytes: 16 << 20,
-            query_limits: baserunna_storage::events::exec::Limits::default(),
-            query_concurrency: std::thread::available_parallelism().map_or(4, |n| n.get()),
-        }
-    }
-}
-
-impl WorkerConfig {
-    pub(crate) fn txn_limits(&self) -> TxnLimits {
-        TxnLimits {
-            per_user: self.txns_per_user,
-            idle: Duration::from_millis(self.txn_idle_ms),
-            lifetime: Duration::from_millis(self.txn_max_ms),
-        }
-    }
-}
 
 /// HTTP transport from a worker to its parent node.
 #[derive(Clone)]

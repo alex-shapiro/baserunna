@@ -24,10 +24,9 @@
 //! | `BENCH_VALUE_BYTES`   | 8          | bytes per written value                              |
 //! | `BENCH_TAIL_KB`       | default    | manifest `tail_max_bytes` limit in KiB               |
 
-use baserunna::cgroup::CgroupConfig;
+use baserunna::config::{CgroupConfig, ProcessWorkerConfig, WorkerMode};
 use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{call_router, node_config};
-use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode};
 use baserunna_storage::store::metered::MeteredStore;
 use baserunna_storage::store::{DynStore, FsStore, MemStore};
 use baserunna_util::env::Env;

@@ -1,11 +1,12 @@
 //! Per-owner worker supervision and the `baserunna worker` entry point.
 
-use crate::cgroup::{CgroupConfig, CgroupManager, OwnerCgroup};
+use crate::cgroup::{CgroupManager, OwnerCgroup};
 use crate::cluster::TransportError;
+use crate::config::{DiskCacheConfig, ProcessWorkerConfig, REDACTED_WORKER_ENV, WorkerConfig, WorkerMode};
 use crate::meta::DbRecord;
 use crate::node::Node;
 use crate::unix_http::UnixHttpClient;
-use crate::worker::{HostTransport, Worker, WorkerConfig, WorkerHost};
+use crate::worker::{HostTransport, Worker, WorkerHost};
 use axum::body::Body;
 use baserunna_storage::engine::Engine;
 use baserunna_storage::engine::local::{DiskCache, LocalTier};
@@ -52,17 +53,6 @@ const WORKER_SUFFIX_BYTES: usize = 6;
 const RUNTIME_DIR_SUFFIX_BYTES: usize = 4;
 const HOST_SOCKET_NAME: &str = "host.sock";
 const READY_LINE: &str = "ready";
-
-/// Server secret environment variables stripped before spawning a child worker process.
-const REDACTED_WORKER_ENV: &[&str] = &[
-    "BASERUNNA_CLUSTER_SECRET",
-    "BASERUNNA_ADMIN_EMAIL",
-    "BASERUNNA_ADMIN_PASSWORD",
-    "BASERUNNA_GOOGLE_CLIENT_ID",
-    "BASERUNNA_GOOGLE_CLIENT_SECRET",
-    "BASERUNNA_MAIL_WEBHOOK_URL",
-    "BASERUNNA_MAIL_WEBHOOK_TOKEN",
-];
 
 pub(crate) const ROUTE_WORKER_LEASE: &str = "/internal/v1/worker/lease/{db}";
 pub(crate) const ROUTE_WORKER_IS_DELETED: &str = "/internal/v1/worker/is-deleted";
@@ -133,31 +123,6 @@ impl OnceSignal {
     }
 }
 
-/// Execution mode for per-owner workers on a [`Node`].
-#[derive(Clone, Debug, Default)]
-pub enum WorkerMode {
-    /// Runs owner workers in the server process.
-    #[default]
-    InProcess,
-    /// Runs each owner worker in a separate OS process over a Unix domain socket.
-    Process(ProcessWorkerConfig),
-}
-
-/// Configuration for running owner workers in separate OS processes.
-#[derive(Clone, Debug)]
-pub struct ProcessWorkerConfig {
-    /// Path to the `baserunna` binary, invoked as `<worker_bin> worker`.
-    pub worker_bin: PathBuf,
-    /// Object store URL opened by each worker.
-    pub store_url: String,
-    /// Root directory and per-owner byte limit for the local disk cache.
-    pub disk_cache: Option<(PathBuf, u64)>,
-    /// Tokio worker threads per owner process.
-    pub worker_threads: usize,
-    /// Linux cgroup v2 configuration for child worker processes.
-    pub cgroups: CgroupConfig,
-}
-
 /// JSON configuration written as a single line to a child worker's stdin on startup.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WorkerStartConfig {
@@ -165,7 +130,7 @@ struct WorkerStartConfig {
     worker_id: String,
     socket_path: PathBuf,
     store_url: String,
-    disk_cache: Option<(PathBuf, u64)>,
+    disk_cache: Option<DiskCacheConfig>,
     clock_seed: Option<(u64, u64)>,
     worker_threads: usize,
     draining: bool,
@@ -939,9 +904,9 @@ async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<OnceSignal
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
     );
     let store = store_from_url(&start.store_url)?;
-    if let Some((dir, budget)) = &start.disk_cache {
-        let owner_dir = dir.join("owners").join(&start.owner_id);
-        let tier = DiskCache::open(&owner_dir, *budget)
+    if let Some(dc) = &start.disk_cache {
+        let owner_dir = dc.dir.join("owners").join(&start.owner_id);
+        let tier = DiskCache::open(&owner_dir, dc.max_bytes)
             .map_err(|e| format!("open worker disk cache {}: {e}", owner_dir.display()))?;
         start.cfg.engine.local_tier = Some(LocalTier(Arc::new(tier)));
     }

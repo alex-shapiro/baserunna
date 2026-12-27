@@ -7,7 +7,8 @@
 
 use axum::body::Body;
 use baserunna::cluster::{Transport, TransportError};
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::config::NodeConfig;
+use baserunna::node::{Node, Services};
 use baserunna::sim::cost::node_config;
 use baserunna_api::b64;
 use baserunna_storage::engine::Consistency;

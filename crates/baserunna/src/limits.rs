@@ -4,6 +4,7 @@
 //! - Exponential backoff limits consecutive authentication failures.
 //! - [`MetaCmdLimiter`] limits concurrent metadata commands for each user.
 
+use crate::config::{LimitConfig, Rate};
 use baserunna_util::DetHashMap;
 use baserunna_util::error::Error;
 use parking_lot::Mutex;
@@ -11,96 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-
-/// A sustained rate with a burst allowance.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rate {
-    pub per_sec: f64,
-    pub burst: f64,
-}
-
-impl Rate {
-    /// Disables rate limiting.
-    pub const OFF: Rate = Rate { per_sec: f64::INFINITY, burst: f64::INFINITY };
-
-    /// Sustained rate of `n` requests per second with a burst capacity of `2n` (minimum 1.0).
-    /// Zero or negative disables the limit.
-    pub fn per_sec(n: f64) -> Rate {
-        if n <= 0.0 { Rate::OFF } else { Rate { per_sec: n, burst: (2.0 * n).max(1.0) } }
-    }
-
-    /// Sustained rate of `n` requests per hour with custom `burst` capacity.
-    pub fn per_hour(n: f64, burst: f64) -> Rate {
-        if n <= 0.0 { Rate::OFF } else { Rate { per_sec: n / 3600.0, burst: burst.max(1.0) } }
-    }
-
-    fn unlimited(&self) -> bool {
-        self.per_sec.is_infinite()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct LimitConfig {
-    /// Maximum request rate per user across all credentials.
-    pub user: Rate,
-    /// Default request rate per API key.
-    pub api_key: Rate,
-    /// Authentication request rate per client IP.
-    pub auth_per_client: Rate,
-    /// Account creation rate per client IP.
-    pub signup_per_client: Rate,
-    /// Outbound email rate per recipient address.
-    pub mail_per_account: Rate,
-    /// Failed authentication attempts allowed per account before backoff begins.
-    pub account_free_failures: u32,
-    /// Failed authentication attempts allowed per client IP before backoff begins.
-    pub client_free_failures: u32,
-    /// Initial backoff duration after exceeding free failure threshold.
-    pub failure_backoff_ms: u64,
-    /// Maximum backoff duration between failed authentication attempts.
-    pub failure_backoff_max_ms: u64,
-    /// Maximum concurrent PBKDF2 password hashing operations.
-    pub hash_concurrency: usize,
-    /// Timeout waiting for an available password hashing slot.
-    pub hash_wait_ms: u64,
-    /// Number of upstream reverse proxy hops to skip when parsing `X-Forwarded-For`.
-    pub trusted_proxy_hops: usize,
-}
-
-impl Default for LimitConfig {
-    fn default() -> Self {
-        LimitConfig {
-            user: Rate::per_sec(500.0),
-            api_key: Rate::per_sec(500.0),
-            auth_per_client: Rate { per_sec: 1.0, burst: 20.0 },
-            signup_per_client: Rate::per_hour(20.0, 5.0),
-            mail_per_account: Rate::per_hour(6.0, 3.0),
-            account_free_failures: 5,
-            client_free_failures: 20,
-            failure_backoff_ms: 1_000,
-            failure_backoff_max_ms: 15 * 60_000,
-            hash_concurrency: std::thread::available_parallelism().map_or(2, |n| n.get()),
-            hash_wait_ms: 5_000,
-            trusted_proxy_hops: 0,
-        }
-    }
-}
-
-impl LimitConfig {
-    /// Returns a configuration with all rate limits and backoff disabled.
-    pub fn unlimited() -> LimitConfig {
-        LimitConfig {
-            user: Rate::OFF,
-            api_key: Rate::OFF,
-            auth_per_client: Rate::OFF,
-            signup_per_client: Rate::OFF,
-            mail_per_account: Rate::OFF,
-            account_free_failures: u32::MAX,
-            client_free_failures: u32::MAX,
-            ..LimitConfig::default()
-        }
-    }
-}
 
 struct Bucket {
     tokens: f64,
@@ -165,7 +76,7 @@ impl Limiter {
             prune_buckets(&mut g, now);
         }
         let mut wait = Duration::ZERO;
-        for (k, rate) in keys.iter().filter(|(_, r)| !r.unlimited()) {
+        for (k, rate) in keys.iter().filter(|(_, r)| !r.is_unlimited()) {
             let b = g.entry(k.to_string()).or_insert(Bucket { tokens: rate.burst, at: now, rate: *rate });
             b.rate = *rate;
             b.refill(now);
@@ -174,7 +85,7 @@ impl Limiter {
         if !wait.is_zero() {
             return Err(limited(what, wait));
         }
-        for (k, _) in keys.iter().filter(|(_, r)| !r.unlimited()) {
+        for (k, _) in keys.iter().filter(|(_, r)| !r.is_unlimited()) {
             if let Some(b) = g.get_mut(*k) {
                 b.tokens -= 1.0;
             }

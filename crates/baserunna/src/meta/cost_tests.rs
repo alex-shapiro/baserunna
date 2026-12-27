@@ -2,7 +2,8 @@
 
 use super::tests::{engine, rt, session};
 use super::*;
-use crate::node::{META_BATCH, NodeConfig};
+use crate::config::NodeConfig;
+use crate::node::META_BATCH;
 use baserunna_api::PAGE_MAX;
 use baserunna_storage::engine::{Consistency, Db, EngineConfig, Isolation, TxnCost};
 use std::collections::{BTreeMap, BTreeSet};

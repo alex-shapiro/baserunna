@@ -3,7 +3,7 @@
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
 
-use baserunna::node::NodeConfig;
+use baserunna::config::NodeConfig;
 use baserunna::sim::cost::{Resp, World, call_router};
 use baserunna_util::run_paused;
 use bytes::Bytes;

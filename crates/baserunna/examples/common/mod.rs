@@ -2,8 +2,9 @@
 #![allow(dead_code)]
 
 use baserunna::cluster::HttpTransport;
+use baserunna::config::{LimitConfig, NodeConfig};
 use baserunna::meta::SignupPolicy;
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::node::{Node, Services};
 use baserunna_storage::store::{DynStore, MemStore};
 use baserunna_util::env::Env;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ pub async fn start(store: DynStore, name: &str, signup: SignupPolicy) -> Server 
         public_url: url.clone(),
         signup,
         pbkdf2_iterations: 10_000,
-        limits: baserunna::limits::LimitConfig::unlimited(),
+        limits: LimitConfig::unlimited(),
         heartbeat_ms: 5_000,
         members_refresh_ms: 1_000,
         ..NodeConfig::default()

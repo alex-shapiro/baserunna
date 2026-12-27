@@ -711,7 +711,11 @@ mod requests {
     use super::*;
     use std::time::Duration;
 
-    async fn setup_with(nodes: usize, latency_ms: u64, configure: fn(&mut crate::node::NodeConfig)) -> (World, String) {
+    async fn setup_with(
+        nodes: usize,
+        latency_ms: u64,
+        configure: fn(&mut crate::config::NodeConfig),
+    ) -> (World, String) {
         let w = World::with_config(nodes, latency_ms, configure).await;
         let t = w.signup(0, "ev@api.test").await;
         w.create_db(0, &t, "d").await;
@@ -888,7 +892,7 @@ mod forwarding {
     use super::*;
     use std::time::Duration;
 
-    async fn setup_cfg(nodes: usize, configure: fn(&mut crate::node::NodeConfig)) -> (World, String) {
+    async fn setup_cfg(nodes: usize, configure: fn(&mut crate::config::NodeConfig)) -> (World, String) {
         let w = World::with_config(nodes, 0, configure).await;
         let t = w.signup(0, "ev@api.test").await;
         w.create_db(0, &t, "d").await;

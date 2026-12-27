@@ -1,7 +1,8 @@
 //! End-to-end tests for `baserunna-client` against an in-process node.
 //! Covers dropped requests, lost responses, slow responses, and concurrent transactions.
 
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::config::{LimitConfig, NodeConfig};
+use baserunna::node::{Node, Services};
 use baserunna_api::{self as api, ColumnType, Endpoint as _, NewColumn, NewTable, Outcome};
 use baserunna_client::{BoxFuture, Client, Db, Error, Expect, Op, OpResult, Route, Row, Transport, TransportError};
 use baserunna_storage::store::MemStore;
@@ -95,11 +96,7 @@ async fn node(fail_route: &'static str) -> (Db, Arc<Router>) {
 
 async fn node_with(fail_route: &'static str, configure: impl FnOnce(&mut NodeConfig)) -> (Db, Arc<Router>) {
     baserunna_util::log::set_level(Some(baserunna_util::log::Level::Warn));
-    let mut cfg = NodeConfig {
-        pbkdf2_iterations: 1000,
-        limits: baserunna::limits::LimitConfig::unlimited(),
-        ..NodeConfig::default()
-    };
+    let mut cfg = NodeConfig { pbkdf2_iterations: 1000, limits: LimitConfig::unlimited(), ..NodeConfig::default() };
     configure(&mut cfg);
     let store = Arc::new(MemStore::with_system_clock());
     let node = Node::start(cfg, Arc::new(Env::real()), store, Services::local()).await.unwrap();

@@ -1,11 +1,10 @@
 //! Integration tests for out-of-process owner workers over Unix domain sockets.
 
 use axum::body::Body;
-use baserunna::cgroup::CgroupConfig;
 use baserunna::cluster::{self, HttpTransport, Transport};
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::config::{CgroupConfig, NodeConfig, ProcessWorkerConfig, WorkerMode};
+use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{Resp, call_router, node_config};
-use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode};
 use baserunna_storage::store::{DynStore, FsStore};
 use baserunna_util::env::Env;
 use bytes::Bytes;

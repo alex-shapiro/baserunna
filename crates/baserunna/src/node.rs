@@ -2,14 +2,15 @@
 
 use crate::auth::{self, OidcProvider};
 use crate::cluster::{self, CLUSTER_KEY_HEADER, DEADLINE_HEADER, NoTransport, Transport};
-use crate::limits::{LimitConfig, Limiter, MetaCmdLimiter, Rate};
+use crate::config::{NodeConfig, Rate};
+use crate::limits::{Limiter, MetaCmdLimiter};
 use crate::mail::{Mail, Mailer};
 use crate::meta::{
     self, ApiKey, Batch, DbRecord, DbRef, MetaCmd, NodeRecord, Org, SYS_DB, SignInMethod, SignedUp, SignupPolicy, User,
     UserDeletion,
 };
-use crate::worker::{Worker, WorkerConfig};
-use crate::worker_process::{WorkerMode, WorkerPool};
+use crate::worker::Worker;
+use crate::worker_process::WorkerPool;
 use axum::body::Body;
 use baserunna_storage::engine::{Consistency, Engine, Isolation, Txn};
 use baserunna_storage::queries::Queries;
@@ -27,66 +28,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
-
-#[derive(Clone, Debug)]
-pub struct NodeConfig {
-    /// Human-readable prefix of the node id.
-    pub name: String,
-    /// Base URL peers use to reach this node.
-    pub addr: String,
-    /// External base URL for browser redirects and emailed links.
-    pub public_url: String,
-    pub cluster_secret: Option<String>,
-    pub signup: SignupPolicy,
-    pub admin_email: Option<String>,
-    pub admin_password: Option<String>,
-    pub pbkdf2_iterations: u32,
-    pub session_ttl_ms: u64,
-    /// Interval between node membership heartbeats.
-    pub heartbeat_ms: u64,
-    /// Interval between membership table refreshes.
-    pub members_refresh_ms: u64,
-    pub auth_cache_ms: u64,
-    pub sys_staleness_ms: u64,
-    pub db_delete_grace_ms: u64,
-    /// Maximum databases per user or organization.
-    pub max_dbs_per_owner: usize,
-    /// Maximum organizations a user may belong to.
-    pub max_orgs_per_user: usize,
-    pub max_members_per_org: usize,
-    pub secure_cookies: bool,
-    pub limits: LimitConfig,
-    pub worker: WorkerConfig,
-    pub worker_mode: WorkerMode,
-}
-
-impl Default for NodeConfig {
-    fn default() -> Self {
-        NodeConfig {
-            name: "node".into(),
-            addr: "http://127.0.0.1:8080".into(),
-            public_url: "http://127.0.0.1:8080".into(),
-            cluster_secret: None,
-            signup: SignupPolicy::FirstUserOnly,
-            admin_email: None,
-            admin_password: None,
-            pbkdf2_iterations: 600_000,
-            session_ttl_ms: 30 * 24 * 3_600_000,
-            heartbeat_ms: 120_000,
-            members_refresh_ms: 30_000,
-            auth_cache_ms: 30_000,
-            sys_staleness_ms: 2_000,
-            db_delete_grace_ms: 10 * 60_000,
-            max_dbs_per_owner: 1000,
-            max_orgs_per_user: 100,
-            max_members_per_org: 1000,
-            secure_cookies: false,
-            limits: LimitConfig::default(),
-            worker: WorkerConfig::default(),
-            worker_mode: WorkerMode::InProcess,
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credential {

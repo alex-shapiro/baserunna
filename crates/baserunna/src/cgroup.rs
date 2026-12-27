@@ -8,10 +8,13 @@ use baserunna_util::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
 const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
 #[cfg(target_os = "linux")]
 const SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
+#[cfg(any(target_os = "linux", test))]
 const PROC_MEMINFO_PATH: &str = "/proc/meminfo";
+#[cfg(any(target_os = "linux", test))]
 const SUBTREE_CONTROLLERS: &str = "+memory +cpu";
 
 const CPU_PERIOD_US: u64 = 100_000;
@@ -119,6 +122,7 @@ impl CgroupManager {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn setup_tree(
         root: &Path,
         server_reserve_bytes: u64,
@@ -272,6 +276,7 @@ fn detect_self_cgroup_dir() -> std::result::Result<PathBuf, String> {
     Err(format!("missing cgroup v2 hierarchy entry in {SELF_CGROUP_PATH}"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn available_memory_bytes(root: &Path) -> Option<u64> {
     let mut cap = read_proc_meminfo_bytes();
     let mut dir = Some(root);
@@ -288,6 +293,7 @@ fn available_memory_bytes(root: &Path) -> Option<u64> {
     cap
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_proc_meminfo_bytes() -> Option<u64> {
     let text = std::fs::read_to_string(PROC_MEMINFO_PATH).ok()?;
     for line in text.lines() {

@@ -133,18 +133,33 @@ fn authed_req(method: &str, uri: &str, token: &str) -> http::request::Builder {
 
 /// Returns the parent PID of `pid` if the process exists and is not a zombie.
 fn proc_ppid_if_alive(pid: u32) -> Option<u32> {
-    let text = (pid != 0).then(|| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()).flatten()?;
-    let mut fields = text.rsplit_once(')')?.1.split_whitespace();
-    (fields.next() != Some("Z")).then(|| fields.next()?.parse().ok()).flatten()
+    if pid == 0 {
+        return None;
+    }
+    let out = Command::new("ps").args(["-o", "ppid=,stat=", "-p", &pid.to_string()]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split_whitespace();
+    let ppid = fields.next()?.parse().ok()?;
+    let stat = fields.next()?;
+    (!stat.starts_with('Z')).then_some(ppid)
 }
 
 fn child_pids_of(ppid: u32) -> Vec<u32> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
-        .filter(|&pid| proc_ppid_if_alive(pid) == Some(ppid))
+    let Ok(out) = Command::new("ps").args(["-e", "-o", "pid=,ppid=,stat="]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let parent: u32 = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
+            (parent == ppid && !stat.starts_with('Z')).then_some(pid)
+        })
         .collect()
 }
 

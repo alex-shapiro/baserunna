@@ -34,7 +34,7 @@ pub(crate) const MAX_BLOCK_RAW: u64 = 64 << 20;
 const MIN_BLOCK_LEN: u32 = 9;
 
 /// How data blocks are compressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Compression {
     None,
     /// zstd at the given level. A block is stored raw when compression

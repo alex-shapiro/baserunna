@@ -254,7 +254,7 @@ impl Deployment {
         self.boots += 1;
         let env = Arc::new(Env::sim(0x5701 + self.boots, BASE_MS, self.origin, 0));
         let mut cfg = node_config("n0", "test://n0");
-        cfg.engine.local_tier = self.local_tier.clone();
+        cfg.worker.engine.local_tier = self.local_tier.clone();
         (self.configure)(&mut cfg);
         let services = Services { transport: Arc::new(NoPeers), oidc: None, mailer: None };
         let node = Node::start(cfg, env, self.store.clone(), services).await.map_err(|e| e.to_string())?;
@@ -1472,7 +1472,7 @@ fn substituted_event_part_of_equal_shape_is_detected() {
 fn damaged_levels_objects_are_detected() {
     run_paused(async {
         // Set `levels_inline_max` to 0 so that deep segment lists are stored in a levels object.
-        let mut d = Deployment::start(|c| c.engine.levels_inline_max = 0, None).await;
+        let mut d = Deployment::start(|c| c.worker.engine.levels_inline_max = 0, None).await;
         let kv = KvData::write(&d).await;
         let id = Manifest::decode(&d.object(&format!("dbs/{}/manifest", kv.big)))
             .expect("manifest")
@@ -1698,7 +1698,7 @@ fn substituted_event_mask_of_equal_count_is_detected() {
 fn production_limits(c: &mut NodeConfig) {
     let d = NodeConfig::default();
     c.limits = d.limits;
-    c.engine.db_max_bytes = d.engine.db_max_bytes;
+    c.worker.engine.db_max_bytes = d.worker.engine.db_max_bytes;
 }
 
 /// Store and engine state of database `w` after a number of commits.

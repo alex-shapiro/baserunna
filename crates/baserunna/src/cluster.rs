@@ -73,6 +73,7 @@ impl Transport for HttpTransport {
                 message: e.to_string(),
                 maybe_delivered: false,
             })?;
+            *req.version_mut() = http::Version::HTTP_11;
             req.headers_mut().remove(http::header::HOST);
             match client.request(req).await {
                 Ok(resp) => Ok(resp.map(Body::new)),

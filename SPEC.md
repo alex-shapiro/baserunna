@@ -1531,6 +1531,12 @@ content security policy.
 | `BASERUNNA_MAIL_WEBHOOK_URL`             | none                            | enables mail: each message is POSTed there as JSON           |
 | `BASERUNNA_MAIL_WEBHOOK_TOKEN`           | none                            | bearer token for the mail webhook                            |
 | `BASERUNNA_MAIL_FROM`                    | `Baserunna <noreply@localhost>` | sender passed to the webhook                                 |
+| `BASERUNNA_WORKERS`                      | `in-process`                    | `in-process`, or `process` to isolate each owner             |
+| `BASERUNNA_WORKER_THREADS`               | 1                               | Tokio threads per owner worker process                       |
+| `BASERUNNA_CGROUP_ROOT`                  | auto                            | delegated cgroup v2 directory for worker limits on Linux     |
+| `BASERUNNA_WORKER_MEMORY_MB`             | 1024                            | cgroup `memory.max` per owner worker in MiB; 0 disables      |
+| `BASERUNNA_WORKER_CPU_PCT`               | 100                             | cgroup `cpu.max` per owner worker as % of a core; 0 disables |
+| `BASERUNNA_SERVER_RESERVE_MB`            | 256                             | memory reserved for the server outside `tenants` in MiB      |
 
 Logs are written to stderr as JSON lines
 (`{"ts", "level", "node", "request_id", "msg", ...}`) from a background
@@ -1558,10 +1564,10 @@ requests to finish, leaves the membership table, and releases its database
 leases without acquiring new ones. [`DEPLOYING.md`](DEPLOYING.md) covers TLS,
 load balancers, the container image, and bucket setup.
 
-`fs:` is for single-node development only. Compare-and-swap is serialized
-within one process, so the store takes an exclusive lock on `<dir>/.lock`,
-and a second process (or a second store in the same process) fails to open
-the directory.
+`fs:` is for single-host development and testing. Processes on the same host
+can open the same directory. Each write acquires an exclusive lock on
+`<dir>/.lock` to serialize compare-and-swap operations across threads and
+processes.
 
 ## 13. Deterministic simulation testing (DST)
 
@@ -1790,7 +1796,7 @@ Tools:
 - Size quotas are one setting for every database; there are no per-user or per-database overrides.
 - Roles are per organization: a user cannot be granted one database of an organization only.
 - Mail is sent only through an HTTP webhook (§12).
-- Tigris is the only tested production object store (§13.5). `fs:` stores are restricted to a single process (§12).
+- Tigris is the only tested production object store (§13.5). `fs:` stores are restricted to a single host (§12).
 - After a node crash, writes to databases leased by that node wait for the lease to expire: up to 11 s after a commit renewal, or up to 31 s after a read-lease renewal (§5.7).
 - Garbage collection requires object `last_modified` timestamps to come from a single coherent store clock (§13.5).
 - Stream retention runs on the lease holder, so a database with no activity keeps records past their retention until it is used again (§5.11). Trimmed chunks and their quota bytes are reclaimed by sweeps, hours later, as overwritten blobs are.

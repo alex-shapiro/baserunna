@@ -98,7 +98,7 @@ async fn run_txn(c: &Client, marker: &str, isolation: &str, fate: Fate, tally: &
 async fn client(c: Client, k: usize, txns: usize) -> Result<Tally, String> {
     let mut tally = Tally::default();
     let mut rng = c.sim.fork_rng();
-    let idle = c.sim.cfg.node.txn_idle_ms;
+    let idle = c.sim.cfg.node.worker.txn_idle_ms;
     for i in 0..txns {
         c.pause(rng.below(400)).await;
         let isolation = if rng.chance(0.5) { "snapshot" } else { "serializable" };
@@ -127,7 +127,7 @@ pub async fn run(sim: Arc<Sim>, clients: usize, txns: usize, chaos: bool) -> Res
         tallies.push(h.await.map_err(|e| e.to_string())??);
     }
     super::settle(&sim, phase).await;
-    sim.sleep(sim.cfg.node.txn_idle_ms + 10_000).await;
+    sim.sleep(sim.cfg.node.worker.txn_idle_ms + 10_000).await;
     let info = owner.call_retry("GET", BASE, None).await;
     let id = info.json["id"].as_str().ok_or(format!("db info: {}", info.json))?.to_string();
     for i in sim.up_nodes() {

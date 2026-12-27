@@ -8,13 +8,13 @@ use crate::meta::{
     self, ApiKey, Batch, DbRecord, DbRef, MetaCmd, NodeRecord, Org, SYS_DB, SignInMethod, SignedUp, SignupPolicy, User,
     UserDeletion,
 };
-use crate::worker::{Worker, WorkerTransport};
+use crate::worker::{Worker, WorkerConfig};
+use crate::worker_process::{WorkerMode, WorkerPool};
 use axum::body::Body;
-use baserunna_storage::engine::{Consistency, Engine, EngineConfig, Isolation, Txn};
+use baserunna_storage::engine::{Consistency, Engine, Isolation, Txn};
 use baserunna_storage::queries::Queries;
 use baserunna_storage::store::DynStore;
 use baserunna_storage::table::BlobResolver;
-use baserunna_storage::txns::TxnLimits;
 use baserunna_util::access::{Access, Role};
 use baserunna_util::env::Env;
 use baserunna_util::error::{Error, Result};
@@ -23,9 +23,8 @@ use http::Request;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
-use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -55,38 +54,10 @@ pub struct NodeConfig {
     /// Maximum organizations a user may belong to.
     pub max_orgs_per_user: usize,
     pub max_members_per_org: usize,
-    /// Rows per transaction when backfilling a new index.
-    pub index_backfill_batch_rows: usize,
-    pub json_value_max: u64,
-    pub max_json_body: usize,
-    pub txn_idle_ms: u64,
-    pub txn_max_ms: u64,
-    pub txns_per_user: usize,
-    pub db_idle_evict_ms: u64,
     pub secure_cookies: bool,
-    pub txn_retries: u32,
-    /// Manifest poll interval while waiting on a change feed.
-    pub watch_poll_ms: u64,
     pub limits: LimitConfig,
-    pub engine: EngineConfig,
-    /// Maximum time in milliseconds before a bulk insert buffer is flushed.
-    pub event_insert_buffer_ms: u64,
-    /// Byte threshold at which a bulk insert buffer is flushed.
-    pub event_insert_buffer_bytes: usize,
-    /// Resource limits for an event query.
-    pub query_limits: baserunna_storage::events::exec::Limits,
-    /// Maximum number of concurrent event queries per node.
-    pub query_concurrency: usize,
-}
-
-impl NodeConfig {
-    pub fn txn_limits(&self) -> TxnLimits {
-        TxnLimits {
-            per_user: self.txns_per_user,
-            idle: Duration::from_millis(self.txn_idle_ms),
-            lifetime: Duration::from_millis(self.txn_max_ms),
-        }
-    }
+    pub worker: WorkerConfig,
+    pub worker_mode: WorkerMode,
 }
 
 impl Default for NodeConfig {
@@ -109,22 +80,10 @@ impl Default for NodeConfig {
             max_dbs_per_owner: 1000,
             max_orgs_per_user: 100,
             max_members_per_org: 1000,
-            index_backfill_batch_rows: 1000,
-            json_value_max: 1024 * 1024,
-            max_json_body: 32 * 1024 * 1024,
-            txn_idle_ms: 30_000,
-            txns_per_user: 100,
-            txn_max_ms: 5 * 60_000,
-            db_idle_evict_ms: 5 * 60_000,
             secure_cookies: false,
-            txn_retries: 4,
-            watch_poll_ms: 1_000,
             limits: LimitConfig::default(),
-            engine: EngineConfig { db_max_bytes: 10 << 30, ..EngineConfig::default() },
-            event_insert_buffer_ms: 200,
-            event_insert_buffer_bytes: 16 << 20,
-            query_limits: baserunna_storage::events::exec::Limits::default(),
-            query_concurrency: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            worker: WorkerConfig::default(),
+            worker_mode: WorkerMode::InProcess,
         }
     }
 }
@@ -310,10 +269,7 @@ pub struct Node {
     pub metrics: baserunna_storage::metrics::ServerMetrics,
     hash_slots: tokio::sync::Semaphore,
     draining: AtomicBool,
-    stopping: AtomicBool,
-    workers: Mutex<BTreeMap<String, Arc<Worker>>>,
-    pub(crate) worker_transport: Arc<dyn Transport>,
-    me: Weak<Node>,
+    pub worker_pool: Arc<WorkerPool>,
 }
 
 /// Tracks backoff state for a peer after an undelivered forward.
@@ -333,17 +289,20 @@ const CACHE_MAX: usize = 100_000;
 impl Node {
     /// Starts a node, bootstrapping the system database and background tasks.
     pub async fn start(cfg: NodeConfig, env: Arc<Env>, store: DynStore, services: Services) -> Result<Arc<Node>> {
-        cfg.engine.validate().map_err(|e| Error::invalid(format!("engine configuration: {e}")))?;
+        cfg.worker.engine.validate().map_err(|e| Error::invalid(format!("engine configuration: {e}")))?;
         if cfg.name.contains('/') {
             return Err(Error::invalid("node name must not contain '/'"));
         }
+        let prepared = WorkerPool::prepare(&env, cfg.worker_mode.clone())?;
         let id = format!("{}-{}", cfg.name, env.random_hex(4));
-        let engine = Engine::new(store, env.clone(), cfg.engine.clone(), id.clone());
+        let engine = Engine::new(store, env.clone(), cfg.worker.engine.clone(), id.clone());
         engine.mark_system(SYS_DB);
-        let queries = Queries::new(cfg.query_concurrency, engine.shared.memory.clone());
+        let queries = Queries::new(cfg.worker.query_concurrency, engine.shared.memory.clone());
+        let lease_ms = cfg.worker.engine.lease_ms;
         let node = Arc::new_cyclic(|me| Node {
             id,
             started_ms: engine.shared.time_ms(),
+            worker_pool: WorkerPool::new(me.clone(), env.clone(), lease_ms, prepared),
             env,
             engine,
             queries,
@@ -364,10 +323,6 @@ impl Node {
             metrics: Default::default(),
             hash_slots: tokio::sync::Semaphore::new(cfg.limits.hash_concurrency.max(1)),
             draining: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-            workers: Mutex::new(BTreeMap::new()),
-            worker_transport: Arc::new(WorkerTransport { node: me.clone() }),
-            me: me.clone(),
             cfg,
         });
         let weak = Arc::downgrade(&node);
@@ -377,43 +332,29 @@ impl Node {
             Engine::unload_idle_across(&engines);
         }));
         node.bootstrap().await?;
+        node.worker_pool.start(&node)?;
         node.spawn_background();
         Ok(node)
     }
 
     /// Returns the in-process worker for `owner_id`, starting it if needed.
     ///
-    /// Returns `None` if the node is shutting down or stopped.
+    /// Returns `None` in process worker mode or if the node is shutting down or stopped.
     pub fn worker(&self, owner_id: &str) -> Option<Arc<Worker>> {
-        let mut workers = self.workers.lock();
-        if let Some(w) = workers.get(owner_id) {
-            return Some(w.clone());
-        }
-        if self.stopping.load(Ordering::SeqCst) {
-            return None;
-        }
-        let me = self.me.upgrade()?;
-        let w = Worker::start(&me, owner_id.to_string());
-        workers.insert(owner_id.to_string(), w.clone());
-        Some(w)
+        self.worker_pool.in_process_worker(owner_id)
     }
 
-    /// Returns the running worker for `owner_id`, or `None` if not started.
-    pub(crate) fn worker_if_running(&self, owner_id: &str) -> Option<Arc<Worker>> {
-        self.workers.lock().get(owner_id).cloned()
-    }
-
-    /// Returns all active workers on this node in deterministic owner-ID order.
+    /// Returns all active in-process workers on this node in deterministic owner-ID order.
     pub fn workers(&self) -> Vec<Arc<Worker>> {
-        self.workers.lock().values().cloned().collect()
+        self.worker_pool.in_process_workers()
     }
 
-    /// Returns the total count of open databases across the system engine and all active workers.
+    /// Returns the total count of open databases across the system engine and all active in-process workers.
     pub fn open_db_count(&self) -> usize {
         self.engine.open_count() + self.workers().iter().map(|w| w.engine.open_count()).sum::<usize>()
     }
 
-    /// Returns the active lease holder identity for `db_id` known to any worker or the system engine.
+    /// Returns the active lease holder identity for `db_id` known to any in-process worker or the system engine.
     pub fn lease_holder(&self, db_id: &str) -> Option<String> {
         if db_id == SYS_DB {
             return self.engine.db(db_id).lease_holder();
@@ -425,6 +366,11 @@ impl Node {
     pub async fn db_owner(&self, db_id: &str) -> Result<Option<String>> {
         let mut t = self.sys_read_strong().await?;
         Ok(meta::get_db(&mut t, db_id).await?.map(|r| r.owner_id))
+    }
+
+    /// Returns true if this node has a live peer.
+    pub(crate) fn has_live_peers(&self) -> bool {
+        self.live_members().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr)
     }
 
     /// Returns the address of the rendezvous home node for `db` if the home node is a remote peer.
@@ -559,14 +505,7 @@ impl Node {
     ///
     /// Use [`Node::shutdown`] to leave the cluster and release leases before stopping.
     pub fn stop(&self) {
-        let workers: Vec<Arc<Worker>> = {
-            let mut g = self.workers.lock();
-            self.stopping.store(true, Ordering::SeqCst);
-            std::mem::take(&mut *g).into_values().collect()
-        };
-        for w in workers {
-            w.stop();
-        }
+        self.worker_pool.stop();
         self.env.shutdown();
         self.router.lock().take();
     }
@@ -583,6 +522,7 @@ impl Node {
     /// Marks the node as draining so health checks return 503 while in-flight requests finish.
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
+        self.worker_pool.notify_drain(true, false);
     }
 
     pub fn draining(&self) -> bool {
@@ -593,34 +533,19 @@ impl Node {
     /// immediately. Call after the server stops accepting new connections during shutdown.
     pub fn end_waits(&self) {
         self.engine.end_waits();
-        for w in self.workers() {
-            w.engine.end_waits();
-        }
+        self.worker_pool.notify_drain(self.draining(), true);
     }
 
     /// Leaves the cluster, releases held database leases, and stops background tasks.
     /// Returns the database IDs whose leases were released.
     pub async fn shutdown(&self) -> Vec<String> {
-        self.drain();
-        self.end_waits();
-        let workers: Vec<Arc<Worker>> = {
-            let g = self.workers.lock();
-            self.stopping.store(true, Ordering::SeqCst);
-            let list: Vec<Arc<Worker>> = g.values().cloned().collect();
-            for w in &list {
-                w.engine.begin_stopping();
-            }
-            list
-        };
+        self.draining.store(true, Ordering::SeqCst);
+        self.engine.end_waits();
+        self.worker_pool.begin_stopping();
         let leave = self.run_meta(MetaCmd::Leave { id: self.id.clone() });
         let _ = tokio::time::timeout(Duration::from_secs(2), leave).await;
         let mut released = self.engine.release_leases(Duration::from_secs(2)).await;
-        let releases =
-            futures_util::future::join_all(workers.iter().map(|w| w.engine.release_leases(Duration::from_secs(2))))
-                .await;
-        for r in releases {
-            released.extend(r);
-        }
+        released.extend(self.worker_pool.shutdown(Duration::from_secs(2)).await);
         self.stop();
         released
     }
@@ -727,20 +652,20 @@ impl Node {
     /// Returns `None` if this node should handle the request locally.
     pub(crate) async fn route(&self, owner_id: &str, db_id: &str, is_long_poll: bool) -> Option<(String, String)> {
         let live = self.live_members();
-        let open_db = self.worker_if_running(owner_id).and_then(|w| w.engine.db_if_open(db_id));
-        let holder = (!is_long_poll).then(|| open_db.as_ref().and_then(|d| d.lease_holder())).flatten();
-        let mut target = match holder {
-            Some(h) => cluster::node_id_of(&h).to_string(),
-            None => cluster::rendezvous(db_id, &live)?.id.clone(),
+        let home = cluster::rendezvous(db_id, &live)?.id.clone();
+        let has_live_peers = live.iter().any(|m| m.id != self.id);
+        let allow_query =
+            has_live_peers || self.members.lock().iter().any(|m| m.id != self.id && m.addr != self.cfg.addr);
+        let holder = if is_long_poll {
+            None
+        } else {
+            let open_if_cold = home == self.id && has_live_peers;
+            self.worker_pool.lease_holder(owner_id, db_id, open_if_cold, allow_query).await
         };
-        if target == self.id && !is_long_poll && open_db.is_none() && live.iter().any(|m| m.id != self.id) {
-            let w = self.worker(owner_id)?;
-            let db = w.engine.db(db_id);
-            let _ = db.open(false).await;
-            if let Some(h) = db.lease_holder() {
-                target = cluster::node_id_of(&h).to_string();
-            }
-        }
+        let target = match holder {
+            Some(h) => cluster::node_id_of(&h).to_string(),
+            None => home,
+        };
         if target == self.id {
             return None;
         }
@@ -892,8 +817,9 @@ impl Node {
     }
 
     fn meta_deadline(&self) -> Deadline {
-        current_deadline()
-            .unwrap_or_else(|| Deadline::new(Instant::now() + Duration::from_millis(self.cfg.engine.commit_timeout_ms)))
+        current_deadline().unwrap_or_else(|| {
+            Deadline::new(Instant::now() + Duration::from_millis(self.cfg.worker.engine.commit_timeout_ms))
+        })
     }
 
     async fn forward_meta(
@@ -1201,9 +1127,11 @@ impl Node {
         loop {
             let cmd = MetaCmd::DeleteOrg { org_id: org_id.to_string(), actor: principal.user.id.clone() };
             if !self.run_meta_as::<Batch>(cmd).await?.more {
-                return Ok(());
+                break;
             }
         }
+        self.worker_pool.stop_worker(org_id);
+        Ok(())
     }
 
     /// Deletes the signed-in user's account, credentials, memberships, and personal databases.
@@ -1215,20 +1143,15 @@ impl Node {
             let deletion: UserDeletion = self.run_meta_as(MetaCmd::DeleteUser { user_id: user.id.clone() }).await?;
             // Mark each database manifest as deleted so cached handles stop serving it.
             for id in deletion.deleted_db_ids {
-                if let Some(worker) = self.worker(&user.id) {
-                    let db = worker.engine.db(&id);
-                    if db.open(false).await.is_ok()
-                        && let Err(e) = db.mark_deleted().await
-                    {
-                        baserunna_util::warn!("flagging database {id} of a deleted account: {e}");
-                    }
-                    worker.engine.forget(&id);
+                if let Err(e) = self.worker_pool.mark_db_deleted(&user.id, &id).await {
+                    baserunna_util::warn!("flagging database {id} of a deleted account: {e}");
                 }
             }
             if !deletion.more {
                 break;
             }
         }
+        self.worker_pool.stop_worker(&user.id);
         self.forget_user(&user.id);
         Ok(())
     }
@@ -1498,7 +1421,7 @@ impl Node {
     }
 
     fn housekeeping(&self) {
-        self.engine.evict_idle(self.cfg.db_idle_evict_ms);
+        self.engine.evict_idle(self.cfg.worker.db_idle_evict_ms);
         self.engine.shared.refresh_clock();
         self.auth_cache.prune();
         self.name_cache.prune();
@@ -1507,6 +1430,7 @@ impl Node {
         self.forwards.expire();
         self.limiter.prune(&self.cfg.limits);
         self.meta_cmd_limiter.prune();
+        self.worker_pool.prune_cache();
     }
 
     /// Purges deleted databases past their grace period and deletes expired sessions
@@ -1546,7 +1470,7 @@ impl Node {
     pub fn status_json(&self) -> Json {
         let cache = self.engine.shared.cache.stats();
         let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
-        json!({
+        let mut out = json!({
             "node_id": self.id,
             "addr": self.cfg.addr,
             "open_databases": self.open_db_count(),
@@ -1560,7 +1484,11 @@ impl Node {
                 "hits": cache.hits,
                 "misses": cache.misses,
             },
-        })
+        });
+        if self.worker_pool.is_process_mode() {
+            out["worker_processes"] = json!(self.worker_pool.worker_count());
+        }
+        out
     }
 }
 
@@ -1842,9 +1770,9 @@ mod tests {
             assert_eq!(limits["value_inline_max"], node.engine.shared.cfg.value_inline_max);
             assert_eq!(limits["txn_max_write_bytes"], node.engine.shared.cfg.txn_max_write_bytes);
             assert_eq!(limits["txn_max_read_bytes"], node.engine.shared.cfg.txn_max_read_bytes);
-            assert_eq!(limits["txn_max_open_per_user"], node.cfg.txns_per_user);
-            assert_eq!(limits["json_value_max"], node.cfg.json_value_max);
-            assert_eq!(limits["json_body_max"], node.cfg.max_json_body);
+            assert_eq!(limits["txn_max_open_per_user"], node.cfg.worker.txns_per_user);
+            assert_eq!(limits["json_value_max"], node.cfg.worker.json_value_max);
+            assert_eq!(limits["json_body_max"], node.cfg.worker.max_json_body);
             assert_eq!(limits["parsed_json_max"], baserunna_storage::ops::PARSED_JSON_MAX_BYTES);
             assert_eq!(limits["blob_stage_ttl_ms"], node.engine.shared.cfg.blob_stage_ttl_ms);
         });

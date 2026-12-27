@@ -477,7 +477,7 @@ fn unparseable_times_are_rejected_for_invalid_format() {
 fn queries_of_many_expressions_stop_near_their_time_limit() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     rt.block_on(async {
-        let w = World::with_config(1, 0, |c| c.query_limits.max_ms = 500).await;
+        let w = World::with_config(1, 0, |c| c.worker.query_limits.max_ms = 500).await;
         let t = w.signup(0, "ev@api.test").await;
         w.create_db(0, &t, "d").await;
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/events", &[], TABLE).await;
@@ -521,7 +521,7 @@ fn small_bulk_inserts_take_ordinary_defaults() {
 #[test]
 fn full_bodies_of_tiny_events_are_inserted() {
     run_paused(async {
-        let w = World::with_config(1, 0, |c| c.max_json_body = 64 << 10).await;
+        let w = World::with_config(1, 0, |c| c.worker.max_json_body = 64 << 10).await;
         let t = w.signup(0, "ev@api.test").await;
         w.create_db(0, &t, "d").await;
         let (s, r) = send(&w, 0, &t, "POST", "/v1/dbs/d/events", &[], TABLE).await;
@@ -611,7 +611,7 @@ fn slow_event_queries_run_past_the_request_deadline() {
         let (s, r) =
             send(&w, 0, &t, "POST", "/v1/dbs/d/events/ev/rows", &[], r#"[{"event": "a", "time": 1000}]"#).await;
         assert_eq!(s, 201, "{r}");
-        let commit_timeout = w.node(0).cfg.engine.commit_timeout_ms;
+        let commit_timeout = w.node(0).cfg.worker.engine.commit_timeout_ms;
         let cold = 1 - w.holder(&db_id(&w, &t).await).expect("a lease holder");
         w.store.set_latency_ms(commit_timeout + 2_000);
         let started = tokio::time::Instant::now();
@@ -724,8 +724,8 @@ mod requests {
     fn canceled_insert_does_not_fail_other_buffered_inserts() {
         run_paused(async {
             let (w, t) = setup_with(1, 20, |c| {
-                c.event_insert_buffer_bytes = 4_000;
-                c.event_insert_buffer_ms = 2_000;
+                c.worker.event_insert_buffer_bytes = 4_000;
+                c.worker.event_insert_buffer_ms = 2_000;
             })
             .await;
             let p = "/v1/dbs/d/events/ev/rows";
@@ -900,7 +900,7 @@ mod forwarding {
     #[test]
     fn forwarded_binds_are_not_bounded_by_the_json_body_limit() {
         run_paused(async {
-            let (w, t) = setup_cfg(2, |c| c.max_json_body = 256 << 10).await;
+            let (w, t) = setup_cfg(2, |c| c.worker.max_json_body = 256 << 10).await;
             tokio::time::sleep(Duration::from_secs(10)).await;
             let id = db_id(&w, &t).await;
             for i in 0..2 {

@@ -23,7 +23,7 @@ const STORE_LATENCY_MS: u64 = 20;
 fn production_limits(c: &mut NodeConfig) {
     let d = NodeConfig::default();
     c.limits = d.limits;
-    c.engine.db_max_bytes = d.engine.db_max_bytes;
+    c.worker.engine.db_max_bytes = d.worker.engine.db_max_bytes;
 }
 
 fn mib(bytes: usize) -> f64 {
@@ -158,7 +158,7 @@ fn concurrent_event_queries_respect_node_memory_budget() {
         let w = World::with_config(1, 0, production_limits).await;
         let t = w.signup(0, "a1@mem.test").await;
         let info = setup_user_events(&w, &t, 1_000_000, 500_000).await;
-        let cfg = &w.node(0).cfg;
+        let cfg = &w.node(0).cfg.worker;
         let budget = cfg.engine.memory_bytes + cfg.engine.cache_bytes;
         eprintln!(
             "table: {} rows in {} parts, {} stored bytes; node memory_bytes {} MiB, cache_bytes {} MiB, \
@@ -260,7 +260,7 @@ fn one_user_cannot_hold_every_query_slot() {
         let r = post(&w, &light, light_path, count_query().to_string()).await;
         assert_eq!(r.status, 200, "{}", excerpt(&r));
         w.store.set_latency_ms(STORE_LATENCY_MS);
-        let slots = w.node(0).cfg.query_concurrency;
+        let slots = w.node(0).cfg.worker.query_concurrency;
         let heavy_tasks =
             spawn_posts(&w, &heavy, "/v1/dbs/d/events/ev/rows/query", vec![count_query().to_string(); slots]);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -296,7 +296,7 @@ fn transactional_event_queries_take_query_slots() {
         acquire_lease(&w, &t, "d").await;
         w.store.set_latency_ms(STORE_LATENCY_MS);
         let q = top_users_query(0, QUERY_TO_MS);
-        let slots = w.node(0).cfg.query_concurrency;
+        let slots = w.node(0).cfg.worker.query_concurrency;
         let tasks = spawn_posts(&w, &t, "/v1/dbs/d/txn", vec![txn_query_body("ev", &q); 2 * slots]);
         let mut most_running = 0;
         while !tasks.iter().all(|t| t.is_finished()) {
@@ -433,7 +433,7 @@ async fn long_string_query_peak(w: &mut World, token: &str, days: usize) -> usiz
     let (out, peak) = concurrent_posts(w, token, "/v1/dbs/d/events/blobs/rows/query", vec![q.to_string()]).await;
     let cache_growth = shared.cache.stats().bytes.saturating_sub(cache_before);
     let query_peak = peak.saturating_sub(cache_growth);
-    let limit = w.node(0).cfg.query_limits.max_memory_bytes;
+    let limit = w.node(0).cfg.worker.query_limits.max_memory_bytes;
     let stats = &out[0].body["stats"];
     eprintln!(
         "{days} days ({} parts, {} granules): status {}, heap peak +{:.1} MiB, block cache +{:.1} MiB, \
@@ -465,7 +465,7 @@ fn long_string_queries_respect_memory_limit() {
         for d in [1, 2, 4, 8] {
             measured.push(("tier-merged", d, long_string_query_peak(&mut w, &t, d).await));
         }
-        tokio::time::sleep(Duration::from_millis(w.node(0).cfg.engine.event_settle_ms + HOUR_MS as u64)).await;
+        tokio::time::sleep(Duration::from_millis(w.node(0).cfg.worker.engine.event_settle_ms + HOUR_MS as u64)).await;
         let today = w.node(0).now_ms() as i64;
         bulk_insert(&w, &t, "d", "blobs", &[format!(r#"{{"time": {today}, "s": "x"}}"#)]).await;
         let info = settle_parts(&w, &t, "d", "blobs").await;
@@ -473,7 +473,7 @@ fn long_string_queries_respect_memory_limit() {
         for d in [4, 8] {
             measured.push(("settled", d, long_string_query_peak(&mut w, &t, d).await));
         }
-        let limit = w.node(0).cfg.query_limits.max_memory_bytes;
+        let limit = w.node(0).cfg.worker.query_limits.max_memory_bytes;
         for (stage, d, query_peak) in measured {
             assert!(
                 query_peak <= limit + limit / 2,

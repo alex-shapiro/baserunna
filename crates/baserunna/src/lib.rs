@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod cgroup;
 pub mod cluster;
 pub mod console;
 pub mod limits;
@@ -13,4 +14,6 @@ pub mod mail;
 pub mod meta;
 pub mod node;
 pub mod sim;
+pub(crate) mod unix_http;
 pub mod worker;
+pub mod worker_process;

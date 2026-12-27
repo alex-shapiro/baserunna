@@ -323,7 +323,7 @@ async fn late_commit(home: Home) -> LateCommit {
     }
     let feed = c.call(holder, "GET", &format!("/v1/dbs/{db}/changes?after=0"), &token, Json::Null).await;
     let cursor = feed.json()["next_cursor"].as_str().expect("cursor").to_string();
-    let retries = c.nodes[holder].cfg.engine.commit_retry_max;
+    let retries = c.nodes[holder].cfg.worker.engine.commit_retry_max;
     c.store.fail_manifest_puts(&db_id, retries);
     let path = format!("/v1/dbs/{db}/txn");
     let r = c.call(holder, "POST", &path, &token, commit_body("new", "u-new", Some(IDEMPOTENCY_KEY))).await;

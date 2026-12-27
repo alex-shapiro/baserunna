@@ -321,7 +321,7 @@ async fn concurrent_read_modify_writes_are_serialized_through_retries() {
 
 #[tokio::test]
 async fn a_dropped_transaction_is_aborted_and_frees_its_open_transaction_slot() {
-    let (db, router) = node_with("", |c| c.txns_per_user = 2).await;
+    let (db, router) = node_with("", |c| c.worker.txns_per_user = 2).await;
     let db = without_retries(&db);
     for i in 0..5 {
         let mut txn = db.begin();
@@ -387,7 +387,7 @@ async fn a_begin_whose_caller_stops_waiting_is_aborted() {
     use std::task::Poll;
     // Test dropping the future before and after the response arrives.
     for slow in [true, false] {
-        let (db, router) = node_with(api::BeginTxn::ROUTE, |c| c.txns_per_user = 1).await;
+        let (db, router) = node_with(api::BeginTxn::ROUTE, |c| c.worker.txns_per_user = 1).await;
         let db = without_retries(&db);
         if slow {
             router.fail(api::BeginTxn::ROUTE, Fault::Slow, 1);
@@ -411,7 +411,7 @@ async fn a_begin_whose_caller_stops_waiting_is_aborted() {
 
 #[tokio::test]
 async fn a_begin_retried_after_memory_is_freed_succeeds() {
-    let (db, _) = node_with("", |c| c.engine.memory_bytes = 16 << 20).await;
+    let (db, _) = node_with("", |c| c.worker.engine.memory_bytes = 16 << 20).await;
     let big = |tag: &str| -> Vec<Op> { (0..120).map(|i| Op::put(format!("{tag}{i}"), vec![b'v'; 20_000])).collect() };
     let mut fillers = Vec::new();
     loop {
@@ -448,7 +448,7 @@ async fn a_table_with_an_unknown_column_type_is_rejected_even_if_it_exists() {
 
 #[tokio::test]
 async fn a_canceled_abort_still_frees_the_open_transaction_slot() {
-    let (db, router) = node_with(api::AbortTxn::ROUTE, |c| c.txns_per_user = 1).await;
+    let (db, router) = node_with(api::AbortTxn::ROUTE, |c| c.worker.txns_per_user = 1).await;
     let mut txn = db.begin();
     txn.run_one(Op::get("k")).await.unwrap();
     router.fail(api::AbortTxn::ROUTE, Fault::Drop, 1);

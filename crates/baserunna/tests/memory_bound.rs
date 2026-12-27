@@ -441,8 +441,8 @@ fn queries_with_many_shared_json_paths_respect_memory_limit() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
         let w = World::with_config(1, 0, |c| {
-            c.engine.event_json_max_paths = 1;
-            c.engine.event_json_directory_bytes = 1;
+            c.worker.engine.event_json_max_paths = 1;
+            c.worker.engine.event_json_directory_bytes = 1;
         })
         .await;
         let t = w.signup(0, "mem@api.test").await;
@@ -485,7 +485,7 @@ fn query_lookups_respect_memory_limit() {
     use baserunna_util::run_paused;
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
-        let w = World::with_config(1, 0, |c| c.query_limits.lookup_max_bytes = 8 * MIB).await;
+        let w = World::with_config(1, 0, |c| c.worker.query_limits.lookup_max_bytes = 8 * MIB).await;
         let t = w.signup(0, "mem@api.test").await;
         w.create_db(0, &t, "d").await;
         let router = w.node(0).router().unwrap();

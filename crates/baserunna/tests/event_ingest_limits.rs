@@ -27,7 +27,7 @@ const STORE_LATENCY_MS: u64 = 20;
 fn production_limits(c: &mut NodeConfig) {
     let d = NodeConfig::default();
     c.limits = d.limits;
-    c.engine.db_max_bytes = d.engine.db_max_bytes;
+    c.worker.engine.db_max_bytes = d.worker.engine.db_max_bytes;
 }
 
 fn mib(bytes: usize) -> f64 {
@@ -198,7 +198,7 @@ fn txn_event_insert_parse_stays_near_body_size() {
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
-        let limit = w.node(0).cfg.max_json_body;
+        let limit = w.node(0).cfg.worker.max_json_body;
         let mut measured = Vec::new();
         let unknown_column: (&str, fn(usize) -> String) = ("{\"a\":1}", |_| r#"{"a":1}"#.to_string());
         for &(shape, row) in ROW_SHAPES.iter().chain([&unknown_column]) {
@@ -259,7 +259,7 @@ fn oversized_event_memory_stays_near_body_size() {
         let t = w.signup(0, "d1@ingest.test").await;
         w.create_db(0, &t, "d").await;
         create_event_table(&w, &t, "d", defaulted_time_table("ev")).await;
-        let (items, _) = json_rows(w.node(0).cfg.max_json_body - 200, ROW_SHAPES[1].1);
+        let (items, _) = json_rows(w.node(0).cfg.worker.max_json_body - 200, ROW_SHAPES[1].1);
         let rows = format!(r#"[{{"event":{items}}}]"#);
         let txn = format!(r#"{{"ops":[{{"insert_events":{{"table":"ev","rows":{rows}}}}}]}}"#);
         assert_memory_stays_near_body_size(&w, &t, "/v1/dbs/d/txn", txn).await;
@@ -793,11 +793,11 @@ fn concurrent_bulk_inserts_respect_node_memory_budget() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_threaded(async {
         let defaults = NodeConfig::default();
-        let budget = defaults.engine.memory_bytes + defaults.engine.cache_bytes;
+        let budget = defaults.worker.engine.memory_bytes + defaults.worker.engine.cache_bytes;
         eprintln!(
             "node memory_bytes {} MiB, cache_bytes {} MiB",
-            mib(defaults.engine.memory_bytes),
-            mib(defaults.engine.cache_bytes)
+            mib(defaults.worker.engine.memory_bytes),
+            mib(defaults.worker.engine.cache_bytes)
         );
         let mut measured = Vec::new();
         for &(shape, row) in ROW_SHAPES.iter().filter(|(s, _)| *s != "{\"event\":\"x\"}") {
@@ -1165,7 +1165,8 @@ async fn measure_merge(rows: usize) -> MergePeak {
     eprintln!("{rows} rows after tier merges:");
     print_parts(&info);
     // Advance past `event_settle_ms` and insert a row into another day to trigger the settling merge.
-    tokio::time::sleep(Duration::from_millis(w.node(0).cfg.engine.event_settle_ms) + Duration::from_secs(3600)).await;
+    tokio::time::sleep(Duration::from_millis(w.node(0).cfg.worker.engine.event_settle_ms) + Duration::from_secs(3600))
+        .await;
     let merged = probe::count(Probe::PartsMerged);
     let before = reset_peak_bytes();
     let other_day = format!(r#"[{{"t":{},"u":"x","e":"x"}}]"#, MERGE_DAY_MS - DAY_MS);
@@ -1223,7 +1224,7 @@ fn merge_memory_does_not_grow_with_rows() {
         let (small, large) = (&measured[0], &measured[measured.len() - 1]);
         let row_ratio = large.rows as f64 / small.rows as f64;
         let peak_ratio = large.peak as f64 / small.peak as f64;
-        let cap = NodeConfig::default().engine.event_part_max_bytes;
+        let cap = NodeConfig::default().worker.engine.event_part_max_bytes;
         let stored_per_row = large.stored_bytes as f64 / large.rows as f64;
         let per_row = large.peak as f64 / large.rows as f64;
         eprintln!(
@@ -1247,7 +1248,7 @@ fn merge_memory_does_not_grow_with_rows() {
 /// Production limits with a 1 ms merge timeout so that every merge fails.
 fn merges_time_out(c: &mut NodeConfig) {
     production_limits(c);
-    c.engine.event_merge_max_ms = 1;
+    c.worker.engine.event_merge_max_ms = 1;
 }
 
 /// Triggers maintenance with a single-row bulk insert and returns the store request counts for `db_id`.
@@ -1435,7 +1436,7 @@ fn event_merges_share_a_node_wide_limit() {
         probe::record();
         let w = World::with_config(1, 0, production_limits).await;
         let t = w.signup(0, "g@maint.test").await;
-        let compaction = w.node(0).cfg.engine.compaction_concurrency;
+        let compaction = w.node(0).cfg.worker.engine.compaction_concurrency;
         let mut measured = Vec::new();
         for tables in [1usize, 4, 16] {
             let db = format!("g{tables}");
@@ -1475,7 +1476,7 @@ fn event_merges_share_a_node_wide_limit() {
         }
         probe::finish();
         let single = measured[0].1;
-        let budget = w.node(0).cfg.engine.memory_bytes;
+        let budget = w.node(0).cfg.worker.engine.memory_bytes;
         for (tables, peak, _) in &measured {
             assert!(
                 *peak <= (2 * single).max(budget),

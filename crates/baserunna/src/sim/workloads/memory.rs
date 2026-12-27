@@ -19,7 +19,7 @@ pub fn config(k: &Knobs) -> SimConfig {
     c.engine.tail_max_bytes = c.engine.tail_max_bytes.min(2048);
     let floor = (64 * c.engine.tail_max_bytes as u64).max(256 * 1024);
     c.engine.memory_bytes = k.log_range("memory.bytes", floor, floor * 3 / 2) as usize;
-    c.node.engine = c.engine.clone();
+    c.node.worker.engine = c.engine.clone();
     c
 }
 

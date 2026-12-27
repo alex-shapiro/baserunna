@@ -202,9 +202,15 @@ tracking code.
   On branch `iso/floor`, `BENCH_BOUNDARY` measured 25.6 µs of CPU time per
   request for an empty round trip over a Unix socket.
 - [ ] Find the cause of the 81% loss of KV throughput in `iso3/cgroup`.
-- [ ] Move each worker from milestone 3 into its own process and benchmark it.
-      If any metric misses its target, stop and revise the plan.
-- [ ] Enforce `memory.max` and `cpu.max` on each owner cgroup. Set an equal
+- [x] Move each worker from milestone 3 into its own process and benchmark it.
+      Benchmark on a 4-vCPU host with `FsStore` and 1 Tokio thread per worker:
+      - Unix-socket HTTP/1.1 IPC adds 100 to 142 µs of CPU time per request.
+      - Serial read latency increases by 170 µs.
+      - Each active owner process uses 16 to 19 MiB of RSS.
+      - Throughput reaches 74% of in-process throughput at 10% writes and 92% at
+        100% writes.
+      - On cached reads, IPC uses most of the CPU time.
+- [x] Enforce `memory.max` and `cpu.max` on each owner cgroup. Set an equal
       `cpu.weight` for each worker. On hosts without cgroup v2, run workers
       without limits and log a startup warning.
 - [ ] Set default limits from the harness results. Let administrators store
@@ -216,7 +222,7 @@ tracking code.
       heap bytes from a counting global allocator. Return HTTP 503 if the
       worker is near its memory limit. Do not use cgroup `memory.high`. In
       `iso3/cgroup`, `memory.high` stalled workers for 120 s.
-- [ ] Put every owner cgroup inside a parent `tenants` cgroup. Set `memory.max`
+- [x] Put every owner cgroup inside a parent `tenants` cgroup. Set `memory.max`
       on `tenants` to total node memory minus a reserve for the server and the
       system worker. Enable `memory.oom.group` on each owner cgroup. If total
       tenant memory exceeds this limit, the kernel kills the worker that uses

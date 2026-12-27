@@ -1321,7 +1321,7 @@ async fn host_forward_bind(
     axum::extract::Path(holder): axum::extract::Path<String>,
     axum::Json(fwd): axum::Json<ForwardedBind>,
 ) -> Response {
-    let Some(addr) = node.addr_of_or_refresh(&holder).await.filter(|a| *a != node.cfg.addr) else {
+    let Some(addr) = node.addr_of_or_refresh(&holder).await.filter(|a| *a != node.cfg.peer_url) else {
         return StatusCode::NO_CONTENT.into_response();
     };
     probe::hit(Probe::BindForwarded);

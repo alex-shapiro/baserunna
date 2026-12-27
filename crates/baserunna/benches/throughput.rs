@@ -4,7 +4,7 @@
 //! ```text
 //! cargo bench --bench throughput
 //! BENCH_WORKERS=process BENCH_DBS=8 BENCH_CLIENTS=32 BENCH_WRITE_PCT=0 \
-//!   BASERUNNA_LOG=error cargo bench --bench throughput
+//!   BASERUNNA_LOG_LEVEL=error cargo bench --bench throughput
 //! ```
 //!
 //! | variable              | default    | meaning                                              |
@@ -24,10 +24,9 @@
 //! | `BENCH_VALUE_BYTES`   | 8          | bytes per written value                              |
 //! | `BENCH_TAIL_KB`       | default    | manifest `tail_max_bytes` limit in KiB               |
 
-use baserunna::cgroup::CgroupConfig;
+use baserunna::config::{CgroupConfig, ProcessWorkerConfig, WorkerMode};
 use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{call_router, node_config};
-use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode};
 use baserunna_storage::store::metered::MeteredStore;
 use baserunna_storage::store::{DynStore, FsStore, MemStore};
 use baserunna_util::env::Env;
@@ -163,7 +162,7 @@ async fn bench(threads: usize) {
         env("BENCH_TAIL_KB", cfg.worker.engine.tail_max_bytes as u64 / 1024) as usize * 1024;
     if use_process {
         cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-            worker_bin: find_worker_bin(),
+            worker_bin: Some(find_worker_bin()),
             store_url: format!("fs:{}", temp_dir.as_ref().unwrap().display()),
             disk_cache: None,
             worker_threads,

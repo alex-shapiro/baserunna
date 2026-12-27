@@ -1501,15 +1501,15 @@ content security policy.
 
 | var                                      | default                         | meaning                                                      |
 | ---------------------------------------- | ------------------------------- | ------------------------------------------------------------ |
-| `BASERUNNA_LISTEN`                       | `0.0.0.0:8080`                  | bind address                                                 |
-| `BASERUNNA_ADVERTISE`                    | `http://127.0.0.1:<port>`       | address peers use to forward                                 |
-| `BASERUNNA_NODE_ID`                      | random                          | stable id optional                                           |
+| `BASERUNNA_ADDR`                         | `0.0.0.0:8080`                  | bind address                                                 |
+| `BASERUNNA_PEER_URL`                     | `http://127.0.0.1:<port>`       | address peers use to forward                                 |
+| `BASERUNNA_NODE_NAME`                    | `node`                          | prefix of the generated node ID                              |
 | `BASERUNNA_STORE`                        | `fs:./data`                     | `fs:<dir>`, `mem:`, or `s3://bucket/prefix` (Tigris)         |
 | `BASERUNNA_CLUSTER_SECRET`               | none (required if >1 node)      | internal endpoint auth                                       |
-| `BASERUNNA_SIGNUP`                       | `first_user_only`               | `open` / `first_user_only` / `closed`                        |
+| `BASERUNNA_SIGNUP_POLICY`                | `first_user_only`               | `open` / `first_user_only` / `closed`                        |
 | `BASERUNNA_ADMIN_EMAIL` / `_PASSWORD`    | none                            | bootstrap admin                                              |
 | `BASERUNNA_GOOGLE_CLIENT_ID` / `_SECRET` | none                            | enables Google sign-in                                       |
-| `BASERUNNA_PUBLIC_URL`                   | advertise                       | OAuth redirect base, cookie `Secure`                         |
+| `BASERUNNA_PUBLIC_URL`                   | peer URL                        | OAuth redirect base, cookie `Secure`                         |
 | `BASERUNNA_CACHE_MB`                     | 512                             | block cache budget                                           |
 | `BASERUNNA_DB_MEMORY_MB`                 | 256                             | memory for open databases and transactions (§5.12)           |
 | `BASERUNNA_DISK_CACHE_DIR`               | none                            | directory of the local tier (§5.3); off if unset             |
@@ -1526,12 +1526,12 @@ content security policy.
 | `BASERUNNA_PBKDF2_ITERATIONS`            | 600000                          | password hashing cost for new hashes                         |
 | `BASERUNNA_DRAIN_DELAY_MS`               | 0                               | on SIGTERM/SIGINT, fail health checks this long first        |
 | `BASERUNNA_SHUTDOWN_TIMEOUT_MS`          | 20000                           | then let in-flight requests finish for at most this long     |
-| `BASERUNNA_LOG`                          | `info`                          | `error` / `warn` / `info` (every request) / `debug` / `off`  |
+| `BASERUNNA_LOG_LEVEL`                    | `info`                          | `error` / `warn` / `info` (every request) / `debug` / `off`  |
 | `BASERUNNA_LOG_FORMAT`                   | `json`                          | `json` (one object per line) or `text`                       |
 | `BASERUNNA_MAIL_WEBHOOK_URL`             | none                            | enables mail: each message is POSTed there as JSON           |
 | `BASERUNNA_MAIL_WEBHOOK_TOKEN`           | none                            | bearer token for the mail webhook                            |
 | `BASERUNNA_MAIL_FROM`                    | `Baserunna <noreply@localhost>` | sender passed to the webhook                                 |
-| `BASERUNNA_WORKERS`                      | `in-process`                    | `in-process`, or `process` to isolate each owner             |
+| `BASERUNNA_WORKER_MODE`                  | `in-process`                    | `in-process`, or `process` to isolate each owner             |
 | `BASERUNNA_WORKER_THREADS`               | 1                               | Tokio threads per owner worker process                       |
 | `BASERUNNA_CGROUP_ROOT`                  | auto                            | delegated cgroup v2 directory for worker limits on Linux     |
 | `BASERUNNA_WORKER_MEMORY_MB`             | 1024                            | cgroup `memory.max` per owner worker in MiB; 0 disables      |

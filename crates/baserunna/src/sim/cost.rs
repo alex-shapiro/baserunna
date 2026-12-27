@@ -2,8 +2,9 @@
 
 use crate::api;
 use crate::cluster::{Transport, TransportError};
+use crate::config::{LimitConfig, NodeConfig, WorkerConfig};
 use crate::meta::SignupPolicy;
-use crate::node::{Node, NodeConfig};
+use crate::node::Node;
 use axum::body::Body;
 use baserunna_storage::engine::local::{LocalTier, MemLocal};
 use baserunna_storage::engine::{Consistency, EngineConfig};
@@ -88,13 +89,13 @@ impl Resp {
 pub fn node_config(name: &str, addr: &str) -> NodeConfig {
     NodeConfig {
         name: name.into(),
-        addr: addr.into(),
+        peer_url: addr.into(),
         public_url: addr.into(),
         pbkdf2_iterations: 10,
         signup: SignupPolicy::Open,
         max_dbs_per_owner: 1_000_000,
-        limits: crate::limits::LimitConfig::unlimited(),
-        worker: crate::worker::WorkerConfig { engine: EngineConfig::default(), ..Default::default() },
+        limits: LimitConfig::unlimited(),
+        worker: WorkerConfig { engine: EngineConfig::default(), ..Default::default() },
         ..NodeConfig::default()
     }
 }

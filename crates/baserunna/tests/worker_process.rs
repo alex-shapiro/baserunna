@@ -1,11 +1,10 @@
 //! Integration tests for out-of-process owner workers over Unix domain sockets.
 
 use axum::body::Body;
-use baserunna::cgroup::CgroupConfig;
 use baserunna::cluster::{self, HttpTransport, Transport};
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::config::{CgroupConfig, NodeConfig, ProcessWorkerConfig, WorkerMode};
+use baserunna::node::{Node, Services};
 use baserunna::sim::cost::{Resp, call_router, node_config};
-use baserunna::worker_process::{ProcessWorkerConfig, WorkerMode};
 use baserunna_storage::store::{DynStore, FsStore};
 use baserunna_util::env::Env;
 use bytes::Bytes;
@@ -60,7 +59,7 @@ fn process_cfg(name: &str, addr: &str, store_dir: &Path, lease_ms: u64) -> NodeC
     cfg.worker.engine.read_lease_ms = cfg.worker.engine.read_lease_ms.max(lease_ms);
     cfg.worker.engine.commit_timeout_ms = 5_000;
     cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-        worker_bin: worker_bin(),
+        worker_bin: Some(worker_bin()),
         store_url: format!("fs:{}", store_dir.display()),
         disk_cache: None,
         worker_threads: 1,
@@ -423,13 +422,13 @@ async fn child_workers_exit_after_parent_sigkill() {
 
     let mut server = Command::new(worker_bin())
         .envs([
-            ("BASERUNNA_LISTEN", addr.as_str()),
-            ("BASERUNNA_ADVERTISE", url.as_str()),
+            ("BASERUNNA_ADDR", addr.as_str()),
+            ("BASERUNNA_PEER_URL", url.as_str()),
             ("BASERUNNA_STORE", &format!("fs:{}", dir.0.display())),
-            ("BASERUNNA_WORKERS", "process"),
+            ("BASERUNNA_WORKER_MODE", "process"),
             ("BASERUNNA_WORKER_THREADS", "1"),
-            ("BASERUNNA_SIGNUP", "open"),
-            ("BASERUNNA_LOG", "error"),
+            ("BASERUNNA_SIGNUP_POLICY", "open"),
+            ("BASERUNNA_LOG_LEVEL", "error"),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

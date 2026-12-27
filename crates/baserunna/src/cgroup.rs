@@ -4,6 +4,7 @@
 //! The server runs outside `tenants`, so tenant memory pressure cannot trigger an OOM kill on the
 //! server.
 
+use crate::config::{CgroupConfig, CgroupLimits};
 use baserunna_util::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,51 +22,8 @@ const CPU_PERIOD_US: u64 = 100_000;
 const CPU_WEIGHT_MIN: u32 = 1;
 const CPU_WEIGHT_MAX: u32 = 10_000;
 
-const DEFAULT_MEMORY_MAX_BYTES: u64 = 1024 << 20;
-const DEFAULT_CPU_MAX_PCT: u32 = 100;
-const DEFAULT_CPU_WEIGHT: u32 = 100;
-const DEFAULT_SERVER_RESERVE_BYTES: u64 = 256 << 20;
-
 const KILL_REMOVE_ATTEMPTS: usize = 10;
 const KILL_REMOVE_POLL: Duration = Duration::from_millis(5);
-
-/// Resource limits enforced on an owner worker cgroup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CgroupLimits {
-    /// Hard memory limit in bytes for `memory.max`. `None` disables the limit.
-    pub memory_max_bytes: Option<u64>,
-    /// CPU quota percentage for `cpu.max`, where `100` equals a full core. `None` disables the limit.
-    pub cpu_max_pct: Option<u32>,
-    /// Relative CPU share written to `cpu.weight`, from 1 to 10000.
-    pub cpu_weight: u32,
-}
-
-impl Default for CgroupLimits {
-    fn default() -> CgroupLimits {
-        CgroupLimits {
-            memory_max_bytes: Some(DEFAULT_MEMORY_MAX_BYTES),
-            cpu_max_pct: Some(DEFAULT_CPU_MAX_PCT),
-            cpu_weight: DEFAULT_CPU_WEIGHT,
-        }
-    }
-}
-
-/// Configuration for cgroup v2 enforcement on child worker processes.
-#[derive(Clone, Debug)]
-pub struct CgroupConfig {
-    /// Delegated cgroup v2 root directory, or `None` to detect it from `/proc/self/cgroup`.
-    pub root: Option<PathBuf>,
-    /// Memory reserved outside the `tenants` cgroup for the server process, in bytes.
-    pub server_reserve_bytes: u64,
-    /// Default limits applied to every owner worker cgroup.
-    pub limits: CgroupLimits,
-}
-
-impl Default for CgroupConfig {
-    fn default() -> CgroupConfig {
-        CgroupConfig { root: None, server_reserve_bytes: DEFAULT_SERVER_RESERVE_BYTES, limits: CgroupLimits::default() }
-    }
-}
 
 /// Manages the `tenants` cgroup subtree for a node's child worker processes.
 pub(crate) struct CgroupManager {

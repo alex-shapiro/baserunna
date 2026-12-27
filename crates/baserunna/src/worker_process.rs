@@ -1,11 +1,12 @@
 //! Per-owner worker supervision and the `baserunna worker` entry point.
 
-use crate::cgroup::{CgroupConfig, CgroupManager, OwnerCgroup};
+use crate::cgroup::{CgroupManager, OwnerCgroup};
 use crate::cluster::TransportError;
+use crate::config::{DiskCacheConfig, ProcessWorkerConfig, WorkerConfig, WorkerMode};
 use crate::meta::DbRecord;
 use crate::node::Node;
 use crate::unix_http::UnixHttpClient;
-use crate::worker::{HostTransport, Worker, WorkerConfig, WorkerHost};
+use crate::worker::{HostTransport, Worker, WorkerHost};
 use axum::body::Body;
 use baserunna_storage::engine::Engine;
 use baserunna_storage::engine::local::{DiskCache, LocalTier};
@@ -52,17 +53,6 @@ const WORKER_SUFFIX_BYTES: usize = 6;
 const RUNTIME_DIR_SUFFIX_BYTES: usize = 4;
 const HOST_SOCKET_NAME: &str = "host.sock";
 const READY_LINE: &str = "ready";
-
-/// Server secret environment variables stripped before spawning a child worker process.
-const REDACTED_WORKER_ENV: &[&str] = &[
-    "BASERUNNA_CLUSTER_SECRET",
-    "BASERUNNA_ADMIN_EMAIL",
-    "BASERUNNA_ADMIN_PASSWORD",
-    "BASERUNNA_GOOGLE_CLIENT_ID",
-    "BASERUNNA_GOOGLE_CLIENT_SECRET",
-    "BASERUNNA_MAIL_WEBHOOK_URL",
-    "BASERUNNA_MAIL_WEBHOOK_TOKEN",
-];
 
 pub(crate) const ROUTE_WORKER_LEASE: &str = "/internal/v1/worker/lease/{db}";
 pub(crate) const ROUTE_WORKER_IS_DELETED: &str = "/internal/v1/worker/is-deleted";
@@ -133,31 +123,6 @@ impl OnceSignal {
     }
 }
 
-/// Execution mode for per-owner workers on a [`Node`].
-#[derive(Clone, Debug, Default)]
-pub enum WorkerMode {
-    /// Runs owner workers in the server process.
-    #[default]
-    InProcess,
-    /// Runs each owner worker in a separate OS process over a Unix domain socket.
-    Process(ProcessWorkerConfig),
-}
-
-/// Configuration for running owner workers in separate OS processes.
-#[derive(Clone, Debug)]
-pub struct ProcessWorkerConfig {
-    /// Path to the `baserunna` binary, invoked as `<worker_bin> worker`.
-    pub worker_bin: PathBuf,
-    /// Object store URL opened by each worker.
-    pub store_url: String,
-    /// Root directory and per-owner byte limit for the local disk cache.
-    pub disk_cache: Option<(PathBuf, u64)>,
-    /// Tokio worker threads per owner process.
-    pub worker_threads: usize,
-    /// Linux cgroup v2 configuration for child worker processes.
-    pub cgroups: CgroupConfig,
-}
-
 /// JSON configuration written as a single line to a child worker's stdin on startup.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WorkerStartConfig {
@@ -165,7 +130,7 @@ struct WorkerStartConfig {
     worker_id: String,
     socket_path: PathBuf,
     store_url: String,
-    disk_cache: Option<(PathBuf, u64)>,
+    disk_cache: Option<DiskCacheConfig>,
     clock_seed: Option<(u64, u64)>,
     worker_threads: usize,
     draining: bool,
@@ -287,6 +252,7 @@ impl RunningWorker {
 }
 
 struct ProcessBackend {
+    worker_bin: PathBuf,
     cfg: ProcessWorkerConfig,
     runtime_dir: PathBuf,
     client: UnixHttpClient,
@@ -332,10 +298,16 @@ impl WorkerPool {
         let backend = match mode {
             WorkerMode::InProcess => WorkerBackend::InProcess { host_router: Arc::new(Mutex::new(None)) },
             WorkerMode::Process(cfg) => {
+                let worker_bin = match &cfg.worker_bin {
+                    Some(path) => path.clone(),
+                    None => std::env::current_exe()
+                        .map_err(|e| Error::internal(format!("cannot locate baserunna binary: {e}")))?,
+                };
                 let cgroups = CgroupManager::init(&cfg.cgroups)?;
                 let runtime_dir = create_runtime_dir(env)?;
                 let client = UnixHttpClient::new(runtime_dir.clone());
                 WorkerBackend::Process(ProcessBackend {
+                    worker_bin,
                     cfg,
                     runtime_dir,
                     client,
@@ -809,13 +781,14 @@ async fn spawn_child(
     start_cfg: &WorkerStartConfig,
     cgroup: Option<&OwnerCgroup>,
 ) -> std::result::Result<(Child, ChildStdin), TransportError> {
-    let mut cmd = Command::new(&p.cfg.worker_bin);
+    let mut cmd = Command::new(&p.worker_bin);
     cmd.arg("worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
-    for key in REDACTED_WORKER_ENV {
-        cmd.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(should_strip_worker_env) {
+            cmd.env_remove(key);
+        }
     }
-    let mut child =
-        cmd.spawn().map_err(|e| undelivered(format!("spawn worker {}: {e}", p.cfg.worker_bin.display())))?;
+    let mut child = cmd.spawn().map_err(|e| undelivered(format!("spawn worker {}: {e}", p.worker_bin.display())))?;
     let init = async {
         if let Some(cg) = cgroup {
             let pid = child.id().ok_or_else(|| "worker exited before cgroup attachment".to_string())?;
@@ -939,9 +912,9 @@ async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<OnceSignal
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
     );
     let store = store_from_url(&start.store_url)?;
-    if let Some((dir, budget)) = &start.disk_cache {
-        let owner_dir = dir.join("owners").join(&start.owner_id);
-        let tier = DiskCache::open(&owner_dir, *budget)
+    if let Some(dc) = &start.disk_cache {
+        let owner_dir = dc.dir.join("owners").join(&start.owner_id);
+        let tier = DiskCache::open(&owner_dir, dc.max_bytes)
             .map_err(|e| format!("open worker disk cache {}: {e}", owner_dir.display()))?;
         start.cfg.engine.local_tier = Some(LocalTier(Arc::new(tier)));
     }
@@ -992,4 +965,10 @@ async fn run_worker_async(mut start: WorkerStartConfig, shutdown: Arc<OnceSignal
     worker.stop();
     let _ = std::fs::remove_file(&start.socket_path);
     served.map_err(|e| e.to_string())
+}
+
+fn should_strip_worker_env(name: &str) -> bool {
+    name.starts_with("BASERUNNA_")
+        && name != baserunna_util::log::LOG_LEVEL_ENV
+        && name != baserunna_util::log::LOG_FORMAT_ENV
 }

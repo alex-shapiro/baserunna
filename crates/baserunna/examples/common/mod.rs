@@ -2,8 +2,9 @@
 #![allow(dead_code)]
 
 use baserunna::cluster::HttpTransport;
+use baserunna::config::{LimitConfig, NodeConfig};
 use baserunna::meta::SignupPolicy;
-use baserunna::node::{Node, NodeConfig, Services};
+use baserunna::node::{Node, Services};
 use baserunna_storage::store::{DynStore, MemStore};
 use baserunna_util::env::Env;
 use std::sync::Arc;
@@ -38,16 +39,16 @@ pub async fn start(store: DynStore, name: &str, signup: SignupPolicy) -> Server 
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let cfg = NodeConfig {
         name: name.into(),
-        addr: url.clone(),
+        peer_url: url.clone(),
         public_url: url.clone(),
         signup,
         pbkdf2_iterations: 10_000,
-        limits: baserunna::limits::LimitConfig::unlimited(),
+        limits: LimitConfig::unlimited(),
         heartbeat_ms: 5_000,
         members_refresh_ms: 1_000,
         ..NodeConfig::default()
     };
-    if std::env::var("BASERUNNA_LOG").is_err() {
+    if std::env::var(baserunna_util::log::LOG_LEVEL_ENV).is_err() {
         baserunna_util::log::set_level(Some(baserunna_util::log::Level::Warn));
     }
     let services = Services { transport: Arc::new(HttpTransport::new()), oidc: None, mailer: None };

@@ -18,8 +18,10 @@ pub use storage_check::StorageReport;
 
 use crate::api;
 use crate::cluster::{Transport, TransportError};
+use crate::config::{LimitConfig, NodeConfig, WorkerConfig};
+use crate::limits::Rate;
 use crate::meta::SignupPolicy;
-use crate::node::{Node, NodeConfig, Services};
+use crate::node::{Node, Services};
 use axum::body::Body;
 use baserunna_storage::engine::EngineConfig;
 use baserunna_storage::engine::local::{LocalTier, MemLocal};
@@ -191,12 +193,12 @@ impl SimConfig {
                 sys_staleness_ms: 200,
                 db_delete_grace_ms: 60_000,
                 signup: SignupPolicy::Open,
-                limits: crate::limits::LimitConfig {
-                    user: crate::limits::Rate::per_sec(400.0),
-                    api_key: crate::limits::Rate::per_sec(200.0),
-                    auth_per_client: crate::limits::Rate { per_sec: 20.0, burst: 40.0 },
-                    signup_per_client: crate::limits::Rate::per_hour(3_600.0, 20.0),
-                    mail_per_account: crate::limits::Rate::per_hour(600.0, 10.0),
+                limits: LimitConfig {
+                    user: Rate::per_sec(400.0),
+                    api_key: Rate::per_sec(200.0),
+                    auth_per_client: Rate { per_sec: 20.0, burst: 40.0 },
+                    signup_per_client: Rate::per_hour(3_600.0, 20.0),
+                    mail_per_account: Rate::per_hour(600.0, 10.0),
                     account_free_failures: 5,
                     client_free_failures: 20,
                     failure_backoff_ms: 500,
@@ -205,7 +207,7 @@ impl SimConfig {
                     hash_wait_ms: 5_000,
                     trusted_proxy_hops: 1,
                 },
-                worker: crate::worker::WorkerConfig {
+                worker: WorkerConfig {
                     txn_idle_ms: 10_000,
                     txn_max_ms: 30_000,
                     db_idle_evict_ms: 20_000,
@@ -606,7 +608,7 @@ impl Sim {
         };
         let mut cfg = self.cfg.node.clone();
         cfg.name = format!("n{i}");
-        cfg.addr = addr_of(i);
+        cfg.peer_url = addr_of(i);
         cfg.public_url = "https://baserunna.test".into();
         cfg.worker.engine = self.cfg.engine.clone();
         cfg.worker.engine.local_tier = self.disks[i].clone();
@@ -927,7 +929,7 @@ where
     F: FnOnce(Arc<Sim>) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    if std::env::var("BASERUNNA_LOG").is_err() {
+    if std::env::var(baserunna_util::log::LOG_LEVEL_ENV).is_err() {
         baserunna_util::log::set_level(Some(baserunna_util::log::Level::Error));
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().expect("runtime");

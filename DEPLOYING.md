@@ -31,7 +31,7 @@ docker run -p 8080:8080 \
 Each node in a cluster requires:
 
 - identical `BASERUNNA_STORE` and `BASERUNNA_CLUSTER_SECRET` values;
-- a node-specific `BASERUNNA_PEER_URL` URL reachable by peer nodes on a
+- a node-specific `BASERUNNA_PEER_URL` reachable by peer nodes on a
   private network (a pod or instance IP, not the load balancer);
 - `BASERUNNA_PUBLIC_URL`: the browser-facing URL used for OAuth redirects,
   email links, and `Secure` session cookies (if `https://`).

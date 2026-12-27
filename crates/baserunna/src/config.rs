@@ -5,7 +5,9 @@ use crate::meta::SignupPolicy;
 use baserunna_storage::engine::EngineConfig;
 use baserunna_storage::events::exec::Limits as QueryLimits;
 use baserunna_storage::txns::TxnLimits;
+use baserunna_util::log::{LOG_FORMAT_ENV, LOG_LEVEL_ENV};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -31,98 +33,104 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// Loads server configuration from process environment variables.
+    ///
+    /// Logs a warning for each unrecognized or unused non-empty `BASERUNNA_*` variable.
     pub fn from_env() -> std::result::Result<ServerConfig, String> {
-        ServerConfig::from_lookup(
-            |k| std::env::var(k).ok(),
-            || std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}")),
-        )
+        let (cfg, ignored) = ServerConfig::from_vars(std::env::vars(), || {
+            std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}"))
+        })?;
+        for key in ignored {
+            baserunna_util::warn!("ignoring unrecognized or unused environment variable {key}");
+        }
+        Ok(cfg)
     }
 
-    /// Parses server configuration using `get` to read `BASERUNNA_*` variables.
-    pub fn from_lookup(
-        get: impl Fn(&str) -> Option<String>,
+    fn from_vars(
+        vars: impl IntoIterator<Item = (String, String)>,
         worker_bin: impl FnOnce() -> std::result::Result<PathBuf, String>,
-    ) -> std::result::Result<ServerConfig, String> {
-        let addr = var(&get, "BASERUNNA_ADDR").unwrap_or_else(|| DEFAULT_ADDR.into());
-        let port = addr.rsplit(':').next().unwrap_or(DEFAULT_PORT);
-        let peer_url = var(&get, "BASERUNNA_PEER_URL").unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-        let public_url = var(&get, "BASERUNNA_PUBLIC_URL").unwrap_or_else(|| peer_url.clone());
+    ) -> std::result::Result<(ServerConfig, Vec<String>), String> {
+        let mut env = EnvMap::new(vars);
+
+        let addr = env.take("BASERUNNA_ADDR").unwrap_or_else(|| DEFAULT_ADDR.into());
+        let port = addr.rsplit_once(':').map_or("8080", |(_, p)| p);
+        let peer_url = env.take("BASERUNNA_PEER_URL").unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+        let public_url = env.take("BASERUNNA_PUBLIC_URL").unwrap_or_else(|| peer_url.clone());
 
         let mut node = NodeConfig {
             peer_url,
             secure_cookies: public_url.starts_with("https://"),
             public_url,
-            cluster_secret: var(&get, "BASERUNNA_CLUSTER_SECRET"),
-            admin_email: var(&get, "BASERUNNA_ADMIN_EMAIL"),
-            admin_password: var(&get, "BASERUNNA_ADMIN_PASSWORD"),
+            cluster_secret: env.take("BASERUNNA_CLUSTER_SECRET"),
+            admin_email: env.take("BASERUNNA_ADMIN_EMAIL"),
+            admin_password: env.take("BASERUNNA_ADMIN_PASSWORD"),
             ..NodeConfig::default()
         };
-        if let Some(name) = var(&get, "BASERUNNA_NODE_NAME") {
+        if let Some(name) = env.take("BASERUNNA_NODE_NAME") {
             node.name = name;
         }
-        if let Some(s) = var(&get, "BASERUNNA_SIGNUP_POLICY") {
+        if let Some(s) = env.take("BASERUNNA_SIGNUP_POLICY") {
             node.signup = SignupPolicy::parse(&s).ok_or_else(|| format!("invalid BASERUNNA_SIGNUP_POLICY {s:?}"))?;
         }
-        if let Some(v) = parse_opt(&get, "BASERUNNA_PBKDF2_ITERATIONS")? {
+        if let Some(v) = env.parse_opt("BASERUNNA_PBKDF2_ITERATIONS")? {
             node.pbkdf2_iterations = v;
         }
 
         let eng = &mut node.worker.engine;
-        if let Some(mb) = parse_opt::<usize>(&get, "BASERUNNA_CACHE_MB")? {
+        if let Some(mb) = env.parse_opt::<usize>("BASERUNNA_CACHE_MB")? {
             eng.cache_bytes = mb.saturating_mul(MIB as usize);
         }
-        if let Some(mb) = parse_opt::<usize>(&get, "BASERUNNA_DB_MEMORY_MB")? {
+        if let Some(mb) = env.parse_opt::<usize>("BASERUNNA_DB_MEMORY_MB")? {
             eng.memory_bytes = mb.saturating_mul(MIB as usize);
         }
-        if let Some(ms) = parse_opt::<u64>(&get, "BASERUNNA_LEASE_MS")? {
+        if let Some(ms) = env.parse_opt::<u64>("BASERUNNA_LEASE_MS")? {
             eng.lease_ms = ms;
             eng.read_lease_ms = ms.saturating_mul(3);
         }
-        if let Some(ms) = parse_opt::<u64>(&get, "BASERUNNA_PUT_HEDGE_MS")? {
+        if let Some(ms) = env.parse_opt::<u64>("BASERUNNA_PUT_HEDGE_MS")? {
             eng.manifest_put_hedge_ms = ms;
         }
-        if let Some(mb) = parse_opt::<u64>(&get, "BASERUNNA_DB_MAX_MB")? {
+        if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_DB_MAX_MB")? {
             eng.db_max_bytes = mb.saturating_mul(MIB);
         }
 
-        let disk_cache = match var(&get, "BASERUNNA_DISK_CACHE_DIR") {
+        let disk_cache = match env.take("BASERUNNA_DISK_CACHE_DIR") {
             Some(dir) => {
-                let mb = parse_opt::<u64>(&get, "BASERUNNA_DISK_CACHE_MB")?.unwrap_or(DEFAULT_DISK_CACHE_MB);
+                let mb = env.parse_opt::<u64>("BASERUNNA_DISK_CACHE_MB")?.unwrap_or(DEFAULT_DISK_CACHE_MB);
                 Some(DiskCacheConfig { dir: PathBuf::from(dir), max_bytes: mb.saturating_mul(MIB) })
             }
             None => None,
         };
 
         let lim = &mut node.limits;
-        if let Some(rps) = parse_opt::<f64>(&get, "BASERUNNA_USER_RPS")? {
+        if let Some(rps) = env.parse_opt::<f64>("BASERUNNA_USER_RPS")? {
             lim.user = Rate::per_sec(rps);
         }
-        if let Some(rps) = parse_opt::<f64>(&get, "BASERUNNA_API_KEY_RPS")? {
+        if let Some(rps) = env.parse_opt::<f64>("BASERUNNA_API_KEY_RPS")? {
             lim.api_key = Rate::per_sec(rps);
         }
-        if let Some(rps) = parse_opt::<f64>(&get, "BASERUNNA_AUTH_RPS_PER_CLIENT")? {
+        if let Some(rps) = env.parse_opt::<f64>("BASERUNNA_AUTH_RPS_PER_CLIENT")? {
             lim.auth_per_client = Rate { per_sec: rps, burst: lim.auth_per_client.burst };
         }
-        if let Some(rph) = parse_opt::<f64>(&get, "BASERUNNA_SIGNUPS_PER_HOUR_PER_CLIENT")? {
+        if let Some(rph) = env.parse_opt::<f64>("BASERUNNA_SIGNUPS_PER_HOUR_PER_CLIENT")? {
             lim.signup_per_client = Rate::per_hour(rph, lim.signup_per_client.burst);
         }
-        if let Some(hops) = parse_opt(&get, "BASERUNNA_TRUSTED_PROXY_HOPS")? {
+        if let Some(hops) = env.parse_opt("BASERUNNA_TRUSTED_PROXY_HOPS")? {
             lim.trusted_proxy_hops = hops;
         }
-        if let Some(n) = parse_opt(&get, "BASERUNNA_HASH_CONCURRENCY")? {
+        if let Some(n) = env.parse_opt("BASERUNNA_HASH_CONCURRENCY")? {
             lim.hash_concurrency = n;
         }
 
         let mut shutdown = ShutdownConfig::default();
-        if let Some(ms) = parse_opt::<u64>(&get, "BASERUNNA_DRAIN_DELAY_MS")? {
+        if let Some(ms) = env.parse_opt::<u64>("BASERUNNA_DRAIN_DELAY_MS")? {
             shutdown.drain_delay = Duration::from_millis(ms);
         }
-        if let Some(ms) = parse_opt::<u64>(&get, "BASERUNNA_SHUTDOWN_TIMEOUT_MS")? {
+        if let Some(ms) = env.parse_opt::<u64>("BASERUNNA_SHUTDOWN_TIMEOUT_MS")? {
             shutdown.timeout = Duration::from_millis(ms);
         }
 
-        let store_url = var(&get, "BASERUNNA_STORE").unwrap_or_else(|| DEFAULT_STORE_URL.into());
-        let worker_mode = var(&get, "BASERUNNA_WORKER_MODE").unwrap_or_else(|| "in-process".into());
+        let store_url = env.take("BASERUNNA_STORE").unwrap_or_else(|| DEFAULT_STORE_URL.into());
+        let worker_mode = env.take("BASERUNNA_WORKER_MODE").unwrap_or_else(|| "in-process".into());
         match worker_mode.as_str() {
             "in-process" => {}
             "process" => {
@@ -130,18 +138,18 @@ impl ServerConfig {
                     return Err("BASERUNNA_WORKER_MODE=process cannot be used with an in-memory store".into());
                 }
                 let worker_threads =
-                    parse_opt::<usize>(&get, "BASERUNNA_WORKER_THREADS")?.unwrap_or(DEFAULT_WORKER_THREADS).max(1);
+                    env.parse_opt::<usize>("BASERUNNA_WORKER_THREADS")?.unwrap_or(DEFAULT_WORKER_THREADS).max(1);
                 let mut cgroups = CgroupConfig {
-                    root: var(&get, "BASERUNNA_CGROUP_ROOT").map(PathBuf::from),
+                    root: env.take("BASERUNNA_CGROUP_ROOT").map(PathBuf::from),
                     ..CgroupConfig::default()
                 };
-                if let Some(mb) = parse_opt::<u64>(&get, "BASERUNNA_WORKER_MEMORY_MB")? {
+                if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_WORKER_MEMORY_MB")? {
                     cgroups.limits.memory_max_bytes = (mb > 0).then(|| mb.saturating_mul(MIB));
                 }
-                if let Some(pct) = parse_opt::<u32>(&get, "BASERUNNA_WORKER_CPU_PCT")? {
+                if let Some(pct) = env.parse_opt::<u32>("BASERUNNA_WORKER_CPU_PCT")? {
                     cgroups.limits.cpu_max_pct = (pct > 0).then_some(pct);
                 }
-                if let Some(mb) = parse_opt::<u64>(&get, "BASERUNNA_SERVER_RESERVE_MB")? {
+                if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_SERVER_RESERVE_MB")? {
                     cgroups.server_reserve_bytes = mb.saturating_mul(MIB);
                 }
                 node.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
@@ -157,17 +165,18 @@ impl ServerConfig {
             }
         }
 
-        let google_oidc = match (var(&get, "BASERUNNA_GOOGLE_CLIENT_ID"), var(&get, "BASERUNNA_GOOGLE_CLIENT_SECRET")) {
+        let google_oidc = match (env.take("BASERUNNA_GOOGLE_CLIENT_ID"), env.take("BASERUNNA_GOOGLE_CLIENT_SECRET")) {
             (Some(client_id), Some(client_secret)) => Some(GoogleOidcConfig { client_id, client_secret }),
             _ => None,
         };
-        let mail_webhook = var(&get, "BASERUNNA_MAIL_WEBHOOK_URL").map(|url| MailWebhookConfig {
+        let mail_webhook = env.take("BASERUNNA_MAIL_WEBHOOK_URL").map(|url| MailWebhookConfig {
             url,
-            token: var(&get, "BASERUNNA_MAIL_WEBHOOK_TOKEN"),
-            from: var(&get, "BASERUNNA_MAIL_FROM").unwrap_or_else(|| DEFAULT_MAIL_FROM.into()),
+            token: env.take("BASERUNNA_MAIL_WEBHOOK_TOKEN"),
+            from: env.take("BASERUNNA_MAIL_FROM").unwrap_or_else(|| DEFAULT_MAIL_FROM.into()),
         });
 
-        Ok(ServerConfig { addr, store_url, disk_cache, shutdown, google_oidc, mail_webhook, node })
+        let ignored = env.remaining_baserunna_keys();
+        Ok((ServerConfig { addr, store_url, disk_cache, shutdown, google_oidc, mail_webhook, node }, ignored))
     }
 }
 
@@ -247,9 +256,9 @@ pub struct WorkerConfig {
     /// Manifest poll interval while waiting on a change feed.
     pub watch_poll_ms: u64,
     pub engine: EngineConfig,
-    /// Maximum time in milliseconds before a bulk insert buffer flushes.
+    /// Maximum time in milliseconds before the worker flushes a bulk insert buffer.
     pub event_insert_buffer_ms: u64,
-    /// Byte threshold at which a bulk insert buffer flushes.
+    /// Byte threshold at which the worker flushes a bulk insert buffer.
     pub event_insert_buffer_bytes: usize,
     /// Resource limits for an event query.
     pub query_limits: QueryLimits,
@@ -326,7 +335,7 @@ pub struct CgroupConfig {
 
 impl Default for CgroupConfig {
     fn default() -> CgroupConfig {
-        CgroupConfig { root: None, server_reserve_bytes: DEFAULT_SERVER_RESERVE_BYTES, limits: CgroupLimits::default() }
+        CgroupConfig { root: None, server_reserve_bytes: 256 << 20, limits: CgroupLimits::default() }
     }
 }
 
@@ -343,11 +352,7 @@ pub struct CgroupLimits {
 
 impl Default for CgroupLimits {
     fn default() -> CgroupLimits {
-        CgroupLimits {
-            memory_max_bytes: Some(DEFAULT_MEMORY_MAX_BYTES),
-            cpu_max_pct: Some(DEFAULT_CPU_MAX_PCT),
-            cpu_weight: DEFAULT_CPU_WEIGHT,
-        }
+        CgroupLimits { memory_max_bytes: Some(1024 << 20), cpu_max_pct: Some(100), cpu_weight: 100 }
     }
 }
 
@@ -425,7 +430,7 @@ pub struct DiskCacheConfig {
 /// Graceful shutdown timings for the server binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownConfig {
-    /// Delay before stopping connection acceptance so health checks drain first.
+    /// Delay before stopping new connections so health checks can fail first.
     pub drain_delay: Duration,
     /// Grace period for in-flight requests before forced lease release.
     pub timeout: Duration,
@@ -433,7 +438,7 @@ pub struct ShutdownConfig {
 
 impl Default for ShutdownConfig {
     fn default() -> ShutdownConfig {
-        ShutdownConfig { drain_delay: Duration::ZERO, timeout: DEFAULT_SHUTDOWN_TIMEOUT }
+        ShutdownConfig { drain_delay: Duration::ZERO, timeout: Duration::from_secs(20) }
     }
 }
 
@@ -454,42 +459,51 @@ pub struct MailWebhookConfig {
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_ADDR: &str = "0.0.0.0:8080";
-const DEFAULT_PORT: &str = "8080";
 const DEFAULT_STORE_URL: &str = "fs:./data";
 const DEFAULT_DISK_CACHE_MB: u64 = 10_240;
 const DEFAULT_MAIL_FROM: &str = "Baserunna <noreply@localhost>";
 const DEFAULT_WORKER_THREADS: usize = 1;
-const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_MEMORY_MAX_BYTES: u64 = 1024 << 20;
-const DEFAULT_CPU_MAX_PCT: u32 = 100;
-const DEFAULT_CPU_WEIGHT: u32 = 100;
-const DEFAULT_SERVER_RESERVE_BYTES: u64 = 256 << 20;
 
-fn var(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key).filter(|v| !v.is_empty())
-}
+struct EnvMap(BTreeMap<String, String>);
 
-fn parse_opt<T: FromStr>(get: &impl Fn(&str) -> Option<String>, key: &str) -> std::result::Result<Option<T>, String> {
-    match var(get, key) {
-        None => Ok(None),
-        Some(v) => v.parse().map(Some).map_err(|_| format!("invalid value for {key}: {v:?}")),
+impl EnvMap {
+    fn new(vars: impl IntoIterator<Item = (String, String)>) -> EnvMap {
+        EnvMap(vars.into_iter().filter(|(_, v)| !v.is_empty()).collect())
+    }
+
+    fn take(&mut self, key: &str) -> Option<String> {
+        self.0.remove(key)
+    }
+
+    fn parse_opt<T: FromStr>(&mut self, key: &str) -> std::result::Result<Option<T>, String> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(v) => v.parse().map(Some).map_err(|_| format!("invalid value for {key}: {v:?}")),
+        }
+    }
+
+    fn remaining_baserunna_keys(self) -> Vec<String> {
+        self.0
+            .into_keys()
+            .filter(|k| k.starts_with("BASERUNNA_") && k != LOG_LEVEL_ENV && k != LOG_FORMAT_ENV)
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
-    fn load(pairs: &[(&str, &str)]) -> std::result::Result<ServerConfig, String> {
-        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        ServerConfig::from_lookup(|k| map.get(k).cloned(), || Ok(PathBuf::from("/usr/local/bin/baserunna")))
+    fn load(pairs: &[(&str, &str)]) -> std::result::Result<(ServerConfig, Vec<String>), String> {
+        let vars = pairs.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+        ServerConfig::from_vars(vars, || Ok(PathBuf::from("/usr/local/bin/baserunna")))
     }
 
     #[test]
     fn default_env_matches_struct_defaults() {
-        let cfg = load(&[]).unwrap();
+        let (cfg, ignored) = load(&[]).unwrap();
         let def = NodeConfig::default();
+        assert!(ignored.is_empty());
         assert_eq!(cfg.addr, "0.0.0.0:8080");
         assert_eq!(cfg.store_url, "fs:./data");
         assert_eq!(cfg.node.peer_url, "http://127.0.0.1:8080");
@@ -510,7 +524,7 @@ mod tests {
 
     #[test]
     fn parses_process_mode_cgroups_limits_and_services() {
-        let cfg = load(&[
+        let (cfg, ignored) = load(&[
             ("BASERUNNA_ADDR", "127.0.0.1:9090"),
             ("BASERUNNA_PEER_URL", "http://10.0.0.2:9090"),
             ("BASERUNNA_PUBLIC_URL", "https://db.example.com"),
@@ -534,9 +548,12 @@ mod tests {
             ("BASERUNNA_GOOGLE_CLIENT_SECRET", "csec"),
             ("BASERUNNA_MAIL_WEBHOOK_URL", "https://mail.example.com/send"),
             ("BASERUNNA_MAIL_WEBHOOK_TOKEN", "tok"),
+            ("BASERUNNA_LOG_LEVEL", "warn"),
+            ("BASERUNNA_LOG_FORMAT", "text"),
         ])
         .unwrap();
 
+        assert!(ignored.is_empty());
         assert_eq!(cfg.addr, "127.0.0.1:9090");
         assert_eq!(cfg.node.name, "edge");
         assert_eq!(cfg.node.peer_url, "http://10.0.0.2:9090");
@@ -567,6 +584,18 @@ mod tests {
                 from: DEFAULT_MAIL_FROM.into(),
             })
         );
+    }
+
+    #[test]
+    fn reports_unrecognized_and_unused_baserunna_vars() {
+        let (_, ignored) = load(&[
+            ("BASERUNNA_SIGNUP", "closed"),
+            ("BASERUNNA_WORKER_MEMORY_MB", "512"),
+            ("BASERUNNA_LOG_LEVEL", "warn"),
+            ("AWS_REGION", "us-east-1"),
+        ])
+        .unwrap();
+        assert_eq!(ignored, vec!["BASERUNNA_SIGNUP", "BASERUNNA_WORKER_MEMORY_MB"]);
     }
 
     #[test]

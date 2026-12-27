@@ -59,7 +59,7 @@ fn process_cfg(name: &str, addr: &str, store_dir: &Path, lease_ms: u64) -> NodeC
     cfg.worker.engine.read_lease_ms = cfg.worker.engine.read_lease_ms.max(lease_ms);
     cfg.worker.engine.commit_timeout_ms = 5_000;
     cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-        worker_bin: worker_bin(),
+        worker_bin: Some(worker_bin()),
         store_url: format!("fs:{}", store_dir.display()),
         disk_cache: None,
         worker_threads: 1,

@@ -36,9 +36,7 @@ impl ServerConfig {
     ///
     /// Logs a warning for each unrecognized or unused non-empty `BASERUNNA_*` variable.
     pub fn from_env() -> std::result::Result<ServerConfig, String> {
-        let (cfg, ignored) = ServerConfig::from_vars(std::env::vars(), || {
-            std::env::current_exe().map_err(|e| format!("cannot locate baserunna binary: {e}"))
-        })?;
+        let (cfg, ignored) = ServerConfig::from_vars(std::env::vars())?;
         for key in ignored {
             baserunna_util::warn!("ignoring unrecognized or unused environment variable {key}");
         }
@@ -47,7 +45,6 @@ impl ServerConfig {
 
     fn from_vars(
         vars: impl IntoIterator<Item = (String, String)>,
-        worker_bin: impl FnOnce() -> std::result::Result<PathBuf, String>,
     ) -> std::result::Result<(ServerConfig, Vec<String>), String> {
         let mut env = EnvMap::new(vars);
 
@@ -153,7 +150,7 @@ impl ServerConfig {
                     cgroups.server_reserve_bytes = mb.saturating_mul(MIB);
                 }
                 node.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-                    worker_bin: worker_bin()?,
+                    worker_bin: None,
                     store_url: store_url.clone(),
                     disk_cache: disk_cache.clone(),
                     worker_threads,
@@ -310,8 +307,8 @@ pub enum WorkerMode {
 /// Configuration for running owner workers in separate OS processes.
 #[derive(Clone, Debug)]
 pub struct ProcessWorkerConfig {
-    /// Path to the `baserunna` binary, invoked as `<worker_bin> worker`.
-    pub worker_bin: PathBuf,
+    /// Path to the `baserunna` binary, or `None` to use the current executable.
+    pub worker_bin: Option<PathBuf>,
     /// Object store URL opened by each worker.
     pub store_url: String,
     /// Root directory and per-owner byte limit for the local disk cache.
@@ -495,8 +492,7 @@ mod tests {
     use super::*;
 
     fn load(pairs: &[(&str, &str)]) -> std::result::Result<(ServerConfig, Vec<String>), String> {
-        let vars = pairs.iter().map(|(k, v)| ((*k).into(), (*v).into()));
-        ServerConfig::from_vars(vars, || Ok(PathBuf::from("/usr/local/bin/baserunna")))
+        ServerConfig::from_vars(pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())))
     }
 
     #[test]

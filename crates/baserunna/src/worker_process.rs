@@ -252,6 +252,7 @@ impl RunningWorker {
 }
 
 struct ProcessBackend {
+    worker_bin: PathBuf,
     cfg: ProcessWorkerConfig,
     runtime_dir: PathBuf,
     client: UnixHttpClient,
@@ -297,10 +298,16 @@ impl WorkerPool {
         let backend = match mode {
             WorkerMode::InProcess => WorkerBackend::InProcess { host_router: Arc::new(Mutex::new(None)) },
             WorkerMode::Process(cfg) => {
+                let worker_bin = match &cfg.worker_bin {
+                    Some(path) => path.clone(),
+                    None => std::env::current_exe()
+                        .map_err(|e| Error::internal(format!("cannot locate baserunna binary: {e}")))?,
+                };
                 let cgroups = CgroupManager::init(&cfg.cgroups)?;
                 let runtime_dir = create_runtime_dir(env)?;
                 let client = UnixHttpClient::new(runtime_dir.clone());
                 WorkerBackend::Process(ProcessBackend {
+                    worker_bin,
                     cfg,
                     runtime_dir,
                     client,
@@ -774,15 +781,14 @@ async fn spawn_child(
     start_cfg: &WorkerStartConfig,
     cgroup: Option<&OwnerCgroup>,
 ) -> std::result::Result<(Child, ChildStdin), TransportError> {
-    let mut cmd = Command::new(&p.cfg.worker_bin);
+    let mut cmd = Command::new(&p.worker_bin);
     cmd.arg("worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(should_strip_worker_env) {
             cmd.env_remove(key);
         }
     }
-    let mut child =
-        cmd.spawn().map_err(|e| undelivered(format!("spawn worker {}: {e}", p.cfg.worker_bin.display())))?;
+    let mut child = cmd.spawn().map_err(|e| undelivered(format!("spawn worker {}: {e}", p.worker_bin.display())))?;
     let init = async {
         if let Some(cg) = cgroup {
             let pid = child.id().ok_or_else(|| "worker exited before cgroup attachment".to_string())?;

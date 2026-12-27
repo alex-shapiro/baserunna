@@ -162,7 +162,7 @@ async fn bench(threads: usize) {
         env("BENCH_TAIL_KB", cfg.worker.engine.tail_max_bytes as u64 / 1024) as usize * 1024;
     if use_process {
         cfg.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-            worker_bin: find_worker_bin(),
+            worker_bin: Some(find_worker_bin()),
             store_url: format!("fs:{}", temp_dir.as_ref().unwrap().display()),
             disk_cache: None,
             worker_threads,

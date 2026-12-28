@@ -194,8 +194,17 @@ fn undelivered(message: impl Into<String>) -> TransportError {
 }
 
 enum WorkerHandle {
-    InProcess { worker: Arc<Worker>, router: Mutex<Option<axum::Router>> },
-    Process { authority: http::uri::Authority, pid: u32, stdin: Mutex<Option<ChildStdin>>, cgroup: Option<OwnerCgroup> },
+    InProcess {
+        worker: Arc<Worker>,
+        router: Mutex<Option<axum::Router>>,
+    },
+    Process {
+        client: UnixHttpClient,
+        authority: http::uri::Authority,
+        pid: u32,
+        stdin: Mutex<Option<ChildStdin>>,
+        cgroup: Option<OwnerCgroup>,
+    },
 }
 
 struct RunningWorker {
@@ -261,14 +270,10 @@ impl RunningWorker {
         }
     }
 
-    async fn send(
-        &self,
-        backend: &WorkerBackend,
-        mut req: Request<Body>,
-    ) -> std::result::Result<Response<Body>, TransportError> {
+    async fn send(&self, mut req: Request<Body>) -> std::result::Result<Response<Body>, TransportError> {
         req.extensions_mut().clear();
-        match (&self.handle, backend) {
-            (WorkerHandle::InProcess { router, .. }, _) => {
+        match &self.handle {
+            WorkerHandle::InProcess { router, .. } => {
                 let router = router.lock().clone().ok_or_else(|| undelivered("worker is stopped"))?;
                 match router.oneshot(req).await {
                     Ok(mut resp) => {
@@ -278,38 +283,35 @@ impl RunningWorker {
                     Err(e) => match e {},
                 }
             }
-            (WorkerHandle::Process { authority, .. }, WorkerBackend::Process(p)) => p.client.call(authority, req).await,
-            (WorkerHandle::Process { .. }, WorkerBackend::InProcess { .. }) => {
-                Err(undelivered("worker backend mismatch"))
-            }
+            WorkerHandle::Process { client, authority, .. } => client.call(authority, req).await,
         }
     }
 }
 
 /// Counts an in-flight request or open response stream against a [`RunningWorker`].
-struct ActiveWorker {
+struct WorkerGuard {
     worker: Arc<RunningWorker>,
 }
 
-impl ActiveWorker {
-    fn acquire(worker: Arc<RunningWorker>) -> ActiveWorker {
+impl WorkerGuard {
+    fn acquire(worker: Arc<RunningWorker>) -> WorkerGuard {
         worker.active_requests.fetch_add(1, Ordering::SeqCst);
         worker.touch();
-        ActiveWorker { worker }
+        WorkerGuard { worker }
     }
 }
 
-impl Drop for ActiveWorker {
+impl Drop for WorkerGuard {
     fn drop(&mut self) {
         self.worker.touch();
         self.worker.active_requests.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Keeps an [`ActiveWorker`] guard alive until a streaming response body ends or is dropped.
+/// Keeps a [`WorkerGuard`] alive until a streaming response body ends or is dropped.
 struct TrackedBody {
     inner: Body,
-    _active: ActiveWorker,
+    _guard: WorkerGuard,
 }
 
 impl http_body::Body for TrackedBody {
@@ -481,10 +483,10 @@ impl WorkerPool {
         self.running.lock().values().filter(|w| !w.stopped.is_set()).filter_map(|w| w.in_process()).collect()
     }
 
-    fn acquire_active(&self, owner_id: &str) -> Option<ActiveWorker> {
+    fn acquire_worker(&self, owner_id: &str) -> Option<WorkerGuard> {
         let g = self.running.lock();
         let worker = g.get(owner_id).filter(|w| w.is_available())?;
-        Some(ActiveWorker::acquire(worker.clone()))
+        Some(WorkerGuard::acquire(worker.clone()))
     }
 
     fn start_lock(&self, owner_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -506,14 +508,14 @@ impl WorkerPool {
 
     async fn send_to(
         &self,
-        active: ActiveWorker,
+        guard: WorkerGuard,
         req: Request<Body>,
     ) -> std::result::Result<Response<Body>, TransportError> {
-        match active.worker.send(&self.backend, req).await {
-            Ok(resp) => Ok(resp.map(|inner| Body::new(TrackedBody { inner, _active: active }))),
+        match guard.worker.send(req).await {
+            Ok(resp) => Ok(resp.map(|inner| Body::new(TrackedBody { inner, _guard: guard }))),
             Err(te) => {
                 if !te.maybe_delivered {
-                    self.mark_dead(&active.worker.owner_id, &active.worker);
+                    self.mark_dead(&guard.worker.owner_id, &guard.worker);
                 }
                 Err(te)
             }
@@ -521,8 +523,8 @@ impl WorkerPool {
     }
 
     async fn rpc_json<T: DeserializeOwned>(self: &Arc<Self>, owner_id: &str, req: Request<Body>) -> Result<T> {
-        let active = self.ensure_active(owner_id).await.map_err(|e| Error::unavailable(e.message))?;
-        let resp = self.send_to(active, req).await.map_err(|e| Error::unavailable(e.message))?;
+        let guard = self.ensure_worker(owner_id).await.map_err(|e| Error::unavailable(e.message))?;
+        let resp = self.send_to(guard, req).await.map_err(|e| Error::unavailable(e.message))?;
         read_json_body::<T>(resp).await?.1
     }
 
@@ -532,14 +534,14 @@ impl WorkerPool {
         owner_id: &str,
         req: Request<Body>,
     ) -> BoxFut<'static, std::result::Result<Response<Body>, TransportError>> {
-        let target = self.acquire_active(owner_id).ok_or_else(|| owner_id.to_string());
+        let target = self.acquire_worker(owner_id).ok_or_else(|| owner_id.to_string());
         let pool = self.clone();
         Box::pin(async move {
-            let active = match target {
-                Ok(a) => a,
-                Err(owner) => pool.ensure_active(&owner).await?,
+            let guard = match target {
+                Ok(g) => g,
+                Err(owner) => pool.ensure_worker(&owner).await?,
             };
-            pool.send_to(active, req).await
+            pool.send_to(guard, req).await
         })
     }
 
@@ -549,17 +551,17 @@ impl WorkerPool {
         owner_id: &str,
         req: Request<Body>,
     ) -> Option<std::result::Result<Response<Body>, TransportError>> {
-        let active = self.acquire_active(owner_id)?;
-        Some(self.send_to(active, req).await)
+        let guard = self.acquire_worker(owner_id)?;
+        Some(self.send_to(guard, req).await)
     }
 
-    fn ensure_in_process(&self, owner_id: &str) -> std::result::Result<ActiveWorker, TransportError> {
+    fn ensure_in_process(&self, owner_id: &str) -> std::result::Result<WorkerGuard, TransportError> {
         let WorkerBackend::InProcess { host_router } = &self.backend else {
             return Err(undelivered("worker backend mismatch"));
         };
         let mut g = self.running.lock();
         if let Some(w) = g.get(owner_id).filter(|w| w.is_available()) {
-            return Ok(ActiveWorker::acquire(w.clone()));
+            return Ok(WorkerGuard::acquire(w.clone()));
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(undelivered("node is shutting down"));
@@ -567,20 +569,20 @@ impl WorkerPool {
         let node = self.node.upgrade().ok_or_else(|| undelivered("node is stopped"))?;
         let worker = spawn_in_process(&node, owner_id, host_router.clone());
         g.insert(owner_id.to_string(), worker.clone());
-        Ok(ActiveWorker::acquire(worker))
+        Ok(WorkerGuard::acquire(worker))
     }
 
-    async fn ensure_active(self: &Arc<Self>, owner_id: &str) -> std::result::Result<ActiveWorker, TransportError> {
-        if let Some(a) = self.acquire_active(owner_id) {
-            return Ok(a);
+    async fn ensure_worker(self: &Arc<Self>, owner_id: &str) -> std::result::Result<WorkerGuard, TransportError> {
+        if let Some(g) = self.acquire_worker(owner_id) {
+            return Ok(g);
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(undelivered("node is shutting down"));
         }
         let lock = self.start_lock(owner_id);
         let _guard = lock.lock().await;
-        if let Some(a) = self.acquire_active(owner_id) {
-            return Ok(a);
+        if let Some(g) = self.acquire_worker(owner_id) {
+            return Ok(g);
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(undelivered("node is shutting down"));
@@ -595,7 +597,7 @@ impl WorkerPool {
         self: &Arc<Self>,
         p: &ProcessBackend,
         owner_id: &str,
-    ) -> std::result::Result<ActiveWorker, TransportError> {
+    ) -> std::result::Result<WorkerGuard, TransportError> {
         let node = self.node.upgrade().ok_or_else(|| undelivered("node is stopped"))?;
         let suffix = node.env.random_hex(WORKER_SUFFIX_BYTES);
         let sock_stem = format!("w-{suffix}");
@@ -611,16 +613,16 @@ impl WorkerPool {
         let pid = child.id().unwrap_or(0);
         let worker = Arc::new(RunningWorker::new(
             owner_id.to_string(),
-            WorkerHandle::Process { authority, pid, stdin: Mutex::new(Some(stdin)), cgroup },
+            WorkerHandle::Process { client: p.client.clone(), authority, pid, stdin: Mutex::new(Some(stdin)), cgroup },
         ));
         let registered = {
             let mut g = self.running.lock();
             (!self.stopping.load(Ordering::SeqCst)).then(|| {
                 g.insert(owner_id.to_string(), worker.clone());
-                (ActiveWorker::acquire(worker.clone()), node.draining(), node.engine.shared.waits_ended())
+                (WorkerGuard::acquire(worker.clone()), node.draining(), node.engine.shared.waits_ended())
             })
         };
-        let Some((active, post_draining, post_waits_ended)) = registered else {
+        let Some((guard, post_draining, post_waits_ended)) = registered else {
             worker.terminate();
             let _ = child.kill().await;
             let _ = std::fs::remove_file(&socket_path);
@@ -638,10 +640,10 @@ impl WorkerPool {
                 shutdown_per_db_ms: None,
             };
             if let Ok(req) = json_post(ROUTE_WORKER_CONTROL, &ctrl) {
-                let _ = tokio::time::timeout(WORKER_CONTROL_TIMEOUT, worker.send(&self.backend, req)).await;
+                let _ = tokio::time::timeout(WORKER_CONTROL_TIMEOUT, worker.send(req)).await;
             }
         }
-        Ok(active)
+        Ok(guard)
     }
 
     fn spawn_reaper(self: &Arc<Self>, mut child: Child, tracked: Arc<RunningWorker>, socket_path: PathBuf, pid: u32) {
@@ -681,14 +683,14 @@ impl WorkerPool {
         if !allow_query {
             return None;
         }
-        let active =
-            if open_if_cold { self.ensure_active(owner_id).await.ok()? } else { self.acquire_active(owner_id)? };
+        let guard =
+            if open_if_cold { self.ensure_worker(owner_id).await.ok()? } else { self.acquire_worker(owner_id)? };
         let path = match open_if_cold {
             true => format!("/internal/v1/worker/lease/{db_id}?open=1"),
             false => format!("/internal/v1/worker/lease/{db_id}"),
         };
         let req = Request::get(&path).body(Body::empty()).ok()?;
-        let resp = self.send_to(active, req).await.ok()?;
+        let resp = self.send_to(guard, req).await.ok()?;
         let reply = read_json_body::<LeaseReply>(resp).await.ok()?.1.ok()?;
         self.lease_cache.store(
             db_id.to_string(),
@@ -720,11 +722,11 @@ impl WorkerPool {
 
     /// Marks the manifest for `db_id` deleted and drops its handle in the worker for `owner_id`.
     pub(crate) async fn mark_db_deleted(self: &Arc<Self>, owner_id: &str, db_id: &str) -> Result<()> {
-        let active = self.ensure_active(owner_id).await.map_err(|e| Error::unavailable(e.message))?;
+        let guard = self.ensure_worker(owner_id).await.map_err(|e| Error::unavailable(e.message))?;
         let req = Request::post(format!("/internal/v1/worker/mark-deleted/{db_id}"))
             .body(Body::empty())
             .map_err(|e| Error::internal(e.to_string()))?;
-        let resp = self.send_to(active, req).await.map_err(|e| Error::unavailable(e.message))?;
+        let resp = self.send_to(guard, req).await.map_err(|e| Error::unavailable(e.message))?;
         if !resp.status().is_success() {
             let _ = read_json_body::<Json>(resp).await?.1?;
         }
@@ -783,7 +785,7 @@ impl WorkerPool {
         };
         let reply = match json_post(ROUTE_WORKER_CONTROL, &ctrl) {
             Ok(req) => tokio::time::timeout(rpc_timeout, async {
-                let resp = worker.send(&self.backend, req).await.ok()?;
+                let resp = worker.send(req).await.ok()?;
                 read_json_body::<ShutdownReply>(resp).await.ok()?.1.ok()
             })
             .await
@@ -820,15 +822,13 @@ impl WorkerPool {
         if workers.is_empty() {
             return;
         }
-        let pool = self.clone();
         self.env.spawn(async move {
             let ctrl = WorkerControlRequest { draining, end_waits, only_if_idle: false, shutdown_per_db_ms: None };
             let futs = workers.into_iter().map(|w| {
-                let pool = pool.clone();
                 let req = json_post(ROUTE_WORKER_CONTROL, &ctrl);
                 async move {
                     if let Ok(req) = req {
-                        let _ = tokio::time::timeout(WORKER_CONTROL_TIMEOUT, w.send(&pool.backend, req)).await;
+                        let _ = tokio::time::timeout(WORKER_CONTROL_TIMEOUT, w.send(req)).await;
                     }
                 }
             });
@@ -851,13 +851,12 @@ impl WorkerPool {
             shutdown_per_db_ms: Some(per_db.as_millis() as u64),
         };
         let futs = workers.iter().map(|w| {
-            let pool = self.clone();
             let w = w.clone();
             let req = json_post(ROUTE_WORKER_CONTROL, &ctrl);
             async move {
                 let released = match req {
                     Ok(req) => tokio::time::timeout(timeout, async {
-                        let resp = w.send(&pool.backend, req).await.ok()?;
+                        let resp = w.send(req).await.ok()?;
                         read_json_body::<ShutdownReply>(resp).await.ok()?.1.ok().map(|r| r.released)
                     })
                     .await

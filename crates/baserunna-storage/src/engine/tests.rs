@@ -1923,7 +1923,7 @@ fn handles_are_shared_until_idle_and_gone_after_purge() {
 
         // Once the lease is past every peer's expiry bound, release_lease skips the PUT and evict_idle drops the handle.
         let cfg = &eng.shared.cfg;
-        let lease_expiry_ms = 2 * cfg.lease_ms + cfg.lease_margin_ms + cfg.clock_sync_max_error_ms + 1_000;
+        let lease_expiry_ms = 2 * cfg.lease_ms + cfg.lease_margin_ms + 2 * cfg.clock_sync_max_error_ms + 1_000;
         tokio::time::sleep(Duration::from_millis(lease_expiry_ms)).await;
         let puts_before = store.manifest_puts.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!weak.upgrade().unwrap().release_lease().await.unwrap());

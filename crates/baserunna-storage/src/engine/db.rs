@@ -438,24 +438,30 @@ impl Db {
         expired
     }
 
-    fn own_lease_expired_for_peers(&self, st: &State, m: &Manifest, l: &Lease) -> bool {
-        let Some(own) = st.own_lease.filter(|o| o.write_seq == m.write_seq) else {
-            return false;
-        };
-        let bound_ms = self.shared.store.time_precision_ms()
+    fn peer_lease_expiry_bound_ms(&self, l: &Lease) -> u64 {
+        self.shared.store.time_precision_ms()
             + 2 * l.ms
             + self.shared.cfg.lease_margin_ms
-            + self.shared.cfg.clock_sync_max_error_ms;
-        own.written_at.elapsed() > Duration::from_millis(bound_ms)
+            + 2 * self.shared.cfg.clock_sync_max_error_ms
+    }
+
+    fn lease_expired_for_all_peers(&self, st: &State, v: &Version, l: &Lease) -> bool {
+        let bound_ms = self.peer_lease_expiry_bound_ms(l);
+        if let (Some(last_modified_ms), Some(now_ms)) = (v.stored_ms, self.shared.store_earliest_now_ms())
+            && now_ms > last_modified_ms + bound_ms
+        {
+            return true;
+        }
+        st.own_lease
+            .filter(|o| o.write_seq == v.m.write_seq)
+            .is_some_and(|o| o.written_at.elapsed() > Duration::from_millis(bound_ms))
     }
 
     fn lease_may_block_peers(&self, st: &State) -> bool {
         let in_manifest = st.current.as_ref().is_some_and(|c| {
-            c.m.lease.as_ref().is_some_and(|l| {
-                l.node == self.shared.node_id
-                    && !self.lease_expired_on_store(c, l)
-                    && !self.own_lease_expired_for_peers(st, &c.m, l)
-            })
+            c.m.lease
+                .as_ref()
+                .is_some_and(|l| l.node == self.shared.node_id && !self.lease_expired_for_all_peers(st, c, l))
         });
         in_manifest || st.own_lease.is_some_and(|o| o.valid_until > Instant::now())
     }

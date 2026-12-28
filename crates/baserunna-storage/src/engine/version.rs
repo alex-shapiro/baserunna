@@ -13,14 +13,21 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
+/// Upper bound on the time the object store wrote a manifest, used to test lease expiry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ManifestWriteTime {
+    /// Object-store `last_modified_ms` timestamp returned by `GET`.
+    StoreMs(u64),
+    /// Local monotonic instant recorded after this node's `PUT` succeeded.
+    LocalPut(tokio::time::Instant),
+}
+
 /// An immutable, consistent view of a database at `m.version`.
 pub struct Version {
     pub m: Manifest,
     pub etag: String,
-    /// Object-store `last_modified` timestamp (in ms) when this manifest was loaded from storage.
-    pub stored_ms: Option<u64>,
-    /// Monotonic instant at which this node wrote this manifest.
-    pub written_at: Option<tokio::time::Instant>,
+    /// Upper bound on the time the object store wrote this manifest.
+    pub(crate) write_time: Option<ManifestWriteTime>,
     pub(crate) shared: Arc<Shared>,
     /// `m.range_deletes`, indexed for lookups.
     deletes: Arc<RangeDeletes>,
@@ -824,7 +831,7 @@ impl Version {
             true => super::memory::Charge::default(),
             false => super::memory::Charge::new(&shared.memory, bytes),
         };
-        Version { m, etag, stored_ms: None, written_at: None, shared, deletes, expiring, charge }
+        Version { m, etag, write_time: None, shared, deletes, expiring, charge }
     }
 
     pub fn version(&self) -> Seq {

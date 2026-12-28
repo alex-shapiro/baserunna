@@ -13,7 +13,7 @@ use super::types::{
     ABORT_RECORD, CommitRecord, Entry, Seq, Value, commit_key, decode_commit_record, encode_commit_record,
     is_commit_key,
 };
-use super::version::{KeyRange, LevelsMissing, Snapshot, Version};
+use super::version::{KeyRange, LevelsMissing, ManifestWriteTime, Snapshot, Version};
 use super::{Shared, blob_prefix, levels_key, manifest_key, seg_key};
 use crate::store::{GetOpts, PutMode, StoreError};
 use crate::timing::{self, StoreOp, Tally};
@@ -414,7 +414,9 @@ impl Db {
     }
 
     fn lease_expired_on_store(&self, v: &Version, l: &Lease) -> bool {
-        let (Some(last_modified_ms), Some(now_ms)) = (v.stored_ms, self.shared.store_earliest_now_ms()) else {
+        let (Some(ManifestWriteTime::StoreMs(last_modified_ms)), Some(now_ms)) =
+            (v.write_time, self.shared.store_earliest_now_ms())
+        else {
             return false;
         };
         let precision_ms = self.shared.store.time_precision_ms();
@@ -434,12 +436,13 @@ impl Db {
 
     fn lease_expired_for_all_peers(&self, v: &Version, l: &Lease) -> bool {
         let bound_ms = self.peer_lease_expiry_bound_ms(l);
-        if let (Some(last_modified_ms), Some(now_ms)) = (v.stored_ms, self.shared.store_earliest_now_ms())
-            && now_ms > last_modified_ms + bound_ms
-        {
-            return true;
+        match v.write_time {
+            Some(ManifestWriteTime::StoreMs(last_modified_ms)) => {
+                self.shared.store_earliest_now_ms().is_some_and(|now_ms| now_ms > last_modified_ms + bound_ms)
+            }
+            Some(ManifestWriteTime::LocalPut(t)) => t.elapsed() > Duration::from_millis(bound_ms),
+            None => false,
         }
-        v.written_at.is_some_and(|t| t.elapsed() > Duration::from_millis(bound_ms))
     }
 
     fn lease_may_block_peers(&self, st: &State) -> bool {
@@ -619,7 +622,7 @@ impl Db {
                         }
                     };
                     let mut v = Version::new(m, g.etag, self.shared.clone());
-                    v.stored_ms = Some(g.last_modified_ms);
+                    v.write_time = Some(ManifestWriteTime::StoreMs(g.last_modified_ms));
                     let v = Arc::new(v);
                     return Ok((self.install(v, started), started));
                 }
@@ -1192,7 +1195,7 @@ impl Db {
                     }
                     self.shared.env.crash_point().await;
                     let mut v = Version::new(m, etag, self.shared.clone());
-                    v.written_at = Some(written_at);
+                    v.write_time = Some(ManifestWriteTime::LocalPut(written_at));
                     let v = self.install(Arc::new(v), started);
                     self.write_finished();
                     self.shared.env.trace(|| {

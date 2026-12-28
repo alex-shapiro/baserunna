@@ -85,7 +85,7 @@ store request rate is the last unisolated tenant resource.
 SPEC §1 requires a harness outside the simulator to verify kernel resource
 limits.
 
-- [ ] **Merge and adapt the isolation harness from branch `iso/m0-harness`.**
+- [ ] **Adapt the isolation harness from branch `iso/m0-harness`.**
       Run attacker-versus-victim workloads against Linux cgroup v2 limits. A
       workload passes if it meets all five conditions:
   - The node continues to run.

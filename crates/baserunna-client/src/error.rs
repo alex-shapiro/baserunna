@@ -74,9 +74,11 @@ impl Error {
         let may_repeat = idempotent || self.outcome() == Outcome::NotApplied;
         match self {
             Error::Api { error, .. } => match error.code {
-                ErrorCode::Conflict | ErrorCode::RateLimited | ErrorCode::Unavailable | ErrorCode::Internal => {
-                    may_repeat
-                }
+                ErrorCode::RequestTimeout
+                | ErrorCode::Conflict
+                | ErrorCode::RateLimited
+                | ErrorCode::Unavailable
+                | ErrorCode::Internal => may_repeat,
                 _ => false,
             },
             Error::Foreign { status, .. } => matches!(status, 200..=299 | 407 | 408 | 429 | 500..) && may_repeat,

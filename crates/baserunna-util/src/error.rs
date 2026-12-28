@@ -15,6 +15,8 @@ pub enum Error {
     /// Resource not found, with the missing resource kind.
     Missing(baserunna_api::Missing, String),
     TxnNotFound(String),
+    /// The client stopped sending the request body before the server finished reading it.
+    RequestTimeout(String),
     /// Optimistic concurrency conflict; retrying the transaction may succeed.
     Conflict(String),
     AlreadyExists(String),
@@ -111,6 +113,7 @@ impl Error {
             Error::PermissionDenied(_) => ErrorCode::PermissionDenied,
             Error::NotFound(_) | Error::Missing(..) => ErrorCode::NotFound,
             Error::TxnNotFound(_) => ErrorCode::TxnNotFound,
+            Error::RequestTimeout(_) => ErrorCode::RequestTimeout,
             Error::Conflict(_) => ErrorCode::Conflict,
             Error::AlreadyExists(_) => ErrorCode::AlreadyExists,
             Error::Aborted(_) => ErrorCode::Aborted,
@@ -130,6 +133,7 @@ impl Error {
             Error::Unauthenticated(_) => 401,
             Error::PermissionDenied(_) => 403,
             Error::NotFound(_) | Error::Missing(..) | Error::TxnNotFound(_) => 404,
+            Error::RequestTimeout(_) => 408,
             Error::Conflict(_) | Error::AlreadyExists(_) | Error::Aborted(_) => 409,
             Error::PreconditionFailed { .. } => 412,
             Error::TooLarge(_) => 413,
@@ -149,7 +153,8 @@ impl Error {
     pub fn retryable(&self) -> bool {
         matches!(
             self,
-            Error::Conflict(_)
+            Error::RequestTimeout(_)
+                | Error::Conflict(_)
                 | Error::TxnNotFound(_)
                 | Error::NotOwner { .. }
                 | Error::Unavailable { .. }
@@ -165,6 +170,7 @@ impl Error {
             | Error::PermissionDenied(m)
             | Error::NotFound(m)
             | Error::TxnNotFound(m)
+            | Error::RequestTimeout(m)
             | Error::Conflict(m)
             | Error::AlreadyExists(m)
             | Error::Aborted(m)

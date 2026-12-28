@@ -229,7 +229,11 @@ async fn a_write_without_an_idempotency_key_is_not_sent_twice_after_an_unknown_o
         c.db("s").txn(&put(), Some("key")).await.unwrap_err();
         assert_eq!(sent(&s), 4, "{r:?}: a write with a key is retried");
     }
-    for r in [Err(TransportError::NotSent("unreachable".into())), resp(407, &[], "<html>Proxy</html>")] {
+    for r in [
+        Err(TransportError::NotSent("unreachable".into())),
+        resp(407, &[], "<html>Proxy</html>"),
+        api_err(408, "request_timeout", "null"),
+    ] {
         let (c, s) = script(vec![r.clone()]);
         c.db("s").txn(&put(), None).await.unwrap_err();
         assert_eq!(sent(&s), 4, "{r:?}: a request that was not applied is retried");

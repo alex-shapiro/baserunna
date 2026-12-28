@@ -192,27 +192,101 @@ impl http_body::Body for TrackedBody {
     }
 }
 
-/// Request body wrapper that pauses the request [`Deadline`] while waiting for client data.
-pub struct DeadlinePausingBody {
-    inner: Body,
-    deadline: Deadline,
-}
+/// Client-wait budget before a stalled request body times out.
+pub const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum transfer rate that refills the client-wait budget for large streaming uploads.
+pub const BODY_READ_MIN_BYTES_PER_SEC: u64 = 4 * 1024;
 
-impl DeadlinePausingBody {
-    pub fn new(inner: Body, deadline: Deadline) -> DeadlinePausingBody {
-        DeadlinePausingBody { inner, deadline }
+#[derive(Debug)]
+struct BodyReadTimeout;
+
+impl std::fmt::Display for BodyReadTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body read timed out")
     }
 }
 
-impl http_body::Body for DeadlinePausingBody {
+impl std::error::Error for BodyReadTimeout {}
+
+fn credit_for_bytes(len: usize, min_bytes_per_sec: u64) -> Duration {
+    let nanos = (len as u128).saturating_mul(1_000_000_000) / min_bytes_per_sec.max(1) as u128;
+    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+}
+
+/// Request body wrapper that pauses the request [`Deadline`] while waiting for client data and
+/// fails the stream if client reads stall or fall below the minimum transfer rate.
+pub struct TimedRequestBody {
+    inner: Body,
+    deadline: Deadline,
+    max_budget: Duration,
+    min_bytes_per_sec: u64,
+    budget: Duration,
+    wait_started: Option<Instant>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TimedRequestBody {
+    pub fn new(
+        inner: Body,
+        deadline: Deadline,
+        max_budget: Duration,
+        min_bytes_per_sec: u64,
+        timed_out: Arc<std::sync::atomic::AtomicBool>,
+    ) -> TimedRequestBody {
+        TimedRequestBody {
+            inner,
+            deadline,
+            max_budget,
+            min_bytes_per_sec,
+            budget: max_budget,
+            wait_started: None,
+            sleep: None,
+            timed_out,
+        }
+    }
+}
+
+impl http_body::Body for TimedRequestBody {
     type Data = Bytes;
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        use std::sync::atomic::Ordering;
+        if self.timed_out.load(Ordering::SeqCst) {
+            return Poll::Ready(None);
+        }
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        match polled {
-            Poll::Pending => self.deadline.pause(),
-            Poll::Ready(_) => self.deadline.resume(),
+        match &polled {
+            Poll::Pending => {
+                self.deadline.pause();
+                let now = Instant::now();
+                let wait_started = *self.wait_started.get_or_insert(now);
+                let budget = self.budget;
+                let sleep = self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wait_started + budget)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.budget = Duration::ZERO;
+                    self.wait_started = None;
+                    self.sleep = None;
+                    self.timed_out.store(true, Ordering::SeqCst);
+                    self.deadline.resume();
+                    return Poll::Ready(Some(Err(axum::Error::new(BodyReadTimeout))));
+                }
+            }
+            Poll::Ready(other) => {
+                self.deadline.resume();
+                if let Some(started) = self.wait_started.take() {
+                    self.sleep = None;
+                    self.budget = self.budget.saturating_sub(started.elapsed());
+                }
+                if let Some(Ok(frame)) = other
+                    && let Some(data) = frame.data_ref()
+                    && !data.is_empty()
+                {
+                    let credit = credit_for_bytes(data.len(), self.min_bytes_per_sec);
+                    self.budget = self.budget.saturating_add(credit).min(self.max_budget);
+                }
+            }
         }
         polled
     }
@@ -226,7 +300,7 @@ impl http_body::Body for DeadlinePausingBody {
     }
 }
 
-impl Drop for DeadlinePausingBody {
+impl Drop for TimedRequestBody {
     fn drop(&mut self) {
         self.deadline.resume();
     }

@@ -41,7 +41,7 @@ Workstreams are ordered by risk to the node. Each bullet is an independent PR.
 The server process runs outside the `tenants` cgroup. Any unbounded memory or
 socket use in the server process can crash the node for all tenants.
 
-- [ ] **Time out stalled request bodies.** Enforce a read timeout while
+- [x] **Time out stalled request bodies.** Enforce a read timeout while
       receiving request bodies so a stalled client cannot hold a server socket
       and buffer open indefinitely. Deletes the matching `TODO.md` blocker.
 - [ ] **Add listener and Hyper limits in `main.rs`.** Cap concurrent

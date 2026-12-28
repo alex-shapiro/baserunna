@@ -280,8 +280,8 @@ fn schemas() -> Value {
         "Error": obj(json!({
             "error": obj(json!({
                 "code": enum_of(&["invalid_argument", "unauthenticated", "permission_denied", "not_found",
-                    "txn_not_found", "conflict", "already_exists", "aborted", "precondition_failed", "too_large",
-                    "cursor_expired", "quota_exceeded", "rate_limited", "unavailable", "internal"]),
+                    "txn_not_found", "request_timeout", "conflict", "already_exists", "aborted", "precondition_failed",
+                    "too_large", "cursor_expired", "quota_exceeded", "rate_limited", "unavailable", "internal"]),
                 "message": s(),
                 "retryable": b(),
                 "details": obj(json!({

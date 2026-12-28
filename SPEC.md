@@ -1354,6 +1354,7 @@ Errors are returned as
 | 401    | `unauthenticated`                                                                                                      |
 | 403    | `permission_denied`                                                                                                    |
 | 404    | `not_found`, `txn_not_found`                                                                                           |
+| 408    | `request_timeout` (retryable; not applied; `Connection: close`)                                                        |
 | 409    | `conflict` (retryable), `already_exists`, `aborted` (§6.2)                                                             |
 | 412    | `precondition_failed` (includes the failing op index; also an append whose `expect_seq` no longer holds)               |
 | 410    | `cursor_expired` (a change feed cursor older than the deletions kept, §6.4)                                            |
@@ -1368,7 +1369,10 @@ request exceeds its `commit_timeout_ms` (10 s) deadline. The response includes
 `outcome: "unknown"` unless the request method is `GET` or `HEAD` or it is an
 event query. The deadline is paused while the server waits for the client to
 send the request body, and is extended by `wait_ms` for long-poll requests and
-by an event query's own 60 s time limit (§4.8).
+by an event query's own 60 s time limit (§4.8). While waiting for client request
+body bytes, the server enforces a 30 s client-wait budget refilled at 4 KiB/s up
+to 30 s; if the budget expires, the server returns a retryable
+`408 request_timeout` with `Connection: close` without applying the request.
 
 Routes (see the OpenAPI document for bodies):
 

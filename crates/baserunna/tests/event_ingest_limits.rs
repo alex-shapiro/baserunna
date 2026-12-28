@@ -959,7 +959,6 @@ async fn stall_request_body(w: &World, token: &str, path: &str) -> (Option<u16>,
 }
 
 #[test]
-#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate (body read timeout)"]
 fn stalled_request_body_times_out() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     run_paused(async {
@@ -980,7 +979,7 @@ fn stalled_request_body_times_out() {
             measured.push((path, status));
         }
         for (path, status) in measured {
-            assert!(status.is_some(), "{path}: a request body that stalled for {STALL:?} did not time out");
+            assert_eq!(status, Some(408), "{path}: a stalled request body must time out with 408");
         }
         w.shutdown();
     });
@@ -999,7 +998,6 @@ async fn write_all(s: &tokio::net::TcpStream, mut data: &[u8]) {
 }
 
 #[test]
-#[ignore = "TODO blocker: stream JSON request bodies and charge bulk insert buffers to MemoryGate (body read timeout)"]
 fn stalled_request_body_times_out_over_tcp() {
     let _heap_lock = HEAP_MEASUREMENT_LOCK.lock();
     let level = baserunna_util::log::level();
@@ -1065,7 +1063,8 @@ fn stalled_request_body_times_out_over_tcp() {
             heap_change_bytes(before) as f64 / MIB as f64
         );
         w.shutdown();
-        assert!(answer.is_some(), "a request body that stalled for {STALL:?} over TCP did not time out");
+        let reply = answer.expect("a request body that stalled over TCP did not time out");
+        assert!(reply.contains("408 Request Timeout"), "expected 408 Request Timeout over TCP, got: {reply}");
     });
     baserunna_util::log::set_level(level);
 }

@@ -683,6 +683,7 @@
                   "permission_denied",
                   "not_found",
                   "txn_not_found",
+                  "request_timeout",
                   "conflict",
                   "already_exists",
                   "aborted",

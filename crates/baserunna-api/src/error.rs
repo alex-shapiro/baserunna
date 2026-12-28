@@ -31,6 +31,8 @@ pub enum ErrorCode {
     NotFound,
     /// 404: the interactive transaction expired, was aborted, or is held by another node.
     TxnNotFound,
+    /// 408: the client stopped sending the request body before the server finished reading it.
+    RequestTimeout,
     /// 409: a concurrent transaction conflicted.
     Conflict,
     AlreadyExists,
@@ -62,6 +64,7 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => "permission_denied",
             ErrorCode::NotFound => "not_found",
             ErrorCode::TxnNotFound => "txn_not_found",
+            ErrorCode::RequestTimeout => "request_timeout",
             ErrorCode::Conflict => "conflict",
             ErrorCode::AlreadyExists => "already_exists",
             ErrorCode::Aborted => "aborted",

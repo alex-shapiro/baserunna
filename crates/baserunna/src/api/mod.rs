@@ -64,6 +64,7 @@ pub fn error_from_json(status: u16, j: &Json) -> Error {
                 401 => Error::Unauthenticated(m),
                 403 => Error::PermissionDenied(m),
                 404 => Error::NotFound(m),
+                408 => Error::RequestTimeout(m),
                 413 => Error::TooLarge(m),
                 429 => Error::RateLimited { message: m, retry_after_ms: 1_000 },
                 // A 503 without an error body may come from a peer after forwarding.
@@ -85,6 +86,7 @@ fn error_from_api(status: u16, e: api::ApiError) -> Error {
         C::NotFound if let Some(kind) = d.missing => Error::Missing(kind, m),
         C::NotFound => Error::NotFound(m),
         C::TxnNotFound => Error::TxnNotFound(m),
+        C::RequestTimeout => Error::RequestTimeout(m),
         C::Conflict => Error::Conflict(m),
         C::AlreadyExists => Error::AlreadyExists(m),
         C::Aborted => Error::Aborted(m),
@@ -762,13 +764,26 @@ async fn run_with_deadline(
     let wait = request_allowance(query_max_ms, &req);
     let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
         || events::is_query(req.method(), req.uri().path());
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let req = if http_body::Body::is_end_stream(req.body()) {
         req
     } else {
-        req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone())))
+        let timed_out = timed_out.clone();
+        req.map(|b| {
+            Body::new(body::TimedRequestBody::new(
+                b,
+                deadline.clone(),
+                body::BODY_READ_IDLE_TIMEOUT,
+                body::BODY_READ_MIN_BYTES_PER_SEC,
+                timed_out,
+            ))
+        })
     };
     let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally, next.run(req)));
     match run_until_deadline(&deadline, wait, run).await {
+        _ if timed_out.load(std::sync::atomic::Ordering::SeqCst) => {
+            Error::RequestTimeout("request body read timed out".into()).into_response()
+        }
         Some(resp) => resp,
         None => {
             if record_probe {
@@ -1636,6 +1651,7 @@ mod tests {
             Error::PermissionDenied(m()),
             Error::NotFound(m()),
             Error::TxnNotFound(m()),
+            Error::RequestTimeout(m()),
             Error::Conflict(m()),
             Error::AlreadyExists(m()),
             Error::Aborted(m()),
@@ -1660,6 +1676,7 @@ mod tests {
                 | Error::NotFound(_)
                 | Error::Missing(..)
                 | Error::TxnNotFound(_)
+                | Error::RequestTimeout(_)
                 | Error::Conflict(_)
                 | Error::AlreadyExists(_)
                 | Error::Aborted(_)
@@ -1784,6 +1801,86 @@ mod tests {
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             let got = w.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
             assert_eq!(got.body.as_ref(), b"first second");
+        });
+    }
+
+    #[test]
+    fn slow_drip_request_body_times_out_with_408() {
+        baserunna_util::run_paused(async {
+            let w = crate::sim::cost::World::new(1, 1).await;
+            let token = w.signup(0, "drip@x.io").await;
+            w.create_db(0, &token, "d").await;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            w.node(0).env.spawn(async move {
+                // Burst 64 KiB upfront, then send 1 byte every 10 s.
+                let _ = tx.send(Bytes::from(vec![b'a'; 64 * 1024])).await;
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if tx.send(Bytes::from_static(b"x")).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let req = http::Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/d/kv/k")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::new(ChannelBody(rx)))
+                .unwrap();
+            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            let took = started.elapsed();
+            let status = resp.status();
+            let conn = resp.headers().get(http::header::CONNECTION).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body: Json =
+                serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{body}");
+            assert_eq!(body["error"]["code"], "request_timeout", "{body}");
+            assert_eq!(body["error"]["retryable"], true, "{body}");
+            assert_eq!(conn.as_deref(), Some("close"));
+            assert!(
+                took >= body::BODY_READ_IDLE_TIMEOUT && took < body::BODY_READ_IDLE_TIMEOUT + Duration::from_secs(2),
+                "elapsed: {took:?}"
+            );
+            let got = w.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
+            assert_eq!(got.status, 404, "timed-out upload must not write key");
+        });
+    }
+
+    #[test]
+    fn sustained_streaming_upload_exceeding_idle_timeout_succeeds() {
+        baserunna_util::run_paused(async {
+            let w = crate::sim::cost::World::new(1, 1).await;
+            let token = w.signup(0, "steady@x.io").await;
+            w.create_db(0, &token, "d").await;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            // Stream 16 KiB every 2 s (8 KiB/s > 4 KiB/s min rate) for 50 s (> 30 s idle timeout).
+            let chunks = 25usize;
+            let chunk = Bytes::from(vec![b'z'; 16 * 1024]);
+            let send_chunk = chunk.clone();
+            w.node(0).env.spawn(async move {
+                for _ in 0..chunks {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if tx.send(send_chunk.clone()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let req = http::Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/d/kv/big")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::new(ChannelBody(rx)))
+                .unwrap();
+            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert!(started.elapsed() >= Duration::from_secs(50), "elapsed: {:?}", started.elapsed());
+            let got = w.call(0, "GET", "/v1/dbs/d/kv/big", &token, Bytes::new()).await;
+            assert_eq!(got.status, 200);
+            assert_eq!(got.body.len(), chunks * chunk.len());
         });
     }
 

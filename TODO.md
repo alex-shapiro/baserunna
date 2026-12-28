@@ -57,14 +57,6 @@ only.
       an array, or that uses `contains`, parses the document of each row into a
       tree of values. A document with 4.5 MiB of small objects uses about
       415 MiB. Three such columns in one row use about 1,190 MiB.
-- [ ] [blocker · Tenant resource exhaustion] **Time out stalled request
-      bodies.** Enforce a read timeout while receiving request bodies. The
-      request deadline pauses while a body arrives, and the server does not set
-      a read timeout. A body that stopped halfway remained open after 10 minutes
-      with its buffer held, both through the router and over TCP. Tests:
-      `stalled_request_body_times_out` and
-      `stalled_request_body_times_out_over_tcp` in
-      `tests/event_ingest_limits.rs`.
 - [ ] [blocker · Tenant resource exhaustion] **Limit event maintenance
       concurrency across the node and charge its memory.** Acquire a
       `compaction_slots` permit and reserve `MemoryGate` capacity during event

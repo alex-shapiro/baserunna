@@ -49,3 +49,10 @@ Estimated diff: roughly +180 / -30 lines across ~8 files (including process inte
 - Correctness #3 (`request_costs_stay_within_budget` failed due to stale `has_peers` on in-process workers): accepted — propagate `has_peers` on `Node::refresh_members_at` (`6ba6557`).
 - Design Q5 (duplicate in-process spawn and single-caller `active_worker`): accepted — inlined `active_worker` and unified `ensure_in_process` (`416fad7`).
 
+## Review Triage (Round 2)
+
+- Design #1 (public `/healthz` synchronously scraping every worker process and pairing summed `used_bytes` with single-worker `limit_bytes`): accepted — keep `/healthz` strictly local and synchronous (reporting `worker_processes`), remove status fields from worker metrics RPC, and limit worker scraping to authenticated `/v1/admin/metrics`.
+- Design #2 (lowering `BASERUNNA_DB_MEMORY_MB` to 64 MiB / 32 MiB breaks event queries with `413`): accepted — keep `BASERUNNA_DB_MEMORY_MB` at 256 MiB (128 MiB in `fly.toml`) while keeping `BASERUNNA_CACHE_MB` at 64 MiB (32 MiB in `fly.toml`) and `BASERUNNA_DISK_CACHE_MB` at 1024 MiB.
+- Correctness #1 [significant] (`Db::lease_may_block_peers` used `1 * clock_sync_max_error_ms` and local clock error on `stored_ms`): accepted — use `2 * clock_sync_max_error_ms` peer bound for both `own_lease` and `stored_ms`.
+- Correctness #2 [significant] (`/v1/admin/metrics` drops counters and `DELETE /v1/admin/metrics` resurrects pre-reset counters during worker eviction): accepted — store retired metrics on `WorkerPool` with a reset epoch, scrape all non-stopped (including evicting) workers before reading retired metrics, and drop unnecessary `drain_metrics` on `Node::shutdown`.
+

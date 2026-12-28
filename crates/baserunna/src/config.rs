@@ -97,8 +97,6 @@ impl ServerConfig {
         }
         if let Some(mb) = env.parse_opt::<usize>("BASERUNNA_DB_MEMORY_MB")? {
             eng.memory_bytes = mb.saturating_mul(MIB as usize);
-        } else if is_process {
-            eng.memory_bytes = PROCESS_DEFAULT_DB_MEMORY_MB.saturating_mul(MIB as usize);
         }
         if let Some(ms) = env.parse_opt::<u64>("BASERUNNA_LEASE_MS")? {
             eng.lease_ms = ms;
@@ -468,7 +466,6 @@ const DEFAULT_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_STORE_URL: &str = "fs:./data";
 const DEFAULT_DISK_CACHE_MB: u64 = 10_240;
 const PROCESS_DEFAULT_CACHE_MB: usize = 64;
-const PROCESS_DEFAULT_DB_MEMORY_MB: usize = 64;
 const PROCESS_DEFAULT_DISK_CACHE_MB: u64 = 1_024;
 const DEFAULT_MAIL_FROM: &str = "Baserunna <noreply@localhost>";
 const DEFAULT_WORKER_THREADS: usize = 1;
@@ -524,7 +521,7 @@ mod tests {
         assert!(ignored.is_empty());
         assert!(matches!(default_cfg.node.worker_mode, WorkerMode::Process(_)));
         assert_eq!(default_cfg.node.worker.engine.cache_bytes, PROCESS_DEFAULT_CACHE_MB * MIB as usize);
-        assert_eq!(default_cfg.node.worker.engine.memory_bytes, PROCESS_DEFAULT_DB_MEMORY_MB * MIB as usize);
+        assert_eq!(default_cfg.node.worker.engine.memory_bytes, EngineConfig::default().memory_bytes);
         assert_eq!(default_cfg.disk_cache.as_ref().unwrap().max_bytes, PROCESS_DEFAULT_DISK_CACHE_MB * MIB);
 
         let (mem_cfg, ignored) = load(&[("BASERUNNA_STORE", "mem:")]).unwrap();

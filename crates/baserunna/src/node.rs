@@ -172,6 +172,12 @@ impl Deadline {
             s.instant += p.elapsed();
         }
     }
+
+    /// Extends the deadline to at least `duration` from now.
+    pub fn reset(&self, duration: Duration) {
+        let mut s = self.0.lock();
+        s.instant = s.instant.max(Instant::now() + duration);
+    }
 }
 
 /// Executes `f` with `deadline` set as the task-local request deadline.

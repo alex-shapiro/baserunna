@@ -726,6 +726,14 @@ fn tag_forward(node: &Node, req: &mut http::Request<Body>, target: &str, deadlin
     req.headers_mut().insert(DEADLINE_HEADER, HeaderValue::from(node.now_ms() + remaining));
 }
 
+fn is_blob_upload(req: &Request) -> bool {
+    let Some((_, subpath)) = req.uri().path().strip_prefix("/v1/dbs/").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    (req.method() == http::Method::POST && subpath == "blobs")
+        || (req.method() == http::Method::PUT && subpath.starts_with("kv/"))
+}
+
 fn hops(h: &HeaderMap) -> u32 {
     h.get(HOPS_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
@@ -758,14 +766,18 @@ async fn run_with_deadline(
     next: Next,
     record_probe: bool,
 ) -> Response {
-    let deadline = Deadline::new(request_deadline(now_ms, commit_timeout_ms, req.headers()));
+    let reset_duration = is_blob_upload(&req).then(|| Duration::from_millis(commit_timeout_ms));
+    let deadline = Deadline::new(reset_duration.map_or_else(
+        || request_deadline(now_ms, commit_timeout_ms, req.headers()),
+        |duration| tokio::time::Instant::now() + duration,
+    ));
     let wait = request_allowance(query_max_ms, &req);
     let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
         || events::is_query(req.method(), req.uri().path());
     let req = if http_body::Body::is_end_stream(req.body()) {
         req
     } else {
-        req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone())))
+        req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone(), reset_duration)))
     };
     let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally, next.run(req)));
     match run_until_deadline(&deadline, wait, run).await {
@@ -1765,12 +1777,18 @@ mod tests {
             let w = crate::sim::cost::World::new(1, 1).await;
             let token = w.signup(0, "slow@x.io").await;
             w.create_db(0, &token, "d").await;
-            let pause = Duration::from_millis(w.node(0).cfg.worker.engine.commit_timeout_ms) * 2;
+            let timeout_ms = w.node(0).cfg.worker.engine.commit_timeout_ms;
+            let chunk = Bytes::from(vec![b'x'; w.node(0).cfg.worker.engine.blob_chunk_size]);
+            let total_bytes = 6 * chunk.len();
+            w.store.set_latency_ms(timeout_ms / 4);
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             w.node(0).env.spawn(async move {
-                let _ = tx.send(Bytes::from_static(b"first ")).await;
-                tokio::time::sleep(pause).await;
-                let _ = tx.send(Bytes::from_static(b"second")).await;
+                for i in 0..6 {
+                    if i == 1 {
+                        tokio::time::sleep(Duration::from_millis(timeout_ms * 2)).await;
+                    }
+                    let _ = tx.send(chunk.clone()).await;
+                }
             });
             let req = http::Request::builder()
                 .method("PUT")
@@ -1782,8 +1800,9 @@ mod tests {
             let status = resp.status();
             let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            w.store.set_latency_ms(0);
             let got = w.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
-            assert_eq!(got.body.as_ref(), b"first second");
+            assert_eq!(got.body.len(), total_bytes);
         });
     }
 

@@ -776,7 +776,7 @@ Simulated benchmarks (`sim::amp`) measure segment and chunk bytes written per re
 
 ### 5.12 Memory
 
-Each node enforces a memory budget (`BASERUNNA_DB_MEMORY_MB`, default 256 MiB) across all open user databases, active transactions, and running event queries. The system database is exempt. The budget covers:
+Each worker engine enforces a memory budget (`BASERUNNA_DB_MEMORY_MB`: default 64 MiB per owner in `process` mode, or 256 MiB per node in `in-process` mode) across open user databases, active transactions, and running event queries. The system database is exempt. The budget covers:
 
 - database handles and decoded manifests (tail entries and segment metadata)
 - transaction snapshots, read sets, and write sets
@@ -1510,10 +1510,10 @@ content security policy.
 | `BASERUNNA_ADMIN_EMAIL` / `_PASSWORD`    | none                            | bootstrap admin                                              |
 | `BASERUNNA_GOOGLE_CLIENT_ID` / `_SECRET` | none                            | enables Google sign-in                                       |
 | `BASERUNNA_PUBLIC_URL`                   | peer URL                        | OAuth redirect base, cookie `Secure`                         |
-| `BASERUNNA_CACHE_MB`                     | 512                             | block cache budget                                           |
-| `BASERUNNA_DB_MEMORY_MB`                 | 256                             | memory for open databases and transactions (§5.12)           |
+| `BASERUNNA_CACHE_MB`                     | `64` (`512` in-process)         | block cache budget (per owner in `process` mode)             |
+| `BASERUNNA_DB_MEMORY_MB`                 | `64` (`256` in-process)         | memory for open DBs and txns (§5.12, per owner in `process`) |
 | `BASERUNNA_DISK_CACHE_DIR`               | none                            | directory of the local tier (§5.3); off if unset             |
-| `BASERUNNA_DISK_CACHE_MB`                | 10240                           | local tier budget                                            |
+| `BASERUNNA_DISK_CACHE_MB`                | `1024` (`10240` in-process)     | local tier budget (per owner in `process` mode)              |
 | `BASERUNNA_LEASE_MS`                     | 5000                            | lease renewed by commits; leases renewed for reads last 3×   |
 | `BASERUNNA_PUT_HEDGE_MS`                 | 250                             | manifest `PUT` hedge delay in ms (§5.5); 0 disables hedging  |
 | `BASERUNNA_DB_MAX_MB`                    | 10240                           | size quota of each database (§5.10); 0 for none              |

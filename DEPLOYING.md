@@ -246,17 +246,13 @@ S3 lifecycle configuration with the rule above:
 
 ## Limits
 
-Rate limits and memory budgets are enforced per node, so an N-node cluster
-allows up to N times each configured rate. Set a rate limit to 0 to disable it.
-`BASERUNNA_DB_MEMORY_MB` has a minimum value of 16 and cannot be disabled. If
-memory usage exceeds this budget after the node unloads idle databases, the
-node shares memory fairly across users (SPEC §5.12). It rejects interactive
-transactions and event queries from users at or above their fair share with
-`503`. It also aborts idle transactions and the newest event queries of users
-above their fair share. A single event query can use at most this budget.
+Rate limits apply per node, so an N-node cluster allows up to N times each configured rate. Set a rate limit to 0 to disable it.
+
+In the default `process` worker mode, `BASERUNNA_DB_MEMORY_MB` (default `64` MiB), `BASERUNNA_CACHE_MB` (default `64` MiB), and `BASERUNNA_DISK_CACHE_MB` (default `1024` MiB) apply to each owner worker process. In `in-process` mode, those budgets apply to the whole node (`256` MiB, `512` MiB, and `10240` MiB by default). `BASERUNNA_DB_MEMORY_MB` has a minimum value of 16 and cannot be disabled. If memory usage exceeds that budget after unloading idle databases, Baserunna shares memory fairly across users within the engine (SPEC §5.12). On Linux hosts with a delegated cgroup v2 subtree, Baserunna also enforces `BASERUNNA_WORKER_MEMORY_MB` and `BASERUNNA_WORKER_CPU_PCT` on each worker process.
 
 - `BASERUNNA_DB_MAX_MB` (default `10240`): maximum size of each database in MiB (segments and blobs).
-- `BASERUNNA_DB_MEMORY_MB` (default `256`): per-node memory budget in MiB for open databases, transactions, and event queries.
+- `BASERUNNA_DB_MEMORY_MB` (default `64` per owner in `process` mode, `256` per node in `in-process` mode): memory budget in MiB for open databases, transactions, and event queries.
+- `BASERUNNA_CACHE_MB` (default `64` per owner in `process` mode, `512` per node in `in-process` mode): in-memory block cache budget in MiB.
 - `BASERUNNA_USER_RPS` (default `500`): requests per second per user.
 - `BASERUNNA_API_KEY_RPS` (default `500`): requests per second per API key.
 - `BASERUNNA_AUTH_RPS_PER_CLIENT` (default `1`): authentication requests per second per client IP.

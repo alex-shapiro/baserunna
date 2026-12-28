@@ -41,3 +41,11 @@ Estimated diff: roughly +180 / -30 lines across ~8 files (including process inte
 ## Verdict
 
 **Build it.** Stopping idle owner workers after `db_idle_evict_ms` with lease release and defaulting `BASERUNNA_WORKER_MODE` to `process` makes tenant isolation safe and on by default.
+
+## Review Triage (Round 1)
+
+- Design #1 (per-owner memory/cache budgets, `fly.toml`, and tenant metrics in process mode): user chose to keep `process` as default and fix the shortcomings directly — added worker metrics & `/healthz` aggregation (with flush on idle eviction and shutdown), per-owner defaults (`64` MiB cache, `64` MiB DB memory, `1024` MiB disk cache) in process mode, `32` MiB budgets in `fly.toml`, and updated `SPEC.md` and `DEPLOYING.md`.
+- Design #2 / Correctness #1 & #2 (expired-lease manifest PUTs, `Engine::evict_idle` dropping leased handles, sequential release): accepted — fixed `Db::release_lease`, `Db::idle_for`, and concurrent `Engine::release_leases` (`af1648e`); rejected retaining handles in `Engine::unload_idle_across` because memory-pressure unloading must free handle memory (`least_recently_used_idle_databases_are_unloaded`).
+- Correctness #3 (`request_costs_stay_within_budget` failed due to stale `has_peers` on in-process workers): accepted — propagate `has_peers` on `Node::refresh_members_at` (`6ba6557`).
+- Design Q5 (duplicate in-process spawn and single-caller `active_worker`): accepted — inlined `active_worker` and unified `ensure_in_process` (`416fad7`).
+

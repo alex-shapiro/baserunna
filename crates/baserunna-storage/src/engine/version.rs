@@ -19,6 +19,8 @@ pub struct Version {
     pub etag: String,
     /// Object-store `last_modified` timestamp (in ms) when this manifest was loaded from storage.
     pub stored_ms: Option<u64>,
+    /// Monotonic instant at which this node wrote this manifest.
+    pub written_at: Option<tokio::time::Instant>,
     pub(crate) shared: Arc<Shared>,
     /// `m.range_deletes`, indexed for lookups.
     deletes: Arc<RangeDeletes>,
@@ -822,7 +824,7 @@ impl Version {
             true => super::memory::Charge::default(),
             false => super::memory::Charge::new(&shared.memory, bytes),
         };
-        Version { m, etag, stored_ms: None, shared, deletes, expiring, charge }
+        Version { m, etag, stored_ms: None, written_at: None, shared, deletes, expiring, charge }
     }
 
     pub fn version(&self) -> Seq {

@@ -357,7 +357,7 @@ only.
 - [ ] [nice-to-have · Operations] **Publish release binaries and a container
       image.** Build and publish release binaries and a container image so
       external test suites can run a local node in CI.
-- [ ] [nice-to-have · Operations] **Release database leases concurrently on
+- [x] [nice-to-have · Operations] **Release database leases concurrently on
       shutdown.** Release leases concurrently in `Engine::release_leases`
       instead of sequentially with a 2 s timeout per database, so nodes with
       many leased databases finish within the shutdown grace period.

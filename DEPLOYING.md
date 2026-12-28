@@ -246,13 +246,14 @@ S3 lifecycle configuration with the rule above:
 
 ## Limits
 
-Rate limits apply per node, so an N-node cluster allows up to N times each configured rate. Set a rate limit to 0 to disable it.
+Rate limits apply per node. An N-node cluster allows up to N times each configured rate. Set a rate limit to 0 to disable it.
 
-In the default `process` worker mode, `BASERUNNA_DB_MEMORY_MB` (default `256` MiB), `BASERUNNA_CACHE_MB` (default `64` MiB), and `BASERUNNA_DISK_CACHE_MB` (default `1024` MiB) apply to each owner worker process. In `in-process` mode, those budgets apply to the whole node (`256` MiB, `512` MiB, and `10240` MiB by default). `BASERUNNA_DB_MEMORY_MB` has a minimum value of 16 and cannot be disabled. If memory usage exceeds that budget after unloading idle databases, Baserunna shares memory fairly across users within the engine (SPEC §5.12). On Linux hosts with a delegated cgroup v2 subtree (for example, a systemd unit with `Delegate=yes` or a container with writable `/sys/fs/cgroup` and `BASERUNNA_CGROUP_ROOT`), Baserunna also enforces `BASERUNNA_WORKER_MEMORY_MB` and `BASERUNNA_WORKER_CPU_PCT` on each worker process. Without a delegated subtree, workers still run in separate processes and Baserunna logs a startup warning.
+Memory and cache budgets apply per owner worker in the default `process` mode, and per node in `in-process` mode. `BASERUNNA_DB_MEMORY_MB` has a minimum value of 16 and cannot be disabled. If usage stays above that budget after Baserunna unloads idle databases, Baserunna shares memory fairly across users (SPEC §5.12). On Linux hosts with a delegated cgroup v2 subtree, Baserunna also enforces `BASERUNNA_WORKER_MEMORY_MB` and `BASERUNNA_WORKER_CPU_PCT` on each worker process. Without a delegated subtree, workers still run in separate processes and Baserunna logs a startup warning.
 
-- `BASERUNNA_DB_MAX_MB` (default `10240`): maximum size of each database in MiB (segments and blobs).
-- `BASERUNNA_DB_MEMORY_MB` (default `256`): memory budget in MiB for open databases, transactions, and event queries (per owner in `process` mode, per node in `in-process` mode).
-- `BASERUNNA_CACHE_MB` (default `64` per owner in `process` mode, `512` per node in `in-process` mode): in-memory block cache budget in MiB.
+- `BASERUNNA_DB_MAX_MB` (default `10240`): maximum size of each database in MiB.
+- `BASERUNNA_DB_MEMORY_MB` (default `256`): memory budget in MiB for open databases, transactions, and event queries. Applies per owner in `process` mode and per node in `in-process` mode.
+- `BASERUNNA_CACHE_MB` (default `64` in `process` mode, `512` in `in-process` mode): in-memory block cache budget in MiB.
+- `BASERUNNA_DISK_CACHE_MB` (default `1024` in `process` mode, `10240` in `in-process` mode): local disk cache budget in MiB.
 - `BASERUNNA_USER_RPS` (default `500`): requests per second per user.
 - `BASERUNNA_API_KEY_RPS` (default `500`): requests per second per API key.
 - `BASERUNNA_AUTH_RPS_PER_CLIENT` (default `1`): authentication requests per second per client IP.

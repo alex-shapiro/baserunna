@@ -306,7 +306,7 @@ impl Drop for ActiveWorker {
     }
 }
 
-/// Keeps an [`ActiveWorker`] guard alive until a streaming response body finishes or drops.
+/// Keeps an [`ActiveWorker`] guard alive until a streaming response body ends or is dropped.
 struct TrackedBody {
     inner: Body,
     _active: ActiveWorker,

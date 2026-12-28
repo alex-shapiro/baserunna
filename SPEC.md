@@ -776,7 +776,7 @@ Simulated benchmarks (`sim::amp`) measure segment and chunk bytes written per re
 
 ### 5.12 Memory
 
-Each worker engine enforces a memory budget (`BASERUNNA_DB_MEMORY_MB`, default 256 MiB; per owner in `process` mode, or per node in `in-process` mode) across open user databases, active transactions, and running event queries. The system database is exempt. The budget covers:
+Each worker engine enforces a memory budget of `BASERUNNA_DB_MEMORY_MB` (default 256 MiB) across open user databases, active transactions, and running event queries. That budget applies per owner in `process` mode and per node in `in-process` mode. The system database is exempt. The budget covers:
 
 - database handles and decoded manifests (tail entries and segment metadata)
 - transaction snapshots, read sets, and write sets
@@ -1531,7 +1531,7 @@ content security policy.
 | `BASERUNNA_MAIL_WEBHOOK_URL`             | none                            | enables mail: each message is POSTed there as JSON           |
 | `BASERUNNA_MAIL_WEBHOOK_TOKEN`           | none                            | bearer token for the mail webhook                            |
 | `BASERUNNA_MAIL_FROM`                    | `Baserunna <noreply@localhost>` | sender passed to the webhook                                 |
-| `BASERUNNA_WORKER_MODE`                  | `process` (`in-process` for `mem:`) | `process` to isolate each owner, or `in-process`             |
+| `BASERUNNA_WORKER_MODE`                  | `process` (`in-process` on `mem:`) | `process` to isolate each owner, or `in-process`             |
 | `BASERUNNA_WORKER_THREADS`               | 1                               | Tokio threads per owner worker process                       |
 | `BASERUNNA_CGROUP_ROOT`                  | auto                            | delegated cgroup v2 directory for worker limits on Linux     |
 | `BASERUNNA_WORKER_MEMORY_MB`             | 1024                            | cgroup `memory.max` per owner worker in MiB; 0 disables      |

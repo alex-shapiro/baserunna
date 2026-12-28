@@ -776,7 +776,7 @@ Simulated benchmarks (`sim::amp`) measure segment and chunk bytes written per re
 
 ### 5.12 Memory
 
-Each node enforces a memory budget (`BASERUNNA_DB_MEMORY_MB`, default 256 MiB) across all open user databases, active transactions, and running event queries. The system database is exempt. The budget covers:
+Each worker engine enforces a memory budget of `BASERUNNA_DB_MEMORY_MB` (default 256 MiB) across open user databases, active transactions, and running event queries. That budget applies per owner in `process` mode and per node in `in-process` mode. The system database is exempt. The budget covers:
 
 - database handles and decoded manifests (tail entries and segment metadata)
 - transaction snapshots, read sets, and write sets
@@ -1510,10 +1510,10 @@ content security policy.
 | `BASERUNNA_ADMIN_EMAIL` / `_PASSWORD`    | none                            | bootstrap admin                                              |
 | `BASERUNNA_GOOGLE_CLIENT_ID` / `_SECRET` | none                            | enables Google sign-in                                       |
 | `BASERUNNA_PUBLIC_URL`                   | peer URL                        | OAuth redirect base, cookie `Secure`                         |
-| `BASERUNNA_CACHE_MB`                     | 512                             | block cache budget                                           |
-| `BASERUNNA_DB_MEMORY_MB`                 | 256                             | memory for open databases and transactions (§5.12)           |
+| `BASERUNNA_CACHE_MB`                     | `64` (`512` in-process)         | block cache budget (per owner in `process` mode)             |
+| `BASERUNNA_DB_MEMORY_MB`                 | 256                             | memory for open DBs and txns (§5.12, per owner in `process`) |
 | `BASERUNNA_DISK_CACHE_DIR`               | none                            | directory of the local tier (§5.3); off if unset             |
-| `BASERUNNA_DISK_CACHE_MB`                | 10240                           | local tier budget                                            |
+| `BASERUNNA_DISK_CACHE_MB`                | `1024` (`10240` in-process)     | local tier budget (per owner in `process` mode)              |
 | `BASERUNNA_LEASE_MS`                     | 5000                            | lease renewed by commits; leases renewed for reads last 3×   |
 | `BASERUNNA_PUT_HEDGE_MS`                 | 250                             | manifest `PUT` hedge delay in ms (§5.5); 0 disables hedging  |
 | `BASERUNNA_DB_MAX_MB`                    | 10240                           | size quota of each database (§5.10); 0 for none              |
@@ -1531,7 +1531,7 @@ content security policy.
 | `BASERUNNA_MAIL_WEBHOOK_URL`             | none                            | enables mail: each message is POSTed there as JSON           |
 | `BASERUNNA_MAIL_WEBHOOK_TOKEN`           | none                            | bearer token for the mail webhook                            |
 | `BASERUNNA_MAIL_FROM`                    | `Baserunna <noreply@localhost>` | sender passed to the webhook                                 |
-| `BASERUNNA_WORKER_MODE`                  | `in-process`                    | `in-process`, or `process` to isolate each owner             |
+| `BASERUNNA_WORKER_MODE`                  | `process` (`in-process` on `mem:`) | `process` to isolate each owner, or `in-process`             |
 | `BASERUNNA_WORKER_THREADS`               | 1                               | Tokio threads per owner worker process                       |
 | `BASERUNNA_CGROUP_ROOT`                  | auto                            | delegated cgroup v2 directory for worker limits on Linux     |
 | `BASERUNNA_WORKER_MEMORY_MB`             | 1024                            | cgroup `memory.max` per owner worker in MiB; 0 disables      |

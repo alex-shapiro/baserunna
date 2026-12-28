@@ -1902,7 +1902,7 @@ fn key_ranges_match_brute_force() {
 #[test]
 fn handles_are_shared_until_idle_and_gone_after_purge() {
     rt().block_on(async {
-        let (eng, _store) = delayed_engine("a");
+        let (eng, store) = delayed_engine("a");
         let db = eng.db("d");
         db.open(true).await.unwrap();
         put(&db, "k", "v").await;
@@ -1915,10 +1915,23 @@ fn handles_are_shared_until_idle_and_gone_after_purge() {
         assert_eq!(eng.open_dbs().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["d", "e"]);
         assert_eq!(eng.open_count(), 2);
 
+        // An unreferenced handle whose lease can still block peers stays open for release.
         let weak = Arc::downgrade(&db);
         drop(db);
         eng.evict_idle(idle);
-        assert!(weak.upgrade().is_none(), "kept an idle, unused handle");
+        assert!(weak.upgrade().is_some(), "evicted a handle with an unexpired lease");
+
+        // Once the lease is past every peer's expiry bound, release_lease skips the PUT and evict_idle drops the handle.
+        let cfg = &eng.shared.cfg;
+        let lease_expiry_ms = 2 * cfg.lease_ms + cfg.lease_margin_ms + 2 * cfg.clock_sync_max_error_ms + 1_000;
+        tokio::time::sleep(Duration::from_millis(lease_expiry_ms)).await;
+        let puts_before = store.manifest_puts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!weak.upgrade().unwrap().release_lease().await.unwrap());
+        assert_eq!(store.manifest_puts.load(std::sync::atomic::Ordering::SeqCst), puts_before);
+
+        eng.db("f");
+        eng.evict_idle(idle);
+        assert!(weak.upgrade().is_none(), "kept an idle, unleased handle");
         assert_eq!(eng.open_count(), 1, "evicted a handle that is not idle");
         let db = eng.db("d");
         db.open(false).await.unwrap();

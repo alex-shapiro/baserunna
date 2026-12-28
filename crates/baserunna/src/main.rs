@@ -109,10 +109,16 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     baserunna_util::info!("listening on {addr} (store {store_url})");
     if node.worker_pool.is_process_mode() {
-        let cgroup_state = if node.worker_pool.cgroups_active() { "active" } else { "inactive" };
-        baserunna_util::warn!(
-            "process worker mode active; cgroups {cgroup_state}; cache and memory budgets apply per owner; idle workers stay running until shutdown"
-        );
+        let idle_s = node.cfg.worker.db_idle_evict_ms / 1_000;
+        if node.worker_pool.cgroups_active() {
+            baserunna_util::info!(
+                "process worker mode active (cgroups active): cache and database memory budgets apply per owner; idle workers stop after {idle_s}s"
+            );
+        } else {
+            baserunna_util::warn!(
+                "process worker mode active (cgroups inactive): cache and database memory budgets apply per owner; idle workers stop after {idle_s}s"
+            );
+        }
     }
     let n2 = node.clone();
     let stopping = async move {

@@ -409,13 +409,10 @@ impl Engine {
     /// were released.
     pub async fn release_leases(&self, per_db: Duration) -> Vec<String> {
         self.begin_stopping();
-        let mut released = Vec::new();
-        for db in self.open_dbs() {
-            if let Ok(Ok(true)) = tokio::time::timeout(per_db, db.release_lease()).await {
-                released.push(db.id.clone());
-            }
-        }
-        released
+        let futs = self.open_dbs().into_iter().map(|db| async move {
+            matches!(tokio::time::timeout(per_db, db.release_lease()).await, Ok(Ok(true))).then_some(db.id.clone())
+        });
+        futures_util::future::join_all(futs).await.into_iter().flatten().collect()
     }
 
     /// Unloads least-recently-used idle databases across `engines` until shared memory usage is at
@@ -471,6 +468,11 @@ impl Engine {
         let mut g = self.dbs.lock();
         let idle_ms = if baserunna_util::buggify::buggify() { 0 } else { idle_ms };
         g.retain(|_, db| Arc::strong_count(db) > 1 || !db.idle_for(idle_ms));
+    }
+
+    /// Returns true if any open database has running or queued background work.
+    pub fn has_background_work(&self) -> bool {
+        self.dbs.lock().values().any(|db| db.busy())
     }
 
     /// Removes the handle and cached entries for database `id`.

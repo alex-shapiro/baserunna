@@ -414,9 +414,11 @@ impl Node {
             }
         });
         let me = Arc::downgrade(self);
+        let housekeeping_tick = Duration::from_millis(self.cfg.worker.db_idle_evict_ms / 2)
+            .clamp(Duration::from_millis(50), Duration::from_secs(5));
         self.env.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(5_000)).await;
+                tokio::time::sleep(housekeeping_tick).await;
                 let Some(n) = me.upgrade() else { return };
                 n.housekeeping();
             }
@@ -525,6 +527,10 @@ impl Node {
             nodes.iter().any(|n| n.id == *id && n.started_at == s.started_at && n.heartbeat_at <= s.heartbeat_at)
         });
         *self.members.lock() = nodes;
+        let has_peers = self.live_members().len() > 1;
+        for worker in self.worker_pool.in_process_workers() {
+            worker.set_has_peers(has_peers);
+        }
         Ok(())
     }
 
@@ -1371,6 +1377,7 @@ impl Node {
         self.forwards.expire();
         self.limiter.prune(&self.cfg.limits);
         self.meta_cmd_limiter.prune();
+        self.worker_pool.evict_idle(self.cfg.worker.db_idle_evict_ms);
         self.worker_pool.prune_cache();
     }
 
@@ -1409,27 +1416,11 @@ impl Node {
     }
 
     pub fn status_json(&self) -> Json {
-        let cache = self.engine.shared.cache.stats();
-        let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
-        let mut out = json!({
+        json!({
             "node_id": self.id,
             "addr": self.cfg.peer_url,
-            "open_databases": self.open_db_count(),
-            "open_transactions": open_txns,
-            "memory": {
-                "used_bytes": self.engine.shared.memory.used(),
-                "limit_bytes": self.engine.shared.memory.limit(),
-            },
-            "cache": {
-                "bytes": cache.bytes,
-                "hits": cache.hits,
-                "misses": cache.misses,
-            },
-        });
-        if self.worker_pool.is_process_mode() {
-            out["worker_processes"] = json!(self.worker_pool.worker_count());
-        }
-        out
+            "workers": self.worker_pool.worker_count(),
+        })
     }
 }
 

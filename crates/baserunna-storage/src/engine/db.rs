@@ -13,7 +13,7 @@ use super::types::{
     ABORT_RECORD, CommitRecord, Entry, Seq, Value, commit_key, decode_commit_record, encode_commit_record,
     is_commit_key,
 };
-use super::version::{KeyRange, LevelsMissing, Snapshot, Version};
+use super::version::{KeyRange, LevelsMissing, ManifestWriteTime, Snapshot, Version};
 use super::{Shared, blob_prefix, levels_key, manifest_key, seg_key};
 use crate::store::{GetOpts, PutMode, StoreError};
 use crate::timing::{self, StoreOp, Tally};
@@ -180,6 +180,7 @@ struct State {
     quota_pressure: bool,
     trim_queue: BTreeSet<u64>,
     trimming: bool,
+    deleting_obsolete: usize,
     /// Stored bytes from the last unloaded manifest, used for quota checks while unloaded.
     unloaded_stored_bytes: u64,
 }
@@ -187,6 +188,17 @@ struct State {
 impl State {
     fn hot(&self, threshold: u32) -> bool {
         self.reads_in_window.max(self.reads_last_window) >= threshold
+    }
+
+    fn busy(&self, q: &Queue) -> bool {
+        q.running
+            || !q.items.is_empty()
+            || q.parked_flush.is_some()
+            || self.compacting
+            || self.flushing
+            || self.sweeping
+            || self.trimming
+            || self.deleting_obsolete > 0
     }
 }
 
@@ -269,6 +281,7 @@ impl Db {
                 quota_pressure: false,
                 trim_queue: BTreeSet::new(),
                 trimming: false,
+                deleting_obsolete: 0,
                 unloaded_stored_bytes: 0,
             }),
             q: Mutex::new(Queue { items: VecDeque::new(), running: false, parked_flush: None }),
@@ -296,23 +309,17 @@ impl Db {
         self.st.lock().current.clone()
     }
 
-    /// Returns true if commits, compaction, sweeps, or retention trims are running or queued.
+    /// Returns true if commits, compaction, flushes, sweeps, trims, or obsolete deletions are active.
     pub fn busy(&self) -> bool {
         let st = self.st.lock();
         let q = self.q.lock();
-        q.running || !q.items.is_empty() || st.compacting || st.flushing || st.sweeping || st.trimming
+        st.busy(&q)
     }
 
     pub(crate) fn idle_for(&self, ms: u64) -> bool {
         let st = self.st.lock();
         let q = self.q.lock();
-        !q.running
-            && q.items.is_empty()
-            && !st.compacting
-            && !st.flushing
-            && !st.sweeping
-            && !st.trimming
-            && st.last_access.elapsed() >= Duration::from_millis(ms)
+        !st.busy(&q) && !self.lease_may_block_peers(&st) && st.last_access.elapsed() >= Duration::from_millis(ms)
     }
 
     pub(crate) fn last_access_seq(&self) -> u64 {
@@ -407,7 +414,9 @@ impl Db {
     }
 
     fn lease_expired_on_store(&self, v: &Version, l: &Lease) -> bool {
-        let (Some(last_modified_ms), Some(now_ms)) = (v.stored_ms, self.shared.store_earliest_now_ms()) else {
+        let (Some(ManifestWriteTime::StoreMs(last_modified_ms)), Some(now_ms)) =
+            (v.write_time, self.shared.store_earliest_now_ms())
+        else {
             return false;
         };
         let precision_ms = self.shared.store.time_precision_ms();
@@ -416,6 +425,31 @@ impl Db {
             probe::hit(Probe::ExpiredLeaseByStoreClock);
         }
         expired
+    }
+
+    fn peer_lease_expiry_bound_ms(&self, l: &Lease) -> u64 {
+        self.shared.store.time_precision_ms()
+            + 2 * l.ms
+            + self.shared.cfg.lease_margin_ms
+            + 2 * self.shared.cfg.clock_sync_max_error_ms
+    }
+
+    fn lease_expired_for_all_peers(&self, v: &Version, l: &Lease) -> bool {
+        let bound_ms = self.peer_lease_expiry_bound_ms(l);
+        match v.write_time {
+            Some(ManifestWriteTime::StoreMs(last_modified_ms)) => {
+                self.shared.store_earliest_now_ms().is_some_and(|now_ms| now_ms > last_modified_ms + bound_ms)
+            }
+            Some(ManifestWriteTime::LocalPut(t)) => t.elapsed() > Duration::from_millis(bound_ms),
+            None => false,
+        }
+    }
+
+    fn lease_may_block_peers(&self, st: &State) -> bool {
+        let in_manifest = st.current.as_ref().is_some_and(|c| {
+            c.m.lease.as_ref().is_some_and(|l| l.node == self.shared.node_id && !self.lease_expired_for_all_peers(c, l))
+        });
+        in_manifest || st.own_lease.is_some_and(|(_, until)| until > Instant::now())
     }
 
     /// Returns `(write_seq, etag, has_in_flight_write)` if this node holds a valid lease for strong reads.
@@ -588,7 +622,7 @@ impl Db {
                         }
                     };
                     let mut v = Version::new(m, g.etag, self.shared.clone());
-                    v.stored_ms = Some(g.last_modified_ms);
+                    v.write_time = Some(ManifestWriteTime::StoreMs(g.last_modified_ms));
                     let v = Arc::new(v);
                     return Ok((self.install(v, started), started));
                 }
@@ -887,13 +921,7 @@ impl Db {
     /// Releases this node's lease so other nodes can take over immediately. Returns whether
     /// this node held the lease, and released it.
     pub async fn release_lease(self: &Arc<Self>) -> Result<bool> {
-        let held = {
-            let st = self.st.lock();
-            let in_manifest =
-                st.current.as_ref().is_some_and(|c| c.m.lease.as_ref().is_some_and(|l| l.node == self.shared.node_id));
-            in_manifest || st.own_lease.is_some_and(|(_, until)| until > Instant::now())
-        };
-        if !held {
+        if !self.lease_may_block_peers(&self.st.lock()) {
             return Ok(false);
         }
         let (tx, rx) = oneshot::channel();
@@ -1160,13 +1188,15 @@ impl Db {
             }
             match res {
                 Ok(etag) => {
+                    let written_at = Instant::now();
                     self.note_own_lease(&m, attempt_started);
                     for (p, n) in plan.probes.into_iter().flatten() {
                         probe::hit_n(p, n);
                     }
                     self.shared.env.crash_point().await;
-                    let v = Arc::new(Version::new(m, etag, self.shared.clone()));
-                    let v = self.install(v, started);
+                    let mut v = Version::new(m, etag, self.shared.clone());
+                    v.write_time = Some(ManifestWriteTime::LocalPut(written_at));
+                    let v = self.install(Arc::new(v), started);
                     self.write_finished();
                     self.shared.env.trace(|| {
                         format!("{} committed v{} ws{} lease={:?}", self.id, v.m.version, v.m.write_seq, v.m.lease)
@@ -1974,18 +2004,19 @@ impl Db {
         Ok(Plan { manifest: Some(m), outcomes, gc, quota_refused, probes: Some(probes), due, events })
     }
 
-    fn delete_obsolete(&self, gc: Vec<Obsolete>) {
+    fn delete_obsolete(self: &Arc<Self>, gc: Vec<Obsolete>) {
         if gc.is_empty() {
             return;
         }
-        let shared = self.shared.clone();
-        let db = self.id.clone();
+        self.st.lock().deleting_obsolete += 1;
+        let me = self.clone();
         self.shared.env.spawn(async move {
             for o in gc {
-                if let Err(e) = delete_object(&shared, &db, &o).await {
-                    baserunna_util::warn!("gc delete {}/{} failed: {e}", db, o.id);
+                if let Err(e) = delete_object(&me.shared, &me.id, &o).await {
+                    baserunna_util::warn!("gc delete {}/{} failed: {e}", me.id, o.id);
                 }
             }
+            me.st.lock().deleting_obsolete -= 1;
         });
     }
 

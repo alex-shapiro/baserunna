@@ -1389,6 +1389,9 @@ async fn worker_control(
     State((worker, shutdown)): State<(Arc<Worker>, Arc<crate::worker_process::OnceSignal>)>,
     axum::Json(b): axum::Json<crate::worker_process::WorkerControlRequest>,
 ) -> Response {
+    if b.only_if_idle && worker.has_active_work() {
+        return axum::Json(crate::worker_process::ShutdownReply { released: Vec::new(), busy: true }).into_response();
+    }
     if b.draining || b.shutdown_per_db_ms.is_some() {
         worker.drain();
     }
@@ -1399,7 +1402,7 @@ async fn worker_control(
         worker.engine.begin_stopping();
         let released = worker.engine.release_leases(Duration::from_millis(ms)).await;
         shutdown.trigger();
-        let mut resp = axum::Json(crate::worker_process::ShutdownReply { released }).into_response();
+        let mut resp = axum::Json(crate::worker_process::ShutdownReply { released, busy: false }).into_response();
         resp.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         return resp;
     }

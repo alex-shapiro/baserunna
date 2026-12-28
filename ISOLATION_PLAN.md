@@ -157,7 +157,7 @@ node is killed.
       each worker its own `Engine`, lease identity, and background jobs. Pass
       the authenticated principal with each request. Stream request and
       response bodies. Run workers inside each simulated node.
-- [ ] Stop idle workers after a fixed timeout. Each worker releases its leases
+- [x] Stop idle workers after a fixed timeout. Each worker releases its leases
       before it stops.
 - [ ] Add a store guard in the server that rejects reads of tenant objects in
       tests and the simulator.

@@ -72,9 +72,28 @@ impl ServerConfig {
             node.pbkdf2_iterations = v;
         }
 
+        let store_url = env.take("BASERUNNA_STORE").unwrap_or_else(|| DEFAULT_STORE_URL.into());
+        let is_mem = store_url == "mem" || store_url == "mem:";
+        let default_mode = if is_mem { "in-process" } else { "process" };
+        let worker_mode = env.take("BASERUNNA_WORKER_MODE").unwrap_or_else(|| default_mode.into());
+        let is_process = match worker_mode.as_str() {
+            "in-process" => false,
+            "process" => {
+                if is_mem {
+                    return Err("BASERUNNA_WORKER_MODE=process cannot be used with an in-memory store".into());
+                }
+                true
+            }
+            other => {
+                return Err(format!("invalid BASERUNNA_WORKER_MODE {other:?}; expected \"process\" or \"in-process\""));
+            }
+        };
+
         let eng = &mut node.worker.engine;
         if let Some(mb) = env.parse_opt::<usize>("BASERUNNA_CACHE_MB")? {
             eng.cache_bytes = mb.saturating_mul(MIB as usize);
+        } else if is_process {
+            eng.cache_bytes = PROCESS_DEFAULT_CACHE_MB.saturating_mul(MIB as usize);
         }
         if let Some(mb) = env.parse_opt::<usize>("BASERUNNA_DB_MEMORY_MB")? {
             eng.memory_bytes = mb.saturating_mul(MIB as usize);
@@ -92,7 +111,8 @@ impl ServerConfig {
 
         let disk_cache = match env.take("BASERUNNA_DISK_CACHE_DIR") {
             Some(dir) => {
-                let mb = env.parse_opt::<u64>("BASERUNNA_DISK_CACHE_MB")?.unwrap_or(DEFAULT_DISK_CACHE_MB);
+                let default_mb = if is_process { PROCESS_DEFAULT_DISK_CACHE_MB } else { DEFAULT_DISK_CACHE_MB };
+                let mb = env.parse_opt::<u64>("BASERUNNA_DISK_CACHE_MB")?.unwrap_or(default_mb);
                 Some(DiskCacheConfig { dir: PathBuf::from(dir), max_bytes: mb.saturating_mul(MIB) })
             }
             None => None,
@@ -126,40 +146,27 @@ impl ServerConfig {
             shutdown.timeout = Duration::from_millis(ms);
         }
 
-        let store_url = env.take("BASERUNNA_STORE").unwrap_or_else(|| DEFAULT_STORE_URL.into());
-        let worker_mode = env.take("BASERUNNA_WORKER_MODE").unwrap_or_else(|| "in-process".into());
-        match worker_mode.as_str() {
-            "in-process" => {}
-            "process" => {
-                if store_url == "mem" || store_url == "mem:" {
-                    return Err("BASERUNNA_WORKER_MODE=process cannot be used with an in-memory store".into());
-                }
-                let worker_threads =
-                    env.parse_opt::<usize>("BASERUNNA_WORKER_THREADS")?.unwrap_or(DEFAULT_WORKER_THREADS).max(1);
-                let mut cgroups = CgroupConfig {
-                    root: env.take("BASERUNNA_CGROUP_ROOT").map(PathBuf::from),
-                    ..CgroupConfig::default()
-                };
-                if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_WORKER_MEMORY_MB")? {
-                    cgroups.limits.memory_max_bytes = (mb > 0).then(|| mb.saturating_mul(MIB));
-                }
-                if let Some(pct) = env.parse_opt::<u32>("BASERUNNA_WORKER_CPU_PCT")? {
-                    cgroups.limits.cpu_max_pct = (pct > 0).then_some(pct);
-                }
-                if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_SERVER_RESERVE_MB")? {
-                    cgroups.server_reserve_bytes = mb.saturating_mul(MIB);
-                }
-                node.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
-                    worker_bin: None,
-                    store_url: store_url.clone(),
-                    disk_cache: disk_cache.clone(),
-                    worker_threads,
-                    cgroups,
-                });
+        if is_process {
+            let worker_threads =
+                env.parse_opt::<usize>("BASERUNNA_WORKER_THREADS")?.unwrap_or(DEFAULT_WORKER_THREADS).max(1);
+            let mut cgroups =
+                CgroupConfig { root: env.take("BASERUNNA_CGROUP_ROOT").map(PathBuf::from), ..CgroupConfig::default() };
+            if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_WORKER_MEMORY_MB")? {
+                cgroups.limits.memory_max_bytes = (mb > 0).then(|| mb.saturating_mul(MIB));
             }
-            other => {
-                return Err(format!("invalid BASERUNNA_WORKER_MODE {other:?}; expected \"process\" or \"in-process\""));
+            if let Some(pct) = env.parse_opt::<u32>("BASERUNNA_WORKER_CPU_PCT")? {
+                cgroups.limits.cpu_max_pct = (pct > 0).then_some(pct);
             }
+            if let Some(mb) = env.parse_opt::<u64>("BASERUNNA_SERVER_RESERVE_MB")? {
+                cgroups.server_reserve_bytes = mb.saturating_mul(MIB);
+            }
+            node.worker_mode = WorkerMode::Process(ProcessWorkerConfig {
+                worker_bin: None,
+                store_url: store_url.clone(),
+                disk_cache: disk_cache.clone(),
+                worker_threads,
+                cgroups,
+            });
         }
 
         let google_oidc = match (env.take("BASERUNNA_GOOGLE_CLIENT_ID"), env.take("BASERUNNA_GOOGLE_CLIENT_SECRET")) {
@@ -458,6 +465,8 @@ const MIB: u64 = 1024 * 1024;
 const DEFAULT_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_STORE_URL: &str = "fs:./data";
 const DEFAULT_DISK_CACHE_MB: u64 = 10_240;
+const PROCESS_DEFAULT_CACHE_MB: usize = 64;
+const PROCESS_DEFAULT_DISK_CACHE_MB: u64 = 1_024;
 const DEFAULT_MAIL_FROM: &str = "Baserunna <noreply@localhost>";
 const DEFAULT_WORKER_THREADS: usize = 1;
 
@@ -497,14 +506,29 @@ mod tests {
 
     #[test]
     fn reports_unrecognized_and_unused_baserunna_vars() {
-        let (_, ignored) = load(&[
+        let (cfg, ignored) = load(&[
             ("BASERUNNA_SIGNUP", "closed"),
+            ("BASERUNNA_WORKER_MODE", "in-process"),
             ("BASERUNNA_WORKER_MEMORY_MB", "512"),
             ("BASERUNNA_LOG_LEVEL", "warn"),
             ("AWS_REGION", "us-east-1"),
         ])
         .unwrap();
+        assert!(matches!(cfg.node.worker_mode, WorkerMode::InProcess));
         assert_eq!(ignored, vec!["BASERUNNA_SIGNUP", "BASERUNNA_WORKER_MEMORY_MB"]);
+
+        let (default_cfg, ignored) = load(&[("BASERUNNA_DISK_CACHE_DIR", "/tmp/cache")]).unwrap();
+        assert!(ignored.is_empty());
+        assert!(matches!(default_cfg.node.worker_mode, WorkerMode::Process(_)));
+        assert_eq!(default_cfg.node.worker.engine.cache_bytes, PROCESS_DEFAULT_CACHE_MB * MIB as usize);
+        assert_eq!(default_cfg.node.worker.engine.memory_bytes, EngineConfig::default().memory_bytes);
+        assert_eq!(default_cfg.disk_cache.as_ref().unwrap().max_bytes, PROCESS_DEFAULT_DISK_CACHE_MB * MIB);
+
+        let (mem_cfg, ignored) = load(&[("BASERUNNA_STORE", "mem:")]).unwrap();
+        assert!(ignored.is_empty());
+        assert!(matches!(mem_cfg.node.worker_mode, WorkerMode::InProcess));
+        assert_eq!(mem_cfg.node.worker.engine.cache_bytes, EngineConfig::default().cache_bytes);
+        assert_eq!(mem_cfg.node.worker.engine.memory_bytes, EngineConfig::default().memory_bytes);
     }
 
     #[test]

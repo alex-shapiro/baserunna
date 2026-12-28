@@ -425,7 +425,6 @@ async fn child_workers_exit_after_parent_sigkill() {
             ("BASERUNNA_ADDR", addr.as_str()),
             ("BASERUNNA_PEER_URL", url.as_str()),
             ("BASERUNNA_STORE", &format!("fs:{}", dir.0.display())),
-            ("BASERUNNA_WORKER_MODE", "process"),
             ("BASERUNNA_WORKER_THREADS", "1"),
             ("BASERUNNA_SIGNUP_POLICY", "open"),
             ("BASERUNNA_LOG_LEVEL", "error"),
@@ -470,4 +469,82 @@ async fn child_workers_exit_after_parent_sigkill() {
     server.kill().unwrap();
     let _ = server.wait();
     assert!(wait_until(WAIT_TIMEOUT, || proc_ppid_if_alive(worker_pid).is_none()).await);
+}
+
+#[tokio::test]
+async fn idle_workers_evict_after_timeout_and_respect_active_work() {
+    const IDLE_EVICT_MS: u64 = 400;
+
+    let dir = TempDir::new("idle-evict");
+    baserunna_util::log::set_level(Some(baserunna_util::log::Level::Warn));
+    let store: DynStore = Arc::new(FsStore::new(&dir.0).unwrap());
+    let mut cfg = process_cfg("n1", "http://127.0.0.1:0", &dir.0, LONG_LEASE_MS);
+    cfg.worker.db_idle_evict_ms = IDLE_EVICT_MS;
+    let n1 = Node::start(cfg, Arc::new(Env::real()), store, Services::local()).await.unwrap();
+    let app1 = baserunna::api::router(n1.clone());
+
+    let (alice, alice_id) = signup(&app1, "alice@idle.test").await;
+    let (bob, bob_id) = signup(&app1, "bob@idle.test").await;
+    create_db(&app1, &alice, "app").await;
+    create_db(&app1, &bob, "app").await;
+    assert_eq!(post_json(&app1, "/v1/dbs/app/streams", &alice, json!({"name": "events"})).await.status, 201);
+    assert_eq!(call_router(&app1, "PUT", "/v1/dbs/app/kv/seed", &alice, Bytes::from("ok")).await.status, 200);
+
+    // Keep Alice busy with an open SSE response and Bob busy with an open interactive transaction.
+    let sse_req = authed_req("GET", "/v1/dbs/app/streams/events/records?format=sse&wait_ms=10000", &alice)
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = app1.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), 200);
+
+    let begun = post_json(&app1, "/v1/dbs/app/transactions", &bob, json!({})).await;
+    assert_eq!(begun.status, 201);
+    let txn_id = begun.json()["txn_id"].as_str().unwrap().to_string();
+
+    let alice_pid = n1.worker_pool.worker_pid(&alice_id).unwrap();
+    let bob_pid = n1.worker_pool.worker_pid(&bob_id).unwrap();
+    assert_eq!(call_router(&app1, "GET", "/healthz", "", Bytes::new()).await.json()["node"]["workers"], 2);
+
+    // Neither worker stops while its SSE stream or interactive transaction stays open.
+    tokio::time::sleep(Duration::from_millis(IDLE_EVICT_MS * 2 + 100)).await;
+    assert_eq!(n1.worker_pool.worker_pid(&alice_id), Some(alice_pid));
+    assert_eq!(n1.worker_pool.worker_pid(&bob_id), Some(bob_pid));
+
+    let commit = post_json(
+        &app1,
+        &format!("/v1/dbs/app/transactions/{txn_id}/commit"),
+        &bob,
+        json!({"ops": [{"put": {"key": "k", "value": "v1"}}]}),
+    )
+    .await;
+    assert_eq!(commit.status, 200);
+    drop(sse_resp);
+
+    // Once idle, both workers exit, release leases, and remove their Unix sockets.
+    assert!(wait_until(WAIT_TIMEOUT, || n1.worker_pool.worker_count() == 0).await);
+    assert_eq!(call_router(&app1, "GET", "/healthz", "", Bytes::new()).await.json()["node"]["workers"], 0);
+    assert!(wait_until(FAST_TIMEOUT, || proc_ppid_if_alive(alice_pid).is_none()).await);
+    assert!(wait_until(FAST_TIMEOUT, || proc_ppid_if_alive(bob_pid).is_none()).await);
+    let runtime_dir = n1.worker_pool.runtime_dir().unwrap();
+    let mut entries: Vec<String> = std::fs::read_dir(runtime_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["host.sock".to_string()]);
+
+    // Node 2 writes immediately without waiting for the 30s lease TTL, proving Bob's worker released its lease.
+    let (n2, app2) = start_local("n2", &dir.0, LONG_LEASE_MS).await;
+    let t0 = Instant::now();
+    assert_eq!(call_router(&app2, "PUT", "/v1/dbs/app/kv/k", &bob, Bytes::from("v2")).await.status, 200);
+    assert!(t0.elapsed() < FAST_TIMEOUT);
+    n2.shutdown().await;
+
+    // A later request to Node 1 spawns a fresh worker for Alice and serves committed data.
+    let r = call_router(&app1, "GET", "/v1/dbs/app/kv/seed", &alice, Bytes::new()).await;
+    assert_eq!((r.status, r.body.as_ref()), (200, b"ok".as_slice()));
+    let new_alice_pid = n1.worker_pool.worker_pid(&alice_id).unwrap();
+    assert_ne!(new_alice_pid, alice_pid);
+
+    n1.shutdown().await;
 }

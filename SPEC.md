@@ -396,8 +396,8 @@ Event tables store append-mostly, timestamped records in columnar parts and exec
 dbs/{db_id}/manifest                 mutable; updated only with If-Match / If-None-Match
 dbs/{db_id}/seg/{seg_id}             immutable sorted segment (SST), or a sealed stream chunk (§5.11)
 dbs/{db_id}/seg/{id}.levels          immutable list of the segments below level 0 (§5.2)
-dbs/{db_id}/blob/{blob_id}/{chunk}   immutable blob chunks
-dbs/{db_id}/blob/{blob_id}/meta      the blob's descriptor (BlobRef), for binding by id
+dbs/{db_id}/blob/{blob_id}/{chunk}   immutable blob chunks (64 KiB blocks with CRC32C trailers)
+dbs/{db_id}/blob/{blob_id}/meta      the blob's descriptor (BlobRef) with a CRC32C trailer, for binding by id
 dbs/{db_id}/blob/{blob_id}/pin       rewritten by long reads (§5.8)
 dbs/{db_id}/part/{part_id}/{chunk}   immutable event part chunks, or a deletion mask (§5.13)
 clock                                every node's store-clock probe (§5.8)

@@ -2695,7 +2695,8 @@ fn streamed_blob_writes_fill_whole_chunks() {
         let r = w.finish().await.unwrap();
         for (i, chunk) in data.chunks(eng.shared.cfg.blob_chunk_size).enumerate() {
             let got = store.mem.get_sync(&blob_chunk_key("d", &r.id, i as u64), &GetOpts::default()).unwrap();
-            assert_eq!(got.data, chunk, "chunk {i}");
+            assert_eq!(got.data.len(), chunk.len() + 4, "chunk {i} length");
+            assert_eq!(&got.data[..chunk.len()], chunk, "chunk {i}");
         }
         assert_eq!(blob::read_range(&eng.shared, "d", &r, 1000..3000).await.unwrap(), &data[1000..3000]);
     });

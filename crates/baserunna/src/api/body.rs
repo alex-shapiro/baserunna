@@ -4,8 +4,8 @@ use crate::node::Deadline;
 use axum::body::Body;
 use baserunna_storage::engine::blob::{self, BlobWriter, chunk_plan, read_chunk};
 use baserunna_storage::engine::{BlobRef, Shared};
-use baserunna_util::BoxFut;
 use baserunna_util::error::{Error, Result};
+use baserunna_util::{BoxFut, Sha256};
 use bytes::Bytes;
 use http_body::Frame;
 use http_body_util::BodyExt;
@@ -25,6 +25,7 @@ pub struct BlobBody {
     blob: BlobRef,
     plan: VecDeque<(u64, Range<u64>)>,
     remaining: u64,
+    full_read_sha: Option<Sha256>,
     fut: Option<BoxFut<'static, Result<Bytes>>>,
     pinned_at: Instant,
     pin_now: bool,
@@ -33,12 +34,14 @@ pub struct BlobBody {
 impl BlobBody {
     pub fn new(shared: Arc<Shared>, db: &str, blob: BlobRef, range: Range<u64>) -> BlobBody {
         let plan = chunk_plan(shared.cfg.blob_chunk_size as u64, range.clone()).into();
+        let full_read_sha = (range.start == 0 && range.end == blob.size).then(Sha256::new);
         BlobBody {
             shared,
             db: db.to_string(),
             blob,
             plan,
             remaining: range.end - range.start,
+            full_read_sha,
             fut: None,
             pinned_at: Instant::now(),
             pin_now: false,
@@ -49,6 +52,19 @@ impl BlobBody {
     pub fn pinned_first(mut self) -> BlobBody {
         self.pin_now = true;
         self
+    }
+
+    fn finish_full_read_sha(&mut self) -> Result<()> {
+        if let Some(hasher) = self.full_read_sha.take()
+            && hasher.finish() != self.blob.sha256
+        {
+            return Err(Error::internal(format!("corrupt blob {}: sha256 mismatch", self.blob.id)));
+        }
+        Ok(())
+    }
+
+    fn log_read_error(&self, err: &Error) {
+        baserunna_util::warn!("reading blob {} of {} failed: {err}", self.blob.id, self.db);
     }
 }
 
@@ -65,18 +81,34 @@ impl http_body::Body for BlobBody {
             if let Some(f) = this.fut.as_mut() {
                 return match f.as_mut().poll(cx) {
                     Poll::Pending => Poll::Pending,
-                    Poll::Ready(r) => {
+                    Poll::Ready(result) => {
                         this.fut = None;
-                        if let Ok(b) = &r {
-                            this.remaining = this.remaining.saturating_sub(b.len() as u64);
+                        let frame = result.and_then(|chunk_bytes| {
+                            this.remaining = this.remaining.saturating_sub(chunk_bytes.len() as u64);
+                            if let Some(hasher) = &mut this.full_read_sha {
+                                hasher.update(&chunk_bytes);
+                                if this.plan.is_empty() {
+                                    this.finish_full_read_sha()?;
+                                }
+                            }
+                            Ok(Frame::data(chunk_bytes))
+                        });
+                        if let Err(err) = &frame {
+                            this.log_read_error(err);
                         }
-                        Poll::Ready(Some(r.map(Frame::data)))
+                        Poll::Ready(Some(frame))
                     }
                 };
             }
             match this.plan.pop_front() {
-                None => return Poll::Ready(None),
-                Some((ci, r)) => {
+                None => match this.finish_full_read_sha() {
+                    Ok(()) => return Poll::Ready(None),
+                    Err(err) => {
+                        this.log_read_error(&err);
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                },
+                Some((chunk_index, chunk_range)) => {
                     let shared = this.shared.clone();
                     let db = this.db.clone();
                     let blob = this.blob.clone();
@@ -89,7 +121,7 @@ impl http_body::Body for BlobBody {
                         if pin && let Err(e) = blob::pin(&shared, &db, &blob.id).await {
                             baserunna_util::warn!("could not pin blob {} of {db} for a long read: {e}", blob.id);
                         }
-                        read_chunk(&shared, &db, &blob, ci, r).await
+                        read_chunk(&shared, &db, &blob, chunk_index, chunk_range).await
                     }));
                 }
             }
@@ -97,7 +129,7 @@ impl http_body::Body for BlobBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.fut.is_none() && self.plan.is_empty()
+        self.fut.is_none() && self.plan.is_empty() && self.full_read_sha.is_none()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {

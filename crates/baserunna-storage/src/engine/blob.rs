@@ -4,12 +4,17 @@
 use super::db::Db;
 use super::types::{BlobRef, make_blob_id};
 use super::{EngineConfig, Shared, blob_chunk_key, pin_key};
+use crate::crc32c::{crc32c, extend};
 use crate::store::{GetOpts, PutMode};
 use baserunna_util::Sha256;
 use baserunna_util::error::{Error, Result};
 use bytes::Bytes;
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Data bytes per checksummed block inside a blob chunk object.
+const BLOB_BLOCK_SIZE: usize = 64 * 1024;
+const CHECKSUM_LEN: usize = 4;
 
 pub struct BlobWriter {
     shared: Arc<Shared>,
@@ -69,13 +74,6 @@ impl BlobWriter {
         self
     }
 
-    async fn flush_chunk(&mut self, data: Bytes) -> Result<()> {
-        let key = blob_chunk_key(&self.db, &self.id, self.next_chunk);
-        self.shared.retry.run(|| self.shared.store.put(&key, data.clone(), PutMode::Overwrite)).await?;
-        self.next_chunk += 1;
-        Ok(())
-    }
-
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
         self.size += data.len() as u64;
         if self.size > self.shared.cfg.blob_max {
@@ -92,8 +90,8 @@ impl BlobWriter {
             self.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
             if self.buf.len() == cs {
-                let chunk = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(cs.min(1 << 20))));
-                self.flush_chunk(chunk).await?;
+                let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(cs.min(1 << 20)));
+                self.flush_chunk(&chunk).await?;
             }
         }
         Ok(())
@@ -101,14 +99,11 @@ impl BlobWriter {
 
     pub async fn finish(mut self) -> Result<BlobRef> {
         if !self.buf.is_empty() {
-            let chunk = Bytes::from(std::mem::take(&mut self.buf));
-            self.flush_chunk(chunk).await?;
+            let chunk = std::mem::take(&mut self.buf);
+            self.flush_chunk(&chunk).await?;
         }
         let r = BlobRef { id: self.id, size: self.size, sha256: self.sha.finish(), content_type: self.content_type };
-        // Descriptor object so a staged blob can be bound by id later.
-        let mut w = baserunna_util::codec::Writer::new();
-        r.encode(&mut w);
-        let meta = Bytes::from(w.into_inner());
+        let meta = encode_blob_meta(&r);
         let key = blob_meta_key(&self.db, &r.id);
         self.shared.retry.run(|| self.shared.store.put(&key, meta.clone(), PutMode::Overwrite)).await?;
         if let Some(g) = self.quota.take() {
@@ -116,13 +111,21 @@ impl BlobWriter {
         }
         Ok(r)
     }
+
+    async fn flush_chunk(&mut self, chunk_data: &[u8]) -> Result<()> {
+        let key = blob_chunk_key(&self.db, &self.id, self.next_chunk);
+        let encoded = encode_chunk(&self.id, self.next_chunk, chunk_data);
+        self.shared.retry.run(|| self.shared.store.put(&key, encoded.clone(), PutMode::Overwrite)).await?;
+        self.next_chunk += 1;
+        Ok(())
+    }
 }
 
 pub fn blob_meta_key(db: &str, id: &str) -> String {
     format!("{}meta", super::blob_prefix(db, id))
 }
 
-/// Load the descriptor of a blob by id.
+/// Loads and verifies the checksummed descriptor of a staged blob by id.
 pub async fn load_staged(shared: &Shared, db: &str, id: &str) -> Result<BlobRef> {
     if !super::types::valid_object_id(id) {
         return Err(Error::invalid(format!("invalid blob id {id:?}")));
@@ -132,11 +135,11 @@ pub async fn load_staged(shared: &Shared, db: &str, id: &str) -> Result<BlobRef>
         crate::store::StoreError::NotFound => Error::not_found(format!("blob {id} not found")),
         other => other.into(),
     })?;
-    let r = BlobRef::decode(&mut baserunna_util::codec::Reader::new(&g.data))?;
-    if r.id != id {
-        return Err(Error::internal("blob descriptor mismatch"));
+    let blob_ref = decode_blob_meta(&g.data)?;
+    if blob_ref.id != id {
+        return Err(Error::internal("corrupt blob metadata: descriptor id mismatch"));
     }
-    Ok(r)
+    Ok(blob_ref)
 }
 
 /// Interval at which long-running blob reads write and renew pins.
@@ -190,12 +193,26 @@ pub fn chunk_plan(chunk_size: u64, range: Range<u64>) -> Vec<(u64, Range<u64>)> 
     out
 }
 
-/// Reads a byte range from chunk `ci` of `blob`.
-pub async fn read_chunk(shared: &Shared, db: &str, blob: &BlobRef, ci: u64, r: Range<u64>) -> Result<Bytes> {
-    let key = blob_chunk_key(db, &blob.id, ci);
-    let g = shared
+/// Reads and verifies a logical byte range from chunk `chunk_index` of `blob`.
+pub async fn read_chunk(
+    shared: &Shared,
+    db: &str,
+    blob: &BlobRef,
+    chunk_index: u64,
+    logical_range: Range<u64>,
+) -> Result<Bytes> {
+    let chunk_len = chunk_data_len(blob.size, shared.cfg.blob_chunk_size as u64, chunk_index);
+    if logical_range.start > logical_range.end || logical_range.end > chunk_len {
+        return Err(Error::invalid("blob chunk range out of bounds"));
+    }
+    if logical_range.is_empty() {
+        return Ok(Bytes::new());
+    }
+    let stored_range = chunk_stored_range(chunk_len, logical_range.clone());
+    let key = blob_chunk_key(db, &blob.id, chunk_index);
+    let got = shared
         .retry
-        .run(|| shared.store.get(&key, GetOpts { range: Some(r.clone()), ..Default::default() }))
+        .run(|| shared.store.get(&key, GetOpts { range: Some(stored_range.clone()), ..Default::default() }))
         .await
         .map_err(|e| match e {
             crate::store::StoreError::NotFound => {
@@ -203,22 +220,124 @@ pub async fn read_chunk(shared: &Shared, db: &str, blob: &BlobRef, ci: u64, r: R
             }
             other => other.into(),
         })?;
-    if g.data.len() as u64 != r.end - r.start {
-        return Err(Error::internal("short blob chunk read"));
+    if got.data.len() as u64 != stored_range.end - stored_range.start {
+        return Err(Error::internal(format!("corrupt blob {} chunk {chunk_index}: short read", blob.id)));
     }
-    Ok(g.data)
+    decode_chunk_blocks(&blob.id, chunk_index, chunk_len, logical_range, &got.data)
 }
 
-/// Reads a byte range of `blob` into memory.
+/// Reads a byte range of `blob` into memory, verifying per-block checksums and
+/// full-blob SHA-256 on full reads.
 pub async fn read_range(shared: &Shared, db: &str, blob: &BlobRef, range: Range<u64>) -> Result<Bytes> {
     if range.start > range.end || range.end > blob.size {
         return Err(Error::invalid("blob range out of bounds"));
     }
+    let is_full_read = range.start == 0 && range.end == blob.size;
     let mut out = Vec::with_capacity((range.end - range.start) as usize);
-    for (ci, r) in chunk_plan(shared.cfg.blob_chunk_size as u64, range) {
-        out.extend_from_slice(&read_chunk(shared, db, blob, ci, r).await?);
+    for (chunk_index, chunk_range) in chunk_plan(shared.cfg.blob_chunk_size as u64, range) {
+        out.extend_from_slice(&read_chunk(shared, db, blob, chunk_index, chunk_range).await?);
+    }
+    if is_full_read {
+        let mut hasher = Sha256::new();
+        hasher.update(&out);
+        if hasher.finish() != blob.sha256 {
+            return Err(Error::internal(format!("corrupt blob {}: sha256 mismatch", blob.id)));
+        }
     }
     Ok(Bytes::from(out))
+}
+
+fn encode_blob_meta(blob_ref: &BlobRef) -> Bytes {
+    let mut writer = baserunna_util::codec::Writer::new();
+    blob_ref.encode(&mut writer);
+    let checksum = crc32c(&writer.buf);
+    writer.u32(checksum);
+    Bytes::from(writer.into_inner())
+}
+
+fn decode_blob_meta(encoded: &[u8]) -> Result<BlobRef> {
+    let Some(body_len) = encoded.len().checked_sub(CHECKSUM_LEN) else {
+        return Err(Error::internal("corrupt blob metadata: too short"));
+    };
+    let (body, checksum_bytes) = encoded.split_at(body_len);
+    let stored_checksum = u32::from_le_bytes(checksum_bytes.try_into().expect("4-byte checksum"));
+    if crc32c(body) != stored_checksum {
+        return Err(Error::internal("corrupt blob metadata: checksum mismatch"));
+    }
+    let mut reader = baserunna_util::codec::Reader::new(body);
+    let blob_ref = BlobRef::decode(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(Error::internal("corrupt blob metadata: trailing bytes"));
+    }
+    Ok(blob_ref)
+}
+
+fn encode_chunk(blob_id: &str, chunk_index: u64, chunk_data: &[u8]) -> Bytes {
+    let block_count = chunk_data.len().div_ceil(BLOB_BLOCK_SIZE);
+    let mut encoded = Vec::with_capacity(chunk_data.len() + block_count * CHECKSUM_LEN);
+    for (block_index, block_data) in chunk_data.chunks(BLOB_BLOCK_SIZE).enumerate() {
+        encoded.extend_from_slice(block_data);
+        let checksum = block_checksum(blob_id, chunk_index, block_index as u64, block_data);
+        encoded.extend_from_slice(&checksum.to_le_bytes());
+    }
+    Bytes::from(encoded)
+}
+
+fn chunk_data_len(blob_size: u64, chunk_size: u64, chunk_index: u64) -> u64 {
+    let chunk_start = chunk_index.saturating_mul(chunk_size);
+    blob_size.saturating_sub(chunk_start).min(chunk_size)
+}
+
+fn chunk_stored_range(chunk_len: u64, logical_range: Range<u64>) -> Range<u64> {
+    let block_size = BLOB_BLOCK_SIZE as u64;
+    let block_stride = (BLOB_BLOCK_SIZE + CHECKSUM_LEN) as u64;
+    let first_block = logical_range.start / block_size;
+    let last_block = (logical_range.end - 1) / block_size;
+    let stored_start = first_block * block_stride;
+    let last_block_data_len = (chunk_len - last_block * block_size).min(block_size);
+    let stored_end = last_block * block_stride + last_block_data_len + CHECKSUM_LEN as u64;
+    stored_start..stored_end
+}
+
+fn decode_chunk_blocks(
+    blob_id: &str,
+    chunk_index: u64,
+    chunk_len: u64,
+    logical_range: Range<u64>,
+    stored_blocks: &[u8],
+) -> Result<Bytes> {
+    let block_size = BLOB_BLOCK_SIZE as u64;
+    let first_block = logical_range.start / block_size;
+    let last_block = (logical_range.end - 1) / block_size;
+    let mut output = Vec::with_capacity((logical_range.end - logical_range.start) as usize);
+    let mut cursor = 0usize;
+    for block_index in first_block..=last_block {
+        let block_logical_start = block_index * block_size;
+        let block_data_len = (chunk_len - block_logical_start).min(block_size) as usize;
+        let block_data = &stored_blocks[cursor..cursor + block_data_len];
+        let checksum_bytes = &stored_blocks[cursor + block_data_len..cursor + block_data_len + CHECKSUM_LEN];
+        cursor += block_data_len + CHECKSUM_LEN;
+
+        let stored_checksum = u32::from_le_bytes(checksum_bytes.try_into().expect("4-byte checksum"));
+        let expected_checksum = block_checksum(blob_id, chunk_index, block_index, block_data);
+        if stored_checksum != expected_checksum {
+            return Err(Error::internal(format!(
+                "corrupt blob {blob_id} chunk {chunk_index} block {block_index}: checksum mismatch"
+            )));
+        }
+
+        let slice_start = logical_range.start.saturating_sub(block_logical_start) as usize;
+        let slice_end = (logical_range.end - block_logical_start).min(block_data_len as u64) as usize;
+        output.extend_from_slice(&block_data[slice_start..slice_end]);
+    }
+    Ok(Bytes::from(output))
+}
+
+fn block_checksum(blob_id: &str, chunk_index: u64, block_index: u64, block_data: &[u8]) -> u32 {
+    let mut crc = crc32c(blob_id.as_bytes());
+    crc = extend(crc, &chunk_index.to_le_bytes());
+    crc = extend(crc, &block_index.to_le_bytes());
+    extend(crc, block_data)
 }
 
 #[cfg(test)]
@@ -240,5 +359,32 @@ mod tests {
         assert_eq!(chunk_plan(10, 0..10), vec![(0, 0..10)]);
         assert_eq!(chunk_plan(10, 5..25), vec![(0, 5..10), (1, 0..10), (2, 0..5)]);
         assert_eq!(chunk_plan(10, 20..21), vec![(2, 0..1)]);
+    }
+
+    #[test]
+    fn chunk_blocks_round_trip_and_detect_block_shift() {
+        let chunk_data: Vec<u8> = (0..(BLOB_BLOCK_SIZE * 2 + 17)).map(|i| (i % 251) as u8).collect();
+        let encoded = encode_chunk("blob-a", 0, &chunk_data);
+        let chunk_len = chunk_data.len() as u64;
+
+        let cross_boundary = (BLOB_BLOCK_SIZE as u64 - 10)..(BLOB_BLOCK_SIZE as u64 + 10);
+        let stored_range = chunk_stored_range(chunk_len, cross_boundary.clone());
+        let decoded = decode_chunk_blocks(
+            "blob-a",
+            0,
+            chunk_len,
+            cross_boundary.clone(),
+            &encoded[stored_range.start as usize..stored_range.end as usize],
+        )
+        .unwrap();
+        assert_eq!(decoded.as_ref(), &chunk_data[cross_boundary.start as usize..cross_boundary.end as usize]);
+
+        // Serving block 1 bytes in place of block 0 must fail block-index checksum verification.
+        let block_stride = BLOB_BLOCK_SIZE + CHECKSUM_LEN;
+        let block1_bytes = &encoded[block_stride..block_stride * 2];
+        assert!(decode_chunk_blocks("blob-a", 0, chunk_len, 0..100, block1_bytes).is_err());
+        // Serving the same chunk under a different blob ID or chunk index must also fail.
+        assert!(decode_chunk_blocks("blob-b", 0, chunk_len, 0..100, &encoded[..block_stride]).is_err());
+        assert!(decode_chunk_blocks("blob-a", 1, chunk_len, 0..100, &encoded[..block_stride]).is_err());
     }
 }

@@ -706,3 +706,11 @@ only.
       copies the full HTML string several times. A single 15.5 MiB string of
       `"` peaked at 589 MiB on the table page and 713 MiB on the transaction
       runner inside `baserunna-server`.
+- [ ] [untriaged · Tenant resource exhaustion] **Compare blob values chunk by
+      chunk in `check` operations.** `Op::Check` in `ops.rs` loads the full
+      stored value with `value_bytes` before comparing it against the expected
+      value, buffering an entire large blob in worker memory at once.
+- [ ] [untriaged · Tenant resource exhaustion] **Limit total result bytes held
+      by a transaction.** `ops.rs` does not cap total accumulated result bytes
+      across operations inside a single transaction, so a transaction with many
+      large reads can grow worker memory without bound.

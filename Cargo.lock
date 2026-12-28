@@ -161,6 +161,7 @@ version = "0.1.0"
 dependencies = [
  "baserunna-api",
  "bytes",
+ "futures-util",
  "http",
  "parking_lot",
  "reqwest",

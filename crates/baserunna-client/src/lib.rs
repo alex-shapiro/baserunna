@@ -34,11 +34,12 @@ mod txn;
 pub use baserunna_api as api;
 pub use changes::{Change, ChangePage, ChangesRequest};
 pub use error::Error;
+pub use futures_util::Stream;
 pub use op::{Expect, KeyRange, NewBody, NewRecord, Op, Row};
 pub use result::{Entry, OpResult, Record, RecordBody, RecordPage, RowPage, ScanPage, TxnOutcome, Value};
 #[cfg(feature = "reqwest")]
 pub use transport::HttpTransport;
-pub use transport::{BoxFuture, Route, Transport, TransportError};
+pub use transport::{BoxFuture, ByteStream, Route, Transport, TransportError};
 pub use txn::{Committed, Retry, Txn, TxnError};
 pub use {bytes, http};
 
@@ -202,7 +203,7 @@ impl Client {
         format!("{:016x}{:016x}", (self.entropy)(), (self.entropy)())
     }
 
-    async fn attempt<E: Endpoint>(&self, endpoint: &E, path: &str, body: &Bytes) -> Result<E::Response, Error> {
+    fn build_request<E: Endpoint, B>(&self, endpoint: &E, path: &str, body: B) -> Result<http::Request<B>, Error> {
         let mut req = http::Request::builder().method(E::METHOD).uri(path).extension(Route(E::ROUTE));
         if let Some(t) = &self.token {
             req = req.header(http::header::AUTHORIZATION, format!("Bearer {t}"));
@@ -213,7 +214,11 @@ impl Client {
         if let Some(h) = req.headers_mut() {
             h.extend(endpoint.headers());
         }
-        let req = req.body(body.clone()).map_err(|e| TransportError::NotSent(e.to_string()))?;
+        Ok(req.body(body).map_err(|e| TransportError::NotSent(e.to_string()))?)
+    }
+
+    async fn attempt<E: Endpoint>(&self, endpoint: &E, path: &str, body: &Bytes) -> Result<E::Response, Error> {
+        let req = self.build_request(endpoint, path, body.clone())?;
         decode::<E>(path, self.transport.send(req).await?)
     }
 
@@ -294,72 +299,60 @@ impl Client {
     pub fn db(&self, name: &str) -> Db {
         Db { client: self.clone(), name: name.into() }
     }
-}
 
-/// Failure of a request after its final attempt.
-struct Failed {
-    /// Error to report to the caller.
-    error: Error,
-    /// Error from the final attempt if `error` came from an earlier attempt.
-    rejected: Option<Error>,
-}
+    /// Sends a streamed upload request and decodes the response in a single attempt.
+    async fn send_upload<E: Endpoint, S, Err>(&self, endpoint: &E, data: S) -> Result<E::Response, Error>
+    where
+        S: Stream<Item = Result<Bytes, Err>> + Send + 'static,
+        Err: std::fmt::Display,
+    {
+        let path = endpoint.path();
+        let body: ByteStream =
+            Box::pin(futures_util::StreamExt::map(data, |r| r.map_err(|e| TransportError::Unknown(e.to_string()))));
+        let (mut parts, body) =
+            self.transport.send_stream(self.build_request(endpoint, &path, Some(body))?).await?.into_parts();
+        let bytes = match transport::collect_bounded(body, STREAM_META_MAX).await? {
+            Some(b) => b,
+            None => {
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+                Bytes::new()
+            }
+        };
+        decode::<E>(&path, http::Response::from_parts(parts, bytes))
+    }
 
-fn decode<E: Endpoint>(path: &str, resp: http::Response<Bytes>) -> Result<E::Response, Error> {
-    let (parts, body) = resp.into_parts();
-    let status = parts.status.as_u16();
-    let declared = parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    if declared.is_some_and(|n| n != body.len()) {
-        let m = format!("{path} returned {} of {} bytes", body.len(), declared.unwrap_or_default());
-        return Err(TransportError::Unknown(m).into());
-    }
-    let retry_after_ms = parts
-        .headers
-        .get(http::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-        .map(|s| s.saturating_mul(1000));
-    let foreign = || Error::Foreign { status, retry_after_ms, path: path.into() };
-    if parts.status.is_success() {
-        return E::response(&parts, body.clone()).map_err(|reason| match is_json(&body) {
-            true => Error::Malformed { path: path.into(), reason },
-            false => foreign(),
-        });
-    }
-    match ErrorBody::decode(body) {
-        Ok(ErrorBody { error }) => {
-            let retry_after_ms = error.details.as_ref().and_then(|d| d.retry_after_ms).or(retry_after_ms);
-            Err(Error::Api { status, error, retry_after_ms })
+    /// Sends a streamed download request, retrying transient failures until headers arrive.
+    async fn open_download<E: Endpoint>(&self, endpoint: &E) -> Result<(E::Response, Option<u64>, ByteStream), Error> {
+        let path = endpoint.path();
+        let mut attempt = 1;
+        loop {
+            let res = async {
+                let (mut parts, body) =
+                    self.transport.send_stream(self.build_request(endpoint, &path, None)?).await?.into_parts();
+                let len =
+                    parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
+                if parts.status.is_success()
+                    && let Ok(head) = E::response(&parts, Bytes::new())
+                {
+                    return Ok((head, len, body));
+                }
+                let bytes = transport::collect_bounded(body, STREAM_META_MAX).await?.unwrap_or_default();
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+                Err(decode::<E>(&path, http::Response::from_parts(parts, bytes)).err().unwrap_or_else(|| {
+                    Error::Malformed { path: path.clone(), reason: "invalid response headers".into() }
+                }))
+            }
+            .await;
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e) if !e.is_transient(true) || attempt >= self.retry_policy.attempts => return Err(e),
+                Err(e) => {
+                    self.backoff(attempt, &e).await;
+                    attempt += 1;
+                }
+            }
         }
-        Err(_) => Err(foreign()),
     }
-}
-
-fn txn_request(ops: &[Op], idempotency_key: Option<&str>) -> api::TxnRequest {
-    api::TxnRequest {
-        ops: ops.iter().map(Op::to_api).collect(),
-        encoding: api::Encoding::Base64,
-        idempotency_key: idempotency_key.map(Into::into),
-        ..api::TxnRequest::default()
-    }
-}
-
-/// Returns a random value from a SipHash keyed with operating system randomness.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    RandomState::new().hash_one(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Returns true if `e` reports that the requested key is absent.
-fn missing_key(e: &api::ApiError) -> bool {
-    match e.details.as_ref().and_then(|d| d.missing) {
-        Some(m) => m == api::Missing::Key,
-        None => e.code == api::ErrorCode::NotFound && e.message == "key not found",
-    }
-}
-
-fn is_json(b: &[u8]) -> bool {
-    serde_json::from_slice::<serde::de::IgnoredAny>(b).is_ok()
 }
 
 /// Handle to a database on a [`Client`].
@@ -585,10 +578,27 @@ impl Db {
         self.client.send(&e, &api::Octets(data)).await
     }
 
+    /// Uploads a blob from a chunk stream for use in [`Op::PutBlob`]. Does not retry failed uploads.
+    pub async fn stage_blob_stream<S, E>(&self, data: S, content_type: &str) -> Result<api::BlobMeta, Error>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        E: std::fmt::Display,
+    {
+        let e = api::StageBlob { db: self.name.clone(), content_type: Some(content_type.into()) };
+        self.client.send_upload(&e, data).await
+    }
+
     /// Reads a blob or a byte range of a blob.
     pub async fn read_blob(&self, blob_id: &str, range: Option<api::ByteRange>) -> Result<api::Content, Error> {
         let e = api::ReadBlob { db: self.name.clone(), blob_id: blob_id.into(), range };
         self.client.send(&e, &api::NoBody {}).await
+    }
+
+    /// Reads a blob or a byte range of a blob as a stream of chunks.
+    pub async fn read_blob_stream(&self, blob_id: &str, range: Option<api::ByteRange>) -> Result<ContentStream, Error> {
+        let e = api::ReadBlob { db: self.name.clone(), blob_id: blob_id.into(), range };
+        let (c, len, body) = self.client.open_download(&e).await?;
+        Ok(ContentStream::new(c, len, body))
     }
 
     /// Reads the value at `key`, or returns `None` if `key` is absent.
@@ -600,6 +610,24 @@ impl Db {
         let e = api::GetValue { db: self.name.clone(), key: key.into(), range };
         match self.client.send(&e, &api::NoBody {}).await {
             Ok(v) => Ok(Some(v)),
+            Err(Error::Api { error, .. }) if missing_key(&error) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads the value at `key` as a stream of chunks, or returns `None` if `key` is absent.
+    pub async fn get_value_stream(
+        &self,
+        key: impl Into<Bytes>,
+        range: Option<api::ByteRange>,
+    ) -> Result<Option<KvValueStream>, Error> {
+        let e = api::GetValue { db: self.name.clone(), key: key.into(), range };
+        match self.client.open_download(&e).await {
+            Ok((v, len, body)) => Ok(Some(KvValueStream {
+                content: ContentStream::new(v.content, len, body),
+                version: v.version,
+                expires_at: v.expires_at,
+            })),
             Err(Error::Api { error, .. }) if missing_key(&error) => Ok(None),
             Err(e) => Err(e),
         }
@@ -627,6 +655,138 @@ impl Db {
         };
         self.exactly_once(request, |w| w, |c| api::Written { version: c.version }).await
     }
+
+    /// Writes a chunk stream to `key` in a single attempt.
+    ///
+    /// If the outcome is unknown, this method queries the commit status on the server.
+    pub async fn put_value_stream<S, E>(
+        &self,
+        key: impl Into<Bytes>,
+        data: S,
+        options: api::PutOptions,
+    ) -> Result<api::Written, Error>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        E: std::fmt::Display,
+    {
+        let id = self.client.random_id();
+        let started = tokio::time::Instant::now();
+        let e = api::PutValue { db: self.name.clone(), key: key.into(), options, idempotency_key: Some(id.clone()) };
+        match self.client.send_upload(&e, data).await {
+            Ok(w) => Ok(w),
+            Err(err) if err.outcome() == api::Outcome::Unknown => self
+                .resolve(&format!("key:{id}"), started, err, None)
+                .await
+                .map(|c| api::Written { version: c.version }),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Streamed payload and content headers of a value or blob read.
+pub struct ContentStream {
+    pub content_type: Option<String>,
+    pub content_range: Option<String>,
+    pub content_length: Option<u64>,
+    pub body: ByteStream,
+}
+
+impl ContentStream {
+    /// Reads the next chunk from the response body stream.
+    pub async fn next(&mut self) -> Option<Result<Bytes, TransportError>> {
+        futures_util::StreamExt::next(&mut self.body).await
+    }
+
+    fn new(c: api::Content, content_length: Option<u64>, body: ByteStream) -> ContentStream {
+        ContentStream { content_type: c.content_type, content_range: c.content_range, content_length, body }
+    }
+}
+
+impl std::fmt::Debug for ContentStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentStream")
+            .field("content_type", &self.content_type)
+            .field("content_range", &self.content_range)
+            .field("content_length", &self.content_length)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Streamed value and metadata returned by [`Db::get_value_stream`].
+#[derive(Debug)]
+pub struct KvValueStream {
+    pub content: ContentStream,
+    pub version: u64,
+    /// Expiration time in milliseconds since the Unix epoch.
+    pub expires_at: Option<u64>,
+}
+
+const STREAM_META_MAX: usize = 64 * 1024;
+
+/// Failure of a request after its final attempt.
+struct Failed {
+    /// Error to report to the caller.
+    error: Error,
+    /// Error from the final attempt if `error` came from an earlier attempt.
+    rejected: Option<Error>,
+}
+
+fn decode<E: Endpoint>(path: &str, resp: http::Response<Bytes>) -> Result<E::Response, Error> {
+    let (parts, body) = resp.into_parts();
+    let status = parts.status.as_u16();
+    let declared = parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    if declared.is_some_and(|n| n != body.len()) {
+        let m = format!("{path} returned {} of {} bytes", body.len(), declared.unwrap_or_default());
+        return Err(TransportError::Unknown(m).into());
+    }
+    let retry_after_ms = parts
+        .headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .map(|s| s.saturating_mul(1000));
+    let foreign = || Error::Foreign { status, retry_after_ms, path: path.into() };
+    if parts.status.is_success() {
+        return E::response(&parts, body.clone()).map_err(|reason| match is_json(&body) {
+            true => Error::Malformed { path: path.into(), reason },
+            false => foreign(),
+        });
+    }
+    match ErrorBody::decode(body) {
+        Ok(ErrorBody { error }) => {
+            let retry_after_ms = error.details.as_ref().and_then(|d| d.retry_after_ms).or(retry_after_ms);
+            Err(Error::Api { status, error, retry_after_ms })
+        }
+        Err(_) => Err(foreign()),
+    }
+}
+
+fn txn_request(ops: &[Op], idempotency_key: Option<&str>) -> api::TxnRequest {
+    api::TxnRequest {
+        ops: ops.iter().map(Op::to_api).collect(),
+        encoding: api::Encoding::Base64,
+        idempotency_key: idempotency_key.map(Into::into),
+        ..api::TxnRequest::default()
+    }
+}
+
+/// Returns a random value from a SipHash keyed with operating system randomness.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    RandomState::new().hash_one(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Returns true if `e` reports that the requested key is absent.
+fn missing_key(e: &api::ApiError) -> bool {
+    match e.details.as_ref().and_then(|d| d.missing) {
+        Some(m) => m == api::Missing::Key,
+        None => e.code == api::ErrorCode::NotFound && e.message == "key not found",
+    }
+}
+
+fn is_json(b: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(b).is_ok()
 }
 
 #[cfg(test)]

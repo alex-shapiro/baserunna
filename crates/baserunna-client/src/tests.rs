@@ -864,3 +864,113 @@ async fn missing_key_returns_none_and_missing_database_returns_error() {
         assert_eq!(matches!(got, Ok(None)), missing_key, "{got:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn streamed_endpoints_work_over_default_transport() {
+    let chunks = |items: &[&'static [u8]]| {
+        futures_util::stream::iter(
+            items.iter().map(|b| Ok::<Bytes, &'static str>(Bytes::from_static(b))).collect::<Vec<_>>(),
+        )
+    };
+    let meta = r#"{"blob_id":"0123456789abcdef0123456789abcdef","size":11,"sha256":"aa","content_type":"application/octet-stream"}"#;
+    let missing =
+        r#"{"error":{"code":"not_found","message":"key not found","retryable":false,"details":{"missing":"key"}}}"#;
+    let committed = r#"{"status":"committed","version":12,"commit_id":"000000000000000c","appends":[]}"#;
+    let (c, s) = script(vec![
+        resp(201, &[], meta),
+        resp(206, &[("content-range", "bytes 0-10/11"), ("content-length", "11")], "hello world"),
+        api_err(503, "unavailable", r#"{"outcome":"not_applied"}"#),
+        resp(200, &[("x-baserunna-version", "7"), ("content-length", "2")], "ok"),
+        resp(404, &[], missing),
+    ]);
+    let db = c.db("s");
+    let up = db.stage_blob_streamed(chunks(&[b"hello ", b"world"]), "application/octet-stream").await.unwrap();
+    let mut dl = db.read_blob_streamed(&up.blob_id, Some(api::ByteRange::Span { start: 0, end: 10 })).await.unwrap();
+    assert_eq!((up.size, dl.content_range.as_deref(), dl.content_length), (11, Some("bytes 0-10/11"), Some(11)));
+    assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"hello world"));
+    let mut val = db.get_value_streamed("k", None).await.unwrap().unwrap();
+    assert_eq!((val.version, val.content.next().await.unwrap().unwrap()), (7, Bytes::from_static(b"ok")));
+    assert!(db.get_value_streamed("absent", None).await.unwrap().is_none() && sent(&s) == 5);
+    let (c, s) = script(vec![Err(TransportError::Unknown("reset".into())), resp(200, &[], committed)]);
+    let w = c.db("s").put_value_streamed("k", chunks(&[b"v"]), api::PutOptions::default()).await.unwrap();
+    assert_eq!((w.version, sent(&s)), (12, 2));
+}
+
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn http_transport_streams_without_buffering() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{Notify, mpsc};
+
+    struct ChannelStream(mpsc::Receiver<Result<Bytes, &'static str>>);
+    impl futures_util::Stream for ChannelStream {
+        type Item = Result<Bytes, &'static str>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (got_chunk1, send_part2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (got_chunk1_s, send_part2_s) = (got_chunk1.clone(), send_part2.clone());
+    let server = tokio::spawn(async move {
+        let mut tmp = [0u8; 4096];
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        while !buf.windows(6).any(|w| w == b"chunk1") {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        got_chunk1_s.notify_one();
+        while !buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = r#"{"blob_id":"0123456789abcdef0123456789abcdef","size":12,"sha256":"00","content_type":"application/octet-stream"}"#;
+        sock.write_all(
+            format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        sock.shutdown().await.unwrap();
+
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut tmp).await.unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").await.unwrap();
+        send_part2_s.notified().await;
+        sock.write_all(b"world").await.unwrap();
+        sock.shutdown().await.unwrap();
+
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut tmp).await.unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npart").await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+
+    let db = Client::new(HttpTransport::new(&format!("http://{addr}")))
+        .with_retry_policy(RetryPolicy { attempts: 1, ..RetryPolicy::default() })
+        .db("repos");
+    let (tx, rx) = mpsc::channel(1);
+    let db_up = db.clone();
+    let up =
+        tokio::spawn(async move { db_up.stage_blob_streamed(ChannelStream(rx), "application/octet-stream").await });
+    tx.send(Ok(Bytes::from_static(b"chunk1"))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), got_chunk1.notified()).await.expect("chunk1 streamed");
+    tx.send(Ok(Bytes::from_static(b"chunk2"))).await.unwrap();
+    drop(tx);
+    assert_eq!(up.await.unwrap().unwrap().size, 12);
+
+    let mut dl = db.read_blob_streamed("b1", None).await.unwrap();
+    assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"hello"));
+    send_part2.notify_one();
+    assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"world"));
+
+    let dl = db.read_blob_streamed("b2", None).await.unwrap();
+    assert!(matches!(transport::collect_byte_stream(dl.body, 1024).await, Err(TransportError::Unknown(_))));
+    server.await.unwrap();
+}

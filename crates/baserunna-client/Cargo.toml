@@ -12,12 +12,13 @@ reqwest = ["dep:reqwest"]
 [dependencies]
 baserunna-api.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-reqwest = { workspace = true, features = ["rustls"], optional = true }
+reqwest = { workspace = true, features = ["rustls", "stream"], optional = true }
 
 [dev-dependencies]
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "test-util"] }

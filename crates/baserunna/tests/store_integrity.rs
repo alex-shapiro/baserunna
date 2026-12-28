@@ -1140,17 +1140,17 @@ async fn blob_cells(m: &mut Matrix, d: &mut Deployment, b: &BlobData, faults: Ve
 }
 
 #[test]
-#[ignore = "TODO: Verify blob chunks on read"]
 fn damaged_blob_chunks_are_detected() {
     run_paused(async {
         let mut d = Deployment::start(|_| {}, None).await;
         let b = BlobData::write(&d).await;
         let mut m = Matrix::default();
-        let mut faults = flips_and_truncations(100_000);
+        let chunk_len = d.object(&b.chunk_key("blob1")).len();
+        let mut faults = flips_and_truncations(chunk_len);
         let (larger, equal) = (d.object(&b.chunk_key("blob2")), d.object(&b.chunk_key("blob3")));
         faults.push(("(c) chunk of a 120,000-byte blob".into(), Fault::Replace(larger)));
         faults.push(("(c) chunk of another 100,000-byte blob".into(), Fault::Replace(equal)));
-        faults.push(("(d) range served 1 byte late".into(), Fault::ShiftRange { from: 40_000, by: 1 }));
+        faults.push(("(d) range served 1 byte late".into(), Fault::ShiftRange { from: 0, by: 1 }));
         blob_cells(&mut m, &mut d, &b, faults).await;
         eprintln!("{}", m.table());
         m.assert_safe();
@@ -1194,7 +1194,6 @@ async fn bound_blob(d: &Deployment, db_id: &str, key: &str) -> Json {
 }
 
 #[test]
-#[ignore = "TODO: Add a checksum to blob metadata objects"]
 fn damaged_staged_blob_metadata_is_detected() {
     run_paused(async {
         let d = Deployment::start(|_| {}, None).await;

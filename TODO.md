@@ -93,21 +93,6 @@ only.
       10 s while the flush continued for 190 s without binding any rows. A 32
       MiB body can reference up to 1.6 million partitions (calculated). Test:
       `bulk_insert_partitions_are_limited` in `tests/event_ingest_limits.rs`.
-- [ ] [blocker · Store fault detection] **Verify blob chunks on read.** Add
-      per-block checksums to blob chunks and verify them on full and ranged
-      reads. `blob::read_chunk` checks only the chunk byte length, and full blob
-      reads do not verify `BlobRef.sha256`. Flipped bits, substituted chunks,
-      and shifted byte ranges were served to the client as valid data. A
-      truncated chunk fails only after the node sends `200`, delivering a short
-      body without logging a warning. Test: `damaged_blob_chunks_are_detected`
-      in `tests/store_integrity.rs`.
-- [ ] [blocker · Store fault detection] **Add a checksum to blob metadata
-      objects.** Protect staged blob metadata objects with a checksum and verify
-      it in `load_staged`. `load_staged` checks only the blob ID, so bit flips
-      in `size`, `sha256`, or the content type are committed into the LSM tree
-      at bind. A smaller size truncates later reads without an error, and a
-      larger size makes the key unreadable. Test:
-      `damaged_staged_blob_metadata_is_detected` in `tests/store_integrity.rs`.
 - [ ] [blocker · Store fault detection] **Report persistent maintenance
       failures and back off.** Increment an error counter, log at `error`
       level, and back off if background maintenance fails. With a single

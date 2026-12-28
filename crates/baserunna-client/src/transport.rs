@@ -19,14 +19,14 @@ pub trait Transport: Send + Sync {
     /// Sends a request with an optional streamed body and returns a streamed response.
     ///
     /// The default implementation buffers the request body and calls [`Transport::send`].
-    fn send_stream(
+    fn send_streamed(
         &self,
         req: http::Request<Option<ByteStream>>,
     ) -> BoxFuture<'_, Result<http::Response<ByteStream>, TransportError>> {
         Box::pin(async move {
             let (parts, body) = req.into_parts();
             let bytes = match body {
-                Some(s) => collect_bounded(s, usize::MAX)
+                Some(s) => collect_byte_stream(s, usize::MAX)
                     .await
                     .map_err(|e| TransportError::NotSent(e.to_string()))?
                     .unwrap_or_default(),
@@ -49,11 +49,11 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
         (**self).send(req)
     }
 
-    fn send_stream(
+    fn send_streamed(
         &self,
         req: http::Request<Option<ByteStream>>,
     ) -> BoxFuture<'_, Result<http::Response<ByteStream>, TransportError>> {
-        (**self).send_stream(req)
+        (**self).send_streamed(req)
     }
 }
 
@@ -142,7 +142,7 @@ mod http_transport {
             })
         }
 
-        fn send_stream(
+        fn send_streamed(
             &self,
             req: http::Request<Option<ByteStream>>,
         ) -> BoxFuture<'_, Result<http::Response<ByteStream>, TransportError>> {
@@ -186,7 +186,10 @@ mod http_transport {
 }
 
 /// Reads all chunks from `stream` up to `max_bytes`, or returns `Ok(None)` if it exceeds `max_bytes`.
-pub(crate) async fn collect_bounded(mut stream: ByteStream, max_bytes: usize) -> Result<Option<Bytes>, TransportError> {
+pub(crate) async fn collect_byte_stream(
+    mut stream: ByteStream,
+    max_bytes: usize,
+) -> Result<Option<Bytes>, TransportError> {
     let mut out = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;

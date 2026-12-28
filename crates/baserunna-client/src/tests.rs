@@ -866,7 +866,7 @@ async fn missing_key_returns_none_and_missing_database_returns_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn streaming_endpoints_work_over_default_transport() {
+async fn streamed_endpoints_work_over_default_transport() {
     let chunks = |items: &[&'static [u8]]| {
         futures_util::stream::iter(
             items.iter().map(|b| Ok::<Bytes, &'static str>(Bytes::from_static(b))).collect::<Vec<_>>(),
@@ -884,15 +884,15 @@ async fn streaming_endpoints_work_over_default_transport() {
         resp(404, &[], missing),
     ]);
     let db = c.db("s");
-    let up = db.stage_blob_stream(chunks(&[b"hello ", b"world"]), "application/octet-stream").await.unwrap();
-    let mut dl = db.read_blob_stream(&up.blob_id, Some(api::ByteRange::Span { start: 0, end: 10 })).await.unwrap();
+    let up = db.stage_blob_streamed(chunks(&[b"hello ", b"world"]), "application/octet-stream").await.unwrap();
+    let mut dl = db.read_blob_streamed(&up.blob_id, Some(api::ByteRange::Span { start: 0, end: 10 })).await.unwrap();
     assert_eq!((up.size, dl.content_range.as_deref(), dl.content_length), (11, Some("bytes 0-10/11"), Some(11)));
     assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"hello world"));
-    let mut val = db.get_value_stream("k", None).await.unwrap().unwrap();
+    let mut val = db.get_value_streamed("k", None).await.unwrap().unwrap();
     assert_eq!((val.version, val.content.next().await.unwrap().unwrap()), (7, Bytes::from_static(b"ok")));
-    assert!(db.get_value_stream("absent", None).await.unwrap().is_none() && sent(&s) == 5);
+    assert!(db.get_value_streamed("absent", None).await.unwrap().is_none() && sent(&s) == 5);
     let (c, s) = script(vec![Err(TransportError::Unknown("reset".into())), resp(200, &[], committed)]);
-    let w = c.db("s").put_value_stream("k", chunks(&[b"v"]), api::PutOptions::default()).await.unwrap();
+    let w = c.db("s").put_value_streamed("k", chunks(&[b"v"]), api::PutOptions::default()).await.unwrap();
     assert_eq!((w.version, sent(&s)), (12, 2));
 }
 
@@ -903,7 +903,7 @@ async fn http_transport_streams_without_buffering() {
     use tokio::sync::{Notify, mpsc};
 
     struct ChannelStream(mpsc::Receiver<Result<Bytes, &'static str>>);
-    impl Stream for ChannelStream {
+    impl futures_util::Stream for ChannelStream {
         type Item = Result<Bytes, &'static str>;
         fn poll_next(
             mut self: std::pin::Pin<&mut Self>,
@@ -957,19 +957,20 @@ async fn http_transport_streams_without_buffering() {
         .db("repos");
     let (tx, rx) = mpsc::channel(1);
     let db_up = db.clone();
-    let up = tokio::spawn(async move { db_up.stage_blob_stream(ChannelStream(rx), "application/octet-stream").await });
+    let up =
+        tokio::spawn(async move { db_up.stage_blob_streamed(ChannelStream(rx), "application/octet-stream").await });
     tx.send(Ok(Bytes::from_static(b"chunk1"))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), got_chunk1.notified()).await.expect("chunk1 streamed");
     tx.send(Ok(Bytes::from_static(b"chunk2"))).await.unwrap();
     drop(tx);
     assert_eq!(up.await.unwrap().unwrap().size, 12);
 
-    let mut dl = db.read_blob_stream("b1", None).await.unwrap();
+    let mut dl = db.read_blob_streamed("b1", None).await.unwrap();
     assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"hello"));
     send_part2.notify_one();
     assert_eq!(dl.next().await.unwrap().unwrap(), Bytes::from_static(b"world"));
 
-    let dl = db.read_blob_stream("b2", None).await.unwrap();
-    assert!(matches!(transport::collect_bounded(dl.body, 1024).await, Err(TransportError::Unknown(_))));
+    let dl = db.read_blob_streamed("b2", None).await.unwrap();
+    assert!(matches!(transport::collect_byte_stream(dl.body, 1024).await, Err(TransportError::Unknown(_))));
     server.await.unwrap();
 }

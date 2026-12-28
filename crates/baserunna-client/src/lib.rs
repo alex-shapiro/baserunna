@@ -34,14 +34,13 @@ mod txn;
 pub use baserunna_api as api;
 pub use changes::{Change, ChangePage, ChangesRequest};
 pub use error::Error;
-pub use futures_util::Stream;
 pub use op::{Expect, KeyRange, NewBody, NewRecord, Op, Row};
 pub use result::{Entry, OpResult, Record, RecordBody, RecordPage, RowPage, ScanPage, TxnOutcome, Value};
 #[cfg(feature = "reqwest")]
 pub use transport::HttpTransport;
 pub use transport::{BoxFuture, ByteStream, Route, Transport, TransportError};
 pub use txn::{Committed, Retry, Txn, TxnError};
-pub use {bytes, http};
+pub use {bytes, futures_util, http};
 
 use api::{Body, Endpoint, ErrorBody};
 use bytes::Bytes;
@@ -301,17 +300,17 @@ impl Client {
     }
 
     /// Sends a streamed upload request and decodes the response in a single attempt.
-    async fn send_upload<E: Endpoint, S, Err>(&self, endpoint: &E, data: S) -> Result<E::Response, Error>
+    async fn upload_streamed<E: Endpoint, S, Err>(&self, endpoint: &E, data: S) -> Result<E::Response, Error>
     where
-        S: Stream<Item = Result<Bytes, Err>> + Send + 'static,
+        S: futures_util::Stream<Item = Result<Bytes, Err>> + Send + 'static,
         Err: std::fmt::Display,
     {
         let path = endpoint.path();
         let body: ByteStream =
             Box::pin(futures_util::StreamExt::map(data, |r| r.map_err(|e| TransportError::Unknown(e.to_string()))));
         let (mut parts, body) =
-            self.transport.send_stream(self.build_request(endpoint, &path, Some(body))?).await?.into_parts();
-        let bytes = match transport::collect_bounded(body, STREAM_META_MAX).await? {
+            self.transport.send_streamed(self.build_request(endpoint, &path, Some(body))?).await?.into_parts();
+        let bytes = match transport::collect_byte_stream(body, MAX_BUFFERED_RESPONSE_BYTES).await? {
             Some(b) => b,
             None => {
                 parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -322,13 +321,16 @@ impl Client {
     }
 
     /// Sends a streamed download request, retrying transient failures until headers arrive.
-    async fn open_download<E: Endpoint>(&self, endpoint: &E) -> Result<(E::Response, Option<u64>, ByteStream), Error> {
+    async fn download_streamed<E: Endpoint>(
+        &self,
+        endpoint: &E,
+    ) -> Result<(E::Response, Option<u64>, ByteStream), Error> {
         let path = endpoint.path();
         let mut attempt = 1;
         loop {
             let res = async {
                 let (mut parts, body) =
-                    self.transport.send_stream(self.build_request(endpoint, &path, None)?).await?.into_parts();
+                    self.transport.send_streamed(self.build_request(endpoint, &path, None)?).await?.into_parts();
                 let len =
                     parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
                 if parts.status.is_success()
@@ -336,7 +338,8 @@ impl Client {
                 {
                     return Ok((head, len, body));
                 }
-                let bytes = transport::collect_bounded(body, STREAM_META_MAX).await?.unwrap_or_default();
+                let bytes =
+                    transport::collect_byte_stream(body, MAX_BUFFERED_RESPONSE_BYTES).await?.unwrap_or_default();
                 parts.headers.remove(http::header::CONTENT_LENGTH);
                 Err(decode::<E>(&path, http::Response::from_parts(parts, bytes)).err().unwrap_or_else(|| {
                     Error::Malformed { path: path.clone(), reason: "invalid response headers".into() }
@@ -579,13 +582,13 @@ impl Db {
     }
 
     /// Uploads a blob from a chunk stream for use in [`Op::PutBlob`]. Does not retry failed uploads.
-    pub async fn stage_blob_stream<S, E>(&self, data: S, content_type: &str) -> Result<api::BlobMeta, Error>
+    pub async fn stage_blob_streamed<S, E>(&self, data: S, content_type: &str) -> Result<api::BlobMeta, Error>
     where
-        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        S: futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
         E: std::fmt::Display,
     {
         let e = api::StageBlob { db: self.name.clone(), content_type: Some(content_type.into()) };
-        self.client.send_upload(&e, data).await
+        self.client.upload_streamed(&e, data).await
     }
 
     /// Reads a blob or a byte range of a blob.
@@ -595,9 +598,13 @@ impl Db {
     }
 
     /// Reads a blob or a byte range of a blob as a stream of chunks.
-    pub async fn read_blob_stream(&self, blob_id: &str, range: Option<api::ByteRange>) -> Result<ContentStream, Error> {
+    pub async fn read_blob_streamed(
+        &self,
+        blob_id: &str,
+        range: Option<api::ByteRange>,
+    ) -> Result<ContentStream, Error> {
         let e = api::ReadBlob { db: self.name.clone(), blob_id: blob_id.into(), range };
-        let (c, len, body) = self.client.open_download(&e).await?;
+        let (c, len, body) = self.client.download_streamed(&e).await?;
         Ok(ContentStream::new(c, len, body))
     }
 
@@ -616,13 +623,13 @@ impl Db {
     }
 
     /// Reads the value at `key` as a stream of chunks, or returns `None` if `key` is absent.
-    pub async fn get_value_stream(
+    pub async fn get_value_streamed(
         &self,
         key: impl Into<Bytes>,
         range: Option<api::ByteRange>,
     ) -> Result<Option<KvValueStream>, Error> {
         let e = api::GetValue { db: self.name.clone(), key: key.into(), range };
-        match self.client.open_download(&e).await {
+        match self.client.download_streamed(&e).await {
             Ok((v, len, body)) => Ok(Some(KvValueStream {
                 content: ContentStream::new(v.content, len, body),
                 version: v.version,
@@ -659,20 +666,20 @@ impl Db {
     /// Writes a chunk stream to `key` in a single attempt.
     ///
     /// If the outcome is unknown, this method queries the commit status on the server.
-    pub async fn put_value_stream<S, E>(
+    pub async fn put_value_streamed<S, E>(
         &self,
         key: impl Into<Bytes>,
         data: S,
         options: api::PutOptions,
     ) -> Result<api::Written, Error>
     where
-        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        S: futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
         E: std::fmt::Display,
     {
         let id = self.client.random_id();
         let started = tokio::time::Instant::now();
         let e = api::PutValue { db: self.name.clone(), key: key.into(), options, idempotency_key: Some(id.clone()) };
-        match self.client.send_upload(&e, data).await {
+        match self.client.upload_streamed(&e, data).await {
             Ok(w) => Ok(w),
             Err(err) if err.outcome() == api::Outcome::Unknown => self
                 .resolve(&format!("key:{id}"), started, err, None)
@@ -712,7 +719,7 @@ impl std::fmt::Debug for ContentStream {
     }
 }
 
-/// Streamed value and metadata returned by [`Db::get_value_stream`].
+/// Streamed value and metadata returned by [`Db::get_value_streamed`].
 #[derive(Debug)]
 pub struct KvValueStream {
     pub content: ContentStream,
@@ -721,7 +728,7 @@ pub struct KvValueStream {
     pub expires_at: Option<u64>,
 }
 
-const STREAM_META_MAX: usize = 64 * 1024;
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Failure of a request after its final attempt.
 struct Failed {

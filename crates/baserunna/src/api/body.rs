@@ -218,32 +218,14 @@ fn credit_for_bytes(len: usize, min_bytes_per_sec: u64) -> Duration {
 pub struct TimedRequestBody {
     inner: Body,
     deadline: Deadline,
-    max_budget: Duration,
-    min_bytes_per_sec: u64,
     budget: Duration,
     wait_started: Option<Instant>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    timed_out: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TimedRequestBody {
-    pub fn new(
-        inner: Body,
-        deadline: Deadline,
-        max_budget: Duration,
-        min_bytes_per_sec: u64,
-        timed_out: Arc<std::sync::atomic::AtomicBool>,
-    ) -> TimedRequestBody {
-        TimedRequestBody {
-            inner,
-            deadline,
-            max_budget,
-            min_bytes_per_sec,
-            budget: max_budget,
-            wait_started: None,
-            sleep: None,
-            timed_out,
-        }
+    pub fn new(inner: Body, deadline: Deadline) -> TimedRequestBody {
+        TimedRequestBody { inner, deadline, budget: BODY_READ_IDLE_TIMEOUT, wait_started: None, sleep: None }
     }
 }
 
@@ -252,8 +234,7 @@ impl http_body::Body for TimedRequestBody {
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        use std::sync::atomic::Ordering;
-        if self.timed_out.load(Ordering::SeqCst) {
+        if self.deadline.body_error().is_some() {
             return Poll::Ready(None);
         }
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
@@ -268,7 +249,7 @@ impl http_body::Body for TimedRequestBody {
                     self.budget = Duration::ZERO;
                     self.wait_started = None;
                     self.sleep = None;
-                    self.timed_out.store(true, Ordering::SeqCst);
+                    self.deadline.record_body_error(crate::node::RequestBodyError::TimedOut);
                     self.deadline.resume();
                     return Poll::Ready(Some(Err(axum::Error::new(BodyReadTimeout))));
                 }
@@ -279,12 +260,19 @@ impl http_body::Body for TimedRequestBody {
                     self.sleep = None;
                     self.budget = self.budget.saturating_sub(started.elapsed());
                 }
-                if let Some(Ok(frame)) = other
-                    && let Some(data) = frame.data_ref()
-                    && !data.is_empty()
-                {
-                    let credit = credit_for_bytes(data.len(), self.min_bytes_per_sec);
-                    self.budget = self.budget.saturating_add(credit).min(self.max_budget);
+                match other {
+                    Some(Ok(frame)) => {
+                        if let Some(data) = frame.data_ref()
+                            && !data.is_empty()
+                        {
+                            let credit = credit_for_bytes(data.len(), BODY_READ_MIN_BYTES_PER_SEC);
+                            self.budget = self.budget.saturating_add(credit).min(BODY_READ_IDLE_TIMEOUT);
+                        }
+                    }
+                    Some(Err(_)) => {
+                        self.deadline.record_body_error(crate::node::RequestBodyError::ReadFailed);
+                    }
+                    None => {}
                 }
             }
         }

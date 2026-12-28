@@ -73,3 +73,7 @@ Planned work read: `ISOLATION_PLAN.md` (workstreams 1 to 4).
    - Preserves large GiB blob uploads (any link faster than 4 KiB/s keeps a full
      30 s cushion), passes the existing 20 s mid-body pause test, and catches
      both stalled bodies and 1-byte slow-drip attacks in ~30 s.
+
+## 3. Review Triage
+
+- **Round 1 — Stalled or dropped forwarded streaming body marks healthy peer suspect (Design Finding 1 & Correctness Bug 1, significant):** Accepted. Moved `RequestBodyError` (`TimedOut` / `ReadFailed`) onto `DeadlineState`, deleted the redundant `Arc<AtomicBool>` and constant fields from `TimedRequestBody`, checked `deadline.body_error()` before `mark_suspect` in `db_proxy` and `worker_pool.call`, and added a two-node regression test.

@@ -15,7 +15,7 @@ use crate::cluster::{
     CLUSTER_KEY_HEADER, DEADLINE_HEADER, Delivery, FORWARD_ID_HEADER, FORWARD_TO_HEADER, HOPS_HEADER, ReplayedResponse,
 };
 use crate::meta::DbRecord;
-use crate::node::{Deadline, Meter, Node, Principal};
+use crate::node::{Deadline, Meter, Node, Principal, RequestBodyError};
 use crate::worker::{WORKER_CONTEXT_HEADER, WORKER_DB_GONE_HEADER, WORKER_LEASE_HOLDER_HEADER, Worker, WorkerContext};
 use axum::Router;
 use axum::body::Body;
@@ -528,6 +528,9 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                         }
                         Ok(r) => return Ok(finish_forward(&node, &rec, is_delete_db, r, target)),
                         Err(te) => {
+                            if let Some(err) = body_read_error(&deadline, &te.message) {
+                                return Err(err);
+                            }
                             if te.maybe_delivered {
                                 probe::hit(Probe::ForwardAmbiguous);
                             }
@@ -565,10 +568,12 @@ async fn db_proxy(State(node): State<Arc<Node>>, mut req: Request) -> Response {
                     deadline.instant().saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64;
                 req.headers_mut().insert(DEADLINE_HEADER, HeaderValue::from(node.now_ms() + remaining));
             }
-            let mut r = node.worker_pool.call(&rec.owner_id, req).await.map_err(|te| Error::Unavailable {
-                message: format!("owner worker unavailable: {}", te.message),
-                retry_after_ms: Some(100),
-                outcome_unknown: te.maybe_delivered,
+            let mut r = node.worker_pool.call(&rec.owner_id, req).await.map_err(|te| {
+                body_read_error(&deadline, &te.message).unwrap_or_else(|| Error::Unavailable {
+                    message: format!("owner worker unavailable: {}", te.message),
+                    retry_after_ms: Some(100),
+                    outcome_unknown: te.maybe_delivered,
+                })
             })?;
             let lease_hdr = r.headers_mut().remove(WORKER_LEASE_HOLDER_HEADER);
             if r.status() == StatusCode::SERVICE_UNAVAILABLE {
@@ -751,6 +756,13 @@ async fn run_until_deadline<F: std::future::Future>(deadline: &Deadline, wait: D
     }
 }
 
+fn body_read_error(deadline: &Deadline, detail: &str) -> Option<Error> {
+    match deadline.body_error()? {
+        RequestBodyError::TimedOut => Some(Error::RequestTimeout("request body read timed out".into())),
+        RequestBodyError::ReadFailed => Some(Error::invalid(format!("could not read request body: {detail}"))),
+    }
+}
+
 async fn run_with_deadline(
     now_ms: u64,
     commit_timeout_ms: u64,
@@ -764,24 +776,14 @@ async fn run_with_deadline(
     let wait = request_allowance(query_max_ms, &req);
     let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
         || events::is_query(req.method(), req.uri().path());
-    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let req = if http_body::Body::is_end_stream(req.body()) {
         req
     } else {
-        let timed_out = timed_out.clone();
-        req.map(|b| {
-            Body::new(body::TimedRequestBody::new(
-                b,
-                deadline.clone(),
-                body::BODY_READ_IDLE_TIMEOUT,
-                body::BODY_READ_MIN_BYTES_PER_SEC,
-                timed_out,
-            ))
-        })
+        req.map(|b| Body::new(body::TimedRequestBody::new(b, deadline.clone())))
     };
     let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally, next.run(req)));
     match run_until_deadline(&deadline, wait, run).await {
-        _ if timed_out.load(std::sync::atomic::Ordering::SeqCst) => {
+        _ if deadline.body_error() == Some(RequestBodyError::TimedOut) => {
             Error::RequestTimeout("request body read timed out".into()).into_response()
         }
         Some(resp) => resp,
@@ -1881,6 +1883,76 @@ mod tests {
             let got = w.call(0, "GET", "/v1/dbs/d/kv/big", &token, Bytes::new()).await;
             assert_eq!(got.status, 200);
             assert_eq!(got.body.len(), chunks * chunk.len());
+        });
+    }
+
+    struct FailingBody(Option<Bytes>);
+
+    impl http_body::Body for FailingBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, Self::Error>>> {
+            match self.0.take() {
+                Some(b) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(b)))),
+                None => std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "client disconnected",
+                )))),
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_stalled_or_failed_body_does_not_suspect_peer() {
+        baserunna_util::run_paused(async {
+            let w = crate::sim::cost::World::new(2, 1).await;
+            let attacker = w.signup(0, "attacker@x.io").await;
+            let victim = w.signup(0, "victim@x.io").await;
+            w.create_db(0, &attacker, "att").await;
+            w.create_db(0, &victim, "vic").await;
+
+            // Acquire leases for both databases on node 1 so node 0 forwards requests to node 1.
+            let r = w.call(1, "PUT", "/v1/dbs/att/kv/init", &attacker, Bytes::from_static(b"1")).await;
+            assert_eq!(r.status, 200, "{}", r.json());
+            let r = w.call(1, "PUT", "/v1/dbs/vic/kv/init", &victim, Bytes::from_static(b"1")).await;
+            assert_eq!(r.status, 200, "{}", r.json());
+
+            // Stalled chunked/streaming forward from node 0 to node 1 returns 408 without suspecting node 1.
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            w.node(0).env.spawn(async move {
+                let _ = tx.send(Bytes::from_static(b"partial")).await;
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                drop(tx);
+            });
+            let req = http::Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/att/kv/stall")
+                .header("authorization", format!("Bearer {attacker}"))
+                .body(Body::new(ChannelBody(rx)))
+                .unwrap();
+            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+
+            // An unrelated tenant's write through node 0 still forwards to node 1 and succeeds.
+            let r = w.call(0, "PUT", "/v1/dbs/vic/kv/after-stall", &victim, Bytes::from_static(b"ok")).await;
+            assert_eq!(r.status, 200, "victim write failed after stalled forward: {}", r.json());
+
+            // A client disconnect mid-body on a streaming forward returns 400 without suspecting node 1.
+            let req = http::Request::builder()
+                .method("PUT")
+                .uri("/v1/dbs/att/kv/drop")
+                .header("authorization", format!("Bearer {attacker}"))
+                .body(Body::new(FailingBody(Some(Bytes::from_static(b"partial")))))
+                .unwrap();
+            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+            let r = w.call(0, "PUT", "/v1/dbs/vic/kv/after-drop", &victim, Bytes::from_static(b"ok")).await;
+            assert_eq!(r.status, 200, "victim write failed after dropped forward: {}", r.json());
         });
     }
 

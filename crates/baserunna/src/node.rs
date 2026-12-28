@@ -136,6 +136,13 @@ tokio::task_local! {
     static REQUEST_DEADLINE: Deadline;
 }
 
+/// Failure recorded while reading the incoming request body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestBodyError {
+    TimedOut,
+    ReadFailed,
+}
+
 /// Request deadline that is extended by the elapsed duration while paused.
 #[derive(Clone, Debug)]
 pub struct Deadline(Arc<Mutex<DeadlineState>>);
@@ -144,11 +151,12 @@ pub struct Deadline(Arc<Mutex<DeadlineState>>);
 struct DeadlineState {
     instant: Instant,
     paused_since: Option<Instant>,
+    body_error: Option<RequestBodyError>,
 }
 
 impl Deadline {
     pub fn new(instant: Instant) -> Deadline {
-        Deadline(Arc::new(Mutex::new(DeadlineState { instant, paused_since: None })))
+        Deadline(Arc::new(Mutex::new(DeadlineState { instant, paused_since: None, body_error: None })))
     }
 
     /// Returns the deadline instant, adjusted for any active pause.
@@ -171,6 +179,16 @@ impl Deadline {
         if let Some(p) = s.paused_since.take() {
             s.instant += p.elapsed();
         }
+    }
+
+    /// Records the first error encountered while reading the client request body.
+    pub fn record_body_error(&self, err: RequestBodyError) {
+        self.0.lock().body_error.get_or_insert(err);
+    }
+
+    /// Returns the error recorded while reading the client request body, if any.
+    pub fn body_error(&self) -> Option<RequestBodyError> {
+        self.0.lock().body_error
     }
 }
 

@@ -1909,21 +1909,65 @@ mod tests {
     #[test]
     fn forwarded_stalled_or_failed_body_does_not_suspect_peer() {
         baserunna_util::run_paused(async {
-            let w = crate::sim::cost::World::new(2, 1).await;
-            let attacker = w.signup(0, "attacker@x.io").await;
-            let victim = w.signup(0, "victim@x.io").await;
-            w.create_db(0, &attacker, "att").await;
-            w.create_db(0, &victim, "vic").await;
+            let mut cfg = crate::sim::SimConfig::basic();
+            cfg.nodes = 2;
+            let sim = crate::sim::Sim::new(1, cfg).await;
+            sim.start(0).await;
+            sim.start(1).await;
+            let post_json = |node_idx: usize, path: &'static str, token: Option<&str>, body: Json| {
+                let router = sim.node(node_idx).unwrap().router.clone();
+                let auth = token.map(|t| format!("Bearer {t}"));
+                async move {
+                    let mut b =
+                        http::Request::builder().method("POST").uri(path).header("content-type", "application/json");
+                    if let Some(a) = auth {
+                        b = b.header("authorization", a);
+                    }
+                    let req = b.body(Body::from(body.to_string())).unwrap();
+                    let resp = router.oneshot(req).await.unwrap();
+                    let status = resp.status().as_u16();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                    (status, serde_json::from_slice::<Json>(&bytes).unwrap_or(Json::Null))
+                }
+            };
+            let put_kv = |node_idx: usize, path: &'static str, token: &str, val: &'static [u8]| {
+                let router = sim.node(node_idx).unwrap().router.clone();
+                let auth = format!("Bearer {token}");
+                async move {
+                    let req = http::Request::builder()
+                        .method("PUT")
+                        .uri(path)
+                        .header("authorization", auth)
+                        .body(Body::from(Bytes::from_static(val)))
+                        .unwrap();
+                    let resp = router.oneshot(req).await.unwrap();
+                    let status = resp.status().as_u16();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                    (status, String::from_utf8_lossy(&bytes).into_owned())
+                }
+            };
 
-            // Acquire leases for both databases on node 1 so node 0 forwards requests to node 1.
-            let r = w.call(1, "PUT", "/v1/dbs/att/kv/init", &attacker, Bytes::from_static(b"1")).await;
-            assert_eq!(r.status, 200, "{}", r.json());
-            let r = w.call(1, "PUT", "/v1/dbs/vic/kv/init", &victim, Bytes::from_static(b"1")).await;
-            assert_eq!(r.status, 200, "{}", r.json());
+            let (s, j) =
+                post_json(0, "/v1/auth/signup", None, json!({"email": "attacker@x.io", "password": "password123"}))
+                    .await;
+            assert_eq!(s, 201, "{j}");
+            let attacker = j["token"].as_str().unwrap().to_string();
+            let (s, j) =
+                post_json(0, "/v1/auth/signup", None, json!({"email": "victim@x.io", "password": "password123"})).await;
+            assert_eq!(s, 201, "{j}");
+            let victim = j["token"].as_str().unwrap().to_string();
+            assert_eq!(post_json(0, "/v1/dbs", Some(&attacker), json!({"name": "att"})).await.0, 201);
+            assert_eq!(post_json(0, "/v1/dbs", Some(&victim), json!({"name": "vic"})).await.0, 201);
+
+            // Acquire leases for both databases on node 1 so node 0 forwards requests to node 1 via SimTransport.
+            let (s, body) = put_kv(1, "/v1/dbs/att/kv/init", &attacker, b"1").await;
+            assert_eq!(s, 200, "{body}");
+            let (s, body) = put_kv(1, "/v1/dbs/vic/kv/init", &victim, b"1").await;
+            assert_eq!(s, 200, "{body}");
 
             // Stalled chunked/streaming forward from node 0 to node 1 returns 408 without suspecting node 1.
             let (tx, rx) = tokio::sync::mpsc::channel(2);
-            w.node(0).env.spawn(async move {
+            sim.node(0).unwrap().node.env.spawn(async move {
                 let _ = tx.send(Bytes::from_static(b"partial")).await;
                 tokio::time::sleep(Duration::from_secs(600)).await;
                 drop(tx);
@@ -1934,12 +1978,12 @@ mod tests {
                 .header("authorization", format!("Bearer {attacker}"))
                 .body(Body::new(ChannelBody(rx)))
                 .unwrap();
-            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            let resp = sim.node(0).unwrap().router.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
 
             // An unrelated tenant's write through node 0 still forwards to node 1 and succeeds.
-            let r = w.call(0, "PUT", "/v1/dbs/vic/kv/after-stall", &victim, Bytes::from_static(b"ok")).await;
-            assert_eq!(r.status, 200, "victim write failed after stalled forward: {}", r.json());
+            let (s, body) = put_kv(0, "/v1/dbs/vic/kv/after-stall", &victim, b"ok").await;
+            assert_eq!(s, 200, "victim write failed after stalled forward: {body}");
 
             // A client disconnect mid-body on a streaming forward returns 400 without suspecting node 1.
             let req = http::Request::builder()
@@ -1948,11 +1992,12 @@ mod tests {
                 .header("authorization", format!("Bearer {attacker}"))
                 .body(Body::new(FailingBody(Some(Bytes::from_static(b"partial")))))
                 .unwrap();
-            let resp = w.node(0).router().unwrap().oneshot(req).await.unwrap();
+            let resp = sim.node(0).unwrap().router.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-            let r = w.call(0, "PUT", "/v1/dbs/vic/kv/after-drop", &victim, Bytes::from_static(b"ok")).await;
-            assert_eq!(r.status, 200, "victim write failed after dropped forward: {}", r.json());
+            let (s, body) = put_kv(0, "/v1/dbs/vic/kv/after-drop", &victim, b"ok").await;
+            assert_eq!(s, 200, "victim write failed after dropped forward: {body}");
+            sim.shutdown_all();
         });
     }
 

@@ -196,12 +196,12 @@ impl http_body::Body for TrackedBody {
 pub struct DeadlinePausingBody {
     inner: Body,
     deadline: Deadline,
-    reset: Option<Duration>,
+    reset_duration: Option<Duration>,
 }
 
 impl DeadlinePausingBody {
-    pub fn new(inner: Body, deadline: Deadline, reset: Option<Duration>) -> DeadlinePausingBody {
-        DeadlinePausingBody { inner, deadline, reset }
+    pub fn new(inner: Body, deadline: Deadline, reset_duration: Option<Duration>) -> DeadlinePausingBody {
+        DeadlinePausingBody { inner, deadline, reset_duration }
     }
 }
 
@@ -215,8 +215,8 @@ impl http_body::Body for DeadlinePausingBody {
             Poll::Pending => self.deadline.pause(),
             Poll::Ready(_) => {
                 self.deadline.resume();
-                if let Some(t) = self.reset {
-                    self.deadline.reset(t);
+                if let Some(duration) = self.reset_duration {
+                    self.deadline.reset(duration);
                 }
             }
         }

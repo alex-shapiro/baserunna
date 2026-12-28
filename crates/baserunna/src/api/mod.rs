@@ -727,8 +727,11 @@ fn tag_forward(node: &Node, req: &mut http::Request<Body>, target: &str, deadlin
 }
 
 fn is_blob_upload(req: &Request) -> bool {
-    let Some((_, r)) = req.uri().path().strip_prefix("/v1/dbs/").and_then(|s| s.split_once('/')) else { return false };
-    (req.method() == http::Method::POST && r == "blobs") || (req.method() == http::Method::PUT && r.starts_with("kv/"))
+    let Some((_, subpath)) = req.uri().path().strip_prefix("/v1/dbs/").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    (req.method() == http::Method::POST && subpath == "blobs")
+        || (req.method() == http::Method::PUT && subpath.starts_with("kv/"))
 }
 
 fn hops(h: &HeaderMap) -> u32 {
@@ -763,10 +766,10 @@ async fn run_with_deadline(
     next: Next,
     record_probe: bool,
 ) -> Response {
-    let reset = is_blob_upload(&req).then(|| Duration::from_millis(commit_timeout_ms));
-    let deadline = Deadline::new(reset.map_or_else(
+    let reset_duration = is_blob_upload(&req).then(|| Duration::from_millis(commit_timeout_ms));
+    let deadline = Deadline::new(reset_duration.map_or_else(
         || request_deadline(now_ms, commit_timeout_ms, req.headers()),
-        |t| tokio::time::Instant::now() + t,
+        |duration| tokio::time::Instant::now() + duration,
     ));
     let wait = request_allowance(query_max_ms, &req);
     let idempotent = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
@@ -774,7 +777,7 @@ async fn run_with_deadline(
     let req = if http_body::Body::is_end_stream(req.body()) {
         req
     } else {
-        req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone(), reset)))
+        req.map(|b| Body::new(body::DeadlinePausingBody::new(b, deadline.clone(), reset_duration)))
     };
     let run = crate::node::with_deadline(deadline.clone(), timing::scoped(tally, next.run(req)));
     match run_until_deadline(&deadline, wait, run).await {
@@ -1776,7 +1779,7 @@ mod tests {
             w.create_db(0, &token, "d").await;
             let timeout_ms = w.node(0).cfg.worker.engine.commit_timeout_ms;
             let chunk = Bytes::from(vec![b'x'; w.node(0).cfg.worker.engine.blob_chunk_size]);
-            let total = 6 * chunk.len();
+            let total_bytes = 6 * chunk.len();
             w.store.set_latency_ms(timeout_ms / 4);
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             w.node(0).env.spawn(async move {
@@ -1799,7 +1802,7 @@ mod tests {
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             w.store.set_latency_ms(0);
             let got = w.call(0, "GET", "/v1/dbs/d/kv/k", &token, Bytes::new()).await;
-            assert_eq!(got.body.len(), total);
+            assert_eq!(got.body.len(), total_bytes);
         });
     }
 

@@ -173,10 +173,10 @@ impl Deadline {
         }
     }
 
-    /// Extends the deadline to at least `timeout` from now.
-    pub fn reset(&self, timeout: Duration) {
+    /// Extends the deadline to at least `duration` from now.
+    pub fn reset(&self, duration: Duration) {
         let mut s = self.0.lock();
-        s.instant = s.instant.max(Instant::now() + timeout);
+        s.instant = s.instant.max(Instant::now() + duration);
     }
 }
 

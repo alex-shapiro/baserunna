@@ -1,242 +1,104 @@
 # Tenant Resource Isolation Plan
 
-We will isolate each tenant in a separate worker process with Linux cgroup
-limits. This work meets the goal for tenant resource isolation in SPEC §1. Each
+Baserunna isolates each tenant in a separate worker process with Linux cgroup
+limits. This work meets the tenant resource isolation goal in SPEC §1. Each
 tenant is a database owner: the user or organization in the `owner_id` column
 of the `databases` table in SPEC §8.
 
-We will merge this work as small PRs into `main`. `TODO.md` lists bugs. This
-file lists the isolation milestones. If a PR fixes a bug in `TODO.md`, remove
-that item in the same PR.
+We merge this work as small PRs into `main`. `TODO.md` tracks product bugs,
+including single-tenant worker memory bugs. This file tracks only multi-tenant
+isolation work. If a PR fixes an item in `TODO.md`, delete that item in the
+same PR.
 
-## Background
+## Current state
 
-We ran a design contest to build isolation in fixed-length rounds. None of the
-designs passed. The report is in `reports/tenant-isolation.md` on branch
-`iso/base`.
+The core isolation architecture is live on `main`:
 
-We learned three lessons from the contest:
+- Each database owner runs in a separate OS worker process by default for
+  persistent stores (`BASERUNNA_WORKER_MODE=process`). Workers run in-process
+  for `mem:` stores and deterministic simulation.
+- Each worker creates a unique lease identity from `<node_id>/<suffix>`.
+- Each worker process has a dedicated `Engine`, an in-memory block cache that
+  defaults to 64 MiB, and a disk cache directory under
+  `<dir>/owners/<owner_id>` that defaults to 1024 MiB.
+- On Linux with cgroup v2, each owner worker runs in
+  `<root>/tenants/owner-<id>-<suffix>` with `memory.max`, `cpu.max`,
+  `cpu.weight`, and `memory.oom.group=1`. The parent `tenants` cgroup sets
+  `memory.max` to total node memory minus `BASERUNNA_SERVER_RESERVE_MB`, so the
+  kernel kills the largest tenant worker before the server process.
+- Idle owner workers release unexpired leases and stop after `db_idle_evict_ms`,
+  which defaults to 5 minutes.
+- The server process opens only the system database `sys`. Metadata commands
+  enforce field length limits, bounded read and write cost, and per-user
+  concurrency limits.
 
-- The storage engine needs few changes. In `iso3/cgroup`, each worker ran the
-  existing `Engine` code.
-- The code outside the storage engine needs large changes. We must split
-  startup, routing, metadata commands, and the system database across the
-  server and workers.
-- Correctness is the largest risk. In commit `90fd667`, two processes shared
-  the same lease identity. The node then served stale reads after concurrent
-  database creation.
+## Remaining work
 
-## Invariants
+Workstreams are ordered by risk to the node. Each bullet is an independent PR.
 
-The finished system enforces two invariants. `main` does not enforce them yet.
+### 1. Harden the server process
 
-1. Each lease holder has a unique lease identity. Today, all work on a node
-   shares `Shared::node_id`.
-2. The node keeps each tenant within its limit for every resource:
-   - Memory and CPU
-   - Block and disk caches
-   - Object store requests
-   - Shared work in the server and system database
+The server process runs outside the `tenants` cgroup. Any unbounded memory or
+socket use in the server process can crash the node for all tenants.
 
-   If a node does not have enough memory, the kernel stops the tenant that uses
-   the most memory first.
+- [ ] **Time out stalled request bodies.** Enforce a read timeout while
+      receiving request bodies so a stalled client cannot hold a server socket
+      and buffer open indefinitely. Deletes the matching `TODO.md` blocker.
+- [ ] **Add listener and Hyper limits in `main.rs`.** Cap concurrent
+      connections, Hyper header counts and sizes, and Hyper buffer sizes on the
+      TCP listener.
+- [ ] **Bound forwarded response buffering in `ForwardDedup` and `api/mod.rs`.**
+      Cap total cached bytes in `ForwardDedup` and stop collecting unbounded
+      forwarded response bodies into server memory.
+- [ ] **Truncate large previews in the web console.** Truncate multi-megabyte
+      cell values and transaction results before HTML escaping in the server
+      process. Deletes the matching `TODO.md` item.
+- [ ] **Restrict `node.engine` to `sys` in tests and the simulator.** Reject any
+      access to non-`sys` databases on the server engine so tenant data stays
+      inside owner workers.
 
-## Crate layout
+### 2. Per-owner limit overrides
 
-We will split the `baserunna` crate into four crates. This split prevents the
-server binary from linking the storage engine:
+SPEC §1 requires default limits with administrator overrides per tenant. Today
+`CgroupManager` applies only node-wide defaults.
 
-1. `baserunna-util`: shared support modules and the `Transport` trait.
-2. `baserunna-storage`: the storage engine and database features. It depends on
-   `baserunna-util`.
-3. `baserunna-worker`: tenant request handlers and background jobs. This crate
-   contains all tenant code. It depends on `baserunna-storage` and
-   `baserunna-util`.
-4. `baserunna-server`: network connections, authentication, and request
-   routing. It does not depend on `baserunna-storage`.
+- [ ] **Store per-owner resource limit overrides in `sys`.** Add optional
+      overrides for worker memory, CPU, and object-store request rate per owner,
+      with admin API routes to read and update them.
+- [ ] **Apply overrides at spawn and live on running workers.** Pass the
+      owner's effective limits at worker spawn, and update running worker
+      cgroups through `OwnerCgroup::apply_limits` immediately after an override
+      changes.
 
-Cargo builds separate binaries for `baserunna-server` and `baserunna-worker`.
-Because `baserunna-server` does not link `baserunna-storage`, the server
-process cannot open a database. A `cargo tree` check in CI enforces this rule.
-That check replaces the store guard from milestone 3.
+### 3. Per-owner object store request rate limits
 
-`baserunna-util` and `baserunna-storage` are now separate crates.
-`baserunna-storage` contains the object store client. `baserunna-util` contains
-`Role` and `Access`. The server will send an `Access` value to the worker with
-each request.
+Block caches and disk caches are already isolated per owner process. Object
+store request rate is the last unisolated tenant resource.
 
-## Milestones
+- [ ] **Rate-limit object store requests per worker.** Wrap each worker's
+      `ObjectStore` with a per-owner rate limiter using a configurable default
+      and per-owner overrides from `sys`. Return a retryable HTTP 429 or 503
+      error if a tenant exceeds its store request budget.
 
-Each milestone is a group of PRs. Milestones 1 to 3 are independent. Start
-them in any order. Milestone 4 depends on milestone 3. Finish with milestone 5.
+### 4. Linux cgroup isolation harness and default tuning
 
-### 1. Limit memory use for each operation
+SPEC §1 requires a harness outside the simulator to verify kernel resource
+limits.
 
-This milestone limits memory for each operation so large requests succeed
-within a tenant limit. These changes also protect users on `main` today.
-Process isolation does not require this milestone. Under cgroup limits, an
-operation without a memory limit fails at the tenant limit. The node continues
-to run.
-
-Each PR adds a test to check that a request of size `N` uses at most
-`k * N + C` bytes.
-
-- [x] Move the counting allocator into `tests/support/` and remove the extra
-      copies in `memory_bound.rs`, `event_ingest_limits.rs`, and
-      `event_query_limits.rs`.
-- [x] Keep rows and records as JSON text until the node writes them. Limit the
-      size of the row keys and filters that the node parses. This PR covers part
-      of the `TODO.md` item "Charge request parsing and bulk insert memory to
-      `MemoryGate`".
-- [x] Stream-parse JSON request bodies for event rows. This PR covers another
-      part of that `TODO.md` item.
-- [x] Return stored JSON as text. This PR removes the matching `TODO.md` item.
-- [ ] Limit the rows that a bulk insert buffers before a flush. This PR
-      completes that `TODO.md` item.
-- [ ] Limit partitions per bulk insert. This PR removes the matching `TODO.md`
-      item.
-- [ ] Merge parts block by block. Split this work into two PRs if needed. This
-      change removes the `TODO.md` item "Bound memory usage during part merges".
-- [ ] Limit concurrent event maintenance tasks on a node. This PR removes the
-      `TODO.md` item "Limit event maintenance concurrency across the node and
-      charge its memory".
-- [ ] Estimate memory for string columns from actual string lengths. This PR
-      removes the `TODO.md` item "Estimate granule run memory from actual
-      string lengths".
-- [ ] Compare blob values chunk by chunk in `check` operations in `ops.rs`.
-- [ ] Limit total result bytes that a transaction holds in `ops.rs`.
-- [ ] Limit how many blob chunks a download buffers at once in `api/body.rs`.
-- [ ] Stream forwarded request and response bodies through the node. Limit
-      `BUFFER_FORWARD_MAX` and cached responses in `ForwardDedup`.
-- [ ] Add connection, Hyper header, and Hyper buffer limits in `main.rs`.
-- [ ] Time out stalled request bodies. This PR removes the matching `TODO.md`
-      item.
-
-### 2. Limit metadata command cost
-
-The lease holder for the system database runs all metadata commands. It limits
-the cost of each command and the number of commands that each user runs at the
-same time. Tenant workers cannot isolate metadata commands because many
-commands read data from several owners. For example, `create_db` for an
-organization reads the caller's role in that organization.
-
-The cluster still has a limit on metadata write throughput. That limit affects
-scale, not isolation.
-
-- [x] Set a length limit on every field in a metadata command, including the
-      Google `sub` field.
-- [x] Test that each metadata command reads and writes at most a fixed number
-      of entries and bytes for any amount of tenant data. Delete user and
-      organization data in batches of `PAGE_MAX` rows.
-- [x] Limit the number of metadata commands that the lease holder for the system
-      database runs at the same time for each user. The existing rate limit for
-      each client IP address covers unauthenticated requests.
-
-### 3. Run tenant work in workers
-
-Each node runs a pool of workers. A worker serves the databases of a single
-owner on that node. The node server forwards each database request to the
-owner's worker over HTTP through the `Transport` trait in `cluster.rs`. Nodes
-already use `Transport` to forward requests to peers. Peers see only nodes.
-The node server forwards requests to peers, and each worker holds leases as a
-node does today.
-
-Each worker creates a lease identity by adding a new suffix to the node ID on
-startup. That suffix meets invariant 1. Peers still find the owning node from
-the prefix. In this milestone, workers run inside the server process. Milestone
-4 moves each worker into its own OS process.
-
-If a worker is stopped, all in-flight requests for that owner on that node
-fail. Clients cannot write to that worker's databases until the leases expire.
-That wait takes at most one lease period. SPEC §1 allows the same pause after a
-node is killed.
-
-- [x] Move shared modules into `baserunna-util`. Move the storage engine and
-      database features into `baserunna-storage`.
-- [x] Route each database request to an in-process worker for its owner. Give
-      each worker its own `Engine`, lease identity, and background jobs. Pass
-      the authenticated principal with each request. Stream request and
-      response bodies. Run workers inside each simulated node.
-- [x] Stop idle workers after a fixed timeout. Each worker releases its leases
-      before it stops.
-- [ ] Add a store guard in the server that rejects reads of tenant objects in
-      tests and the simulator.
-- [ ] Run the system database in its own worker. Handle metadata commands,
-      account routes, and organization routes in that worker. Read metadata
-      records from it for authentication and routing.
-- [ ] Move connections, authentication, and routing into `baserunna-server`.
-      Move the `Transport` trait into `baserunna-util`. Add the `cargo tree` CI
-      check. Rename the remaining `baserunna` crate to `baserunna-worker`.
-
-### 4. Run each worker in its own process
-
-Each worker runs in its own OS process inside a per-owner Linux cgroup. The
-kernel enforces cgroup limits across all memory allocations and CPU time,
-including dependencies. In-process counters miss allocations outside our
-tracking code.
-
-- [ ] Merge the isolation harness from branch `iso/m0-harness`. The harness
-      checks if the node serves a victim tenant while an attacker runs a heavy
-      workload. A workload passes if it meets all five conditions:
+- [ ] **Merge and adapt the isolation harness from branch `iso/m0-harness`.**
+      Run attacker-versus-victim workloads against Linux cgroup v2 limits. A
+      workload passes if it meets all five conditions:
   - The node continues to run.
   - All victim requests succeed.
   - Victim p99 latency is at most the larger of `2 * baseline` and
     `baseline + 50 ms`.
   - The server returns an HTTP error for requests that exceed a limit.
   - A small version of the workload succeeds.
-
-  Under per-owner cgroups, the harness tests isolation. It checks if the kernel
-  stops only the attacker. It also checks if victim requests stay fast. On
-  `main`, the harness shows only node-wide effects. Milestone 1 and `TODO.md`
-  already list the per-operation memory problems that cause most of those
-  effects. Filter scans slow the victim by using CPU. The `cpu.max` limits in
-  this milestone prevent that slowdown.
-- [ ] Record absolute target numbers for the worker pool before you run
-      benchmarks. Include these metrics:
-  - CPU time per request
-  - Hot read latency
-  - Memory and CPU use with 1,000 active owners on a node
-  - Duration of each event query in the harness
-  - Isolation harness results
-
-  On branch `iso/floor`, `BENCH_BOUNDARY` measured 25.6 µs of CPU time per
-  request for an empty round trip over a Unix socket.
-- [ ] Find the cause of the 81% loss of KV throughput in `iso3/cgroup`.
-- [x] Move each worker from milestone 3 into its own process and benchmark it.
-      Benchmark on a 4-vCPU host with `FsStore` and 1 Tokio thread per worker:
-      - Unix-socket HTTP/1.1 IPC adds 100 to 142 µs of CPU time per request.
-      - Serial read latency increases by 170 µs.
-      - Each active owner process uses 16 to 19 MiB of RSS.
-      - Throughput reaches 74% of in-process throughput at 10% writes and 92% at
-        100% writes.
-      - On cached reads, IPC uses most of the CPU time.
-- [x] Enforce `memory.max` and `cpu.max` on each owner cgroup. Set an equal
-      `cpu.weight` for each worker. On hosts without cgroup v2, run workers
-      without limits and log a startup warning.
-- [ ] Set default limits from the harness results. Let administrators store
-      per-owner overrides in the system database. Apply limit updates
-      immediately to the running worker's cgroup. A single event query can use
-      1 GiB today. In the contest, a 512 MiB worker limit caused 19 of 40 event
-      query runs to fail. Today `main` completes all 40.
-- [ ] Check a soft memory limit before a worker admits a request. Read live
-      heap bytes from a counting global allocator. Return HTTP 503 if the
-      worker is near its memory limit. Do not use cgroup `memory.high`. In
-      `iso3/cgroup`, `memory.high` stalled workers for 120 s.
-- [x] Put every owner cgroup inside a parent `tenants` cgroup. Set `memory.max`
-      on `tenants` to total node memory minus a reserve for the server and the
-      system worker. Enable `memory.oom.group` on each owner cgroup. If total
-      tenant memory exceeds this limit, the kernel kills the worker that uses
-      the most memory. The server and system worker stay outside the `tenants`
-      cgroup, so the kernel does not kill them.
-- [ ] Test the limits with new attack workloads.
-- [ ] Remove the in-process memory counter in `engine/memory.rs`. This change
-      also ends per-user memory fairness inside an organization.
-
-### 5. Limit cache and object store use for each tenant
-
-- [ ] Limit block cache use for each tenant.
-- [ ] Limit disk cache use for each tenant.
-- [ ] Limit object store request rates for each tenant.
+- [ ] **Verify OOM ordering and tune default limits.** Test memory exhaustion
+      across multiple workers to confirm the kernel stops the largest tenant
+      first without affecting the server. Set final default limits from harness
+      measurements. Add a lightweight cgroup `memory.current` HTTP 503 check
+      only if harness runs show abrupt OOM kills harm legitimate workloads.
 
 ## Rules for each PR
 
@@ -247,13 +109,33 @@ tracking code.
 
 ## Decisions
 
+### 2026-12-28
+
+- **Single binary with `sys` in the server process.** Keep a single `baserunna`
+  binary and keep `sys` in the server process. `node.engine` already opens only
+  `sys`, and metadata commands are bounded. Splitting `baserunna` into
+  `baserunna-server` and `baserunna-worker` binaries and adding an IPC hop to
+  every auth and routing lookup costs too much for a compile-time lint that a
+  small test guard covers.
+- **Keep `engine/memory.rs` instead of a counting global allocator.**
+  `engine/memory.rs` triggers idle database unloading inside workers, returns
+  clean HTTP 413 and 503 errors before cgroup OOM kills, and protects macOS,
+  non-cgroup Linux hosts, and the simulator. A counting global allocator adds
+  atomic contention on every allocation and misses page cache. If a soft
+  pre-OOM check is needed later, read cgroup `memory.current`.
+- **Track single-tenant worker memory bugs only in `TODO.md`.** Per-operation
+  worker memory bugs affect only the owning tenant's worker under cgroups: bulk
+  insert row and partition limits, block-by-block part merges, event
+  maintenance concurrency, granule string memory estimates, chunked blob
+  `check`, and transaction result byte limits. Tracking them only in `TODO.md`
+  keeps this plan focused on multi-tenant node isolation.
+
 ### 2026-11-25
 
 - **Default limits with per-owner overrides.** Administrators can set higher
   limits for paying customers than for free customers.
-- **Worker processes only.** We cannot compile milestone 3 workers to
-  WebAssembly. In the contest, the WebAssembly sandbox ran event queries 1.4 to
-  9.0 times slower.
+- **Worker processes only.** We cannot compile workers to WebAssembly. In the
+  contest, the WebAssembly sandbox ran event queries 1.4 to 9.0 times slower.
 - **Linux-only enforcement.** Enforcement requires a delegated cgroup v2
   subtree. Developers can run Baserunna on macOS without enforcement.
 - **Shared organization limits.** Users inside an organization share its

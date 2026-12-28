@@ -1416,27 +1416,11 @@ impl Node {
     }
 
     pub fn status_json(&self) -> Json {
-        let cache = self.engine.shared.cache.stats();
-        let open_txns: usize = self.workers().iter().map(|w| w.txns.len()).sum();
-        let mut out = json!({
+        json!({
             "node_id": self.id,
             "addr": self.cfg.peer_url,
-            "open_databases": self.open_db_count(),
-            "open_transactions": open_txns,
-            "memory": {
-                "used_bytes": self.engine.shared.memory.used(),
-                "limit_bytes": self.engine.shared.memory.limit(),
-            },
-            "cache": {
-                "bytes": cache.bytes,
-                "hits": cache.hits,
-                "misses": cache.misses,
-            },
-        });
-        if self.worker_pool.is_process_mode() {
-            out["worker_processes"] = json!(self.worker_pool.worker_count());
-        }
-        out
+            "workers": self.worker_pool.worker_count(),
+        })
     }
 }
 

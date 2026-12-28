@@ -503,6 +503,7 @@ async fn idle_workers_evict_after_timeout_and_respect_active_work() {
 
     let alice_pid = n1.worker_pool.worker_pid(&alice_id).unwrap();
     let bob_pid = n1.worker_pool.worker_pid(&bob_id).unwrap();
+    assert_eq!(call_router(&app1, "GET", "/healthz", "", Bytes::new()).await.json()["node"]["workers"], 2);
 
     // Neither worker stops while its SSE stream or interactive transaction stays open.
     tokio::time::sleep(Duration::from_millis(IDLE_EVICT_MS * 2 + 100)).await;
@@ -521,6 +522,7 @@ async fn idle_workers_evict_after_timeout_and_respect_active_work() {
 
     // Once idle, both workers exit, release leases, and remove their Unix sockets.
     assert!(wait_until(WAIT_TIMEOUT, || n1.worker_pool.worker_count() == 0).await);
+    assert_eq!(call_router(&app1, "GET", "/healthz", "", Bytes::new()).await.json()["node"]["workers"], 0);
     assert!(wait_until(FAST_TIMEOUT, || proc_ppid_if_alive(alice_pid).is_none()).await);
     assert!(wait_until(FAST_TIMEOUT, || proc_ppid_if_alive(bob_pid).is_none()).await);
     let runtime_dir = n1.worker_pool.runtime_dir().unwrap();

@@ -836,7 +836,6 @@ fn columns_come_and_go() {
 }
 
 #[test]
-#[ignore = "TODO blocker: store an explicit null in columns that have a default"]
 fn explicit_null_does_not_become_the_default() {
     rt().block_on(async {
         let (eng, _store, _env) = engine(21, EngineConfig::small_for_tests());
@@ -858,6 +857,94 @@ fn explicit_null_does_not_become_the_default() {
         let duplicate = insert(&mut t, &blobs, "t", &json!({"id": 3, "v": "x"}), InsertMode::Insert).await;
         assert!(duplicate.is_err(), "the unique index accepted a second row with the value of row 2");
         assert_eq!(null_row, Some(json!({"id": 1, "v": null})));
+        check_indexes(&mut t, "t").await.unwrap();
+    });
+}
+
+#[test]
+fn explicit_null_across_queries_changes_and_schema_updates() {
+    rt().block_on(async {
+        let (eng, _store, _env) = engine(22, EngineConfig::small_for_tests());
+        let db = eng.db("nulls_full");
+        db.open(true).await.unwrap();
+        let blobs = BlobResolver { db: &db };
+        let mut t = begin(&db).await;
+        let def = table_def(json!({
+            "name": "t",
+            "columns": [
+                {"name": "id", "type": "int"},
+                {"name": "v", "type": "string", "default": "x"},
+                {"name": "note", "type": "string"}
+            ],
+            "primary_key": ["id"],
+            "indexes": [{"name": "by_v", "columns": ["v"], "unique": true}]
+        }));
+        create_table(&mut t, &def).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 1, "v": null, "note": "a"}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 2, "v": null, "note": "b"}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 3, "note": "c"}), InsertMode::Insert).await.unwrap();
+        // Updating an unrelated column must preserve explicit null instead of filling the default.
+        update(&mut t, &blobs, "t", &json!(1), &json!({"note": "a2"})).await.unwrap();
+        // Setting a defaulted column to null through update and upsert must persist null.
+        update(&mut t, &blobs, "t", &json!(3), &json!({"v": null})).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 4, "note": "d"}), InsertMode::Insert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 4, "v": null, "note": "d2"}), InsertMode::Upsert).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 5, "note": "e"}), InsertMode::Insert).await.unwrap();
+        db.commit(t.into_request()).await.unwrap();
+
+        let mut t = begin(&db).await;
+        let q_null = Query { index: Some("by_v".into()), eq: vec![Json::Null], ..Query::default() };
+        let null_rows: Vec<Json> = query(&mut t, "t", &q_null).await.unwrap().rows.iter().map(|r| as_json(r)).collect();
+        assert_eq!(
+            null_rows,
+            vec![
+                json!({"id": 1, "v": null, "note": "a2"}),
+                json!({"id": 2, "v": null, "note": "b"}),
+                json!({"id": 3, "v": null, "note": "c"}),
+                json!({"id": 4, "v": null, "note": "d2"}),
+            ]
+        );
+        let q_def = Query { index: Some("by_v".into()), eq: vec![json!("x")], ..Query::default() };
+        let def_rows: Vec<Json> = query(&mut t, "t", &q_def).await.unwrap().rows.iter().map(|r| as_json(r)).collect();
+        assert_eq!(def_rows, vec![json!({"id": 5, "v": "x", "note": "e"})]);
+
+        let changes = row_changes(&mut t, "t", &ChangeCursor::after_version(0), 20).await.unwrap();
+        let row1 = changes
+            .changes
+            .iter()
+            .find(|c| c.pk == Some(vec![json!(1)]))
+            .and_then(|c| c.row.as_ref())
+            .map(|r| as_json(r));
+        assert_eq!(row1, Some(json!({"id": 1, "v": null, "note": "a2"})));
+
+        // Adding a column with a default backfills existing rows while allowing explicit null on writes.
+        add_column(&mut t, "t", &column(json!({"name": "w", "type": "string", "default": "d"}))).await.unwrap();
+        assert_eq!(as_json(&get(&mut t, "t", &json!(1)).await.unwrap().unwrap())["w"], json!("d"));
+        update(&mut t, &blobs, "t", &json!(1), &json!({"w": null})).await.unwrap();
+        insert(&mut t, &blobs, "t", &json!({"id": 6, "v": null, "w": null}), InsertMode::Insert).await.unwrap();
+        assert_eq!(as_json(&get(&mut t, "t", &json!(1)).await.unwrap().unwrap())["w"], Json::Null);
+        assert_eq!(as_json(&get(&mut t, "t", &json!(2)).await.unwrap().unwrap())["w"], json!("d"));
+        assert_eq!(as_json(&get(&mut t, "t", &json!(6)).await.unwrap().unwrap())["w"], Json::Null);
+        db.commit(t.into_request()).await.unwrap();
+
+        // Backfilling a unique index across rows with multiple explicit nulls and one default succeeds.
+        let mut t = begin(&db).await;
+        for id in [2, 3, 4, 5] {
+            update(&mut t, &blobs, "t", &json!(id), &json!({"w": if id == 5 { json!("d") } else { Json::Null }}))
+                .await
+                .unwrap();
+        }
+        db.commit(t.into_request()).await.unwrap();
+
+        let spec = api::NewIndex { name: "by_w".into(), columns: vec!["w".into()], unique: true };
+        add_index(&db, "t", &spec, Backfill::default()).await.unwrap();
+
+        let mut t = begin(&db).await;
+        check_indexes(&mut t, "t").await.unwrap();
+        let q_w = Query { index: Some("by_w".into()), eq: vec![json!("d")], ..Query::default() };
+        let w_rows: Vec<Json> = query(&mut t, "t", &q_w).await.unwrap().rows.iter().map(|r| as_json(r)).collect();
+        assert_eq!(w_rows.len(), 1);
+        assert_eq!(w_rows[0]["id"], json!(5));
     });
 }
 

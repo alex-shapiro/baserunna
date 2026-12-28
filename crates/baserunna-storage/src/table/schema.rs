@@ -381,6 +381,7 @@ impl TableSchema {
 /// Map from column ID to datum. Blob columns are stored in separate KV entries.
 pub type Row = BTreeMap<u32, Datum>;
 
+const D_NULL: u8 = 0;
 const D_BOOL: u8 = 1;
 const D_INT: u8 = 2;
 const D_FLOAT: u8 = 3;
@@ -390,12 +391,15 @@ const D_JSON: u8 = 6;
 
 pub fn encode_row(row: &Row) -> Vec<u8> {
     let mut w = Writer::new();
-    let stored: Vec<(&u32, &Datum)> = row.iter().filter(|(_, d)| !matches!(d, Datum::Null | Datum::Blob(_))).collect();
+    let stored: Vec<(&u32, &Datum)> = row.iter().filter(|(_, d)| !matches!(d, Datum::Blob(_))).collect();
     w.u8(1);
     w.varint(stored.len() as u64);
     for (id, d) in stored {
         w.varint(*id as u64);
         match d {
+            Datum::Null => {
+                w.u8(D_NULL);
+            }
             Datum::Bool(b) => {
                 w.u8(D_BOOL);
                 w.bool(*b);
@@ -420,7 +424,7 @@ pub fn encode_row(row: &Row) -> Vec<u8> {
                 w.u8(D_JSON);
                 w.str(j.text.get());
             }
-            Datum::Null | Datum::Blob(_) => unreachable!("filtered above"),
+            Datum::Blob(_) => unreachable!("filtered above"),
         }
     }
     w.into_inner()
@@ -436,6 +440,7 @@ pub fn decode_row(data: &[u8]) -> DResult<Row> {
     for _ in 0..n {
         let id = u32::try_from(r.varint()?).map_err(|_| DecodeError("bad column id"))?;
         let d = match r.u8()? {
+            D_NULL => Datum::Null,
             D_BOOL => Datum::Bool(r.bool()?),
             D_INT => Datum::Int(r.u64()? as i64),
             D_FLOAT => Datum::Float(f64::from_bits(r.u64()?)),
@@ -484,9 +489,7 @@ mod tests {
         row.insert(6, Datum::Bool(true));
         row.insert(7, Datum::Null);
         let enc = encode_row(&row);
-        let mut back = decode_row(&enc).unwrap();
-        back.insert(7, Datum::Null);
-        assert_eq!(back, row);
+        assert_eq!(decode_row(&enc).unwrap(), row);
         let reserved = json!({"a": [{"$serde_json::private::RawValue": 1}]});
         assert!(JsonDoc::try_from(reserved).unwrap_err().to_string().contains("reserved"));
     }
